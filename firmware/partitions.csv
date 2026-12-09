@@ -1,0 +1,9 @@
+# Name,   Type, SubType, Offset,   Size,     Flags
+# storage 使用 data/undefined (0x06)：esp-bootloader-esp-idf 0.6.0 的 PartitionEntry::partition_type()
+# 只识别有限的 data 子类型，未知子类型（如 0x40）会 panic，而 OtaUpdater 会遍历整张分区表。
+nvs,      data, nvs,     0x9000,   0x6000,
+otadata,  data, ota,     0xF000,   0x2000,
+phy_init, data, phy,     0x11000,  0x1000,
+ota_0,    app,  ota_0,   0x20000,  0x1E0000,
+ota_1,    app,  ota_1,   0x200000, 0x1E0000,
+storage,  data, 0x06,    0x3E0000, 0x20000,

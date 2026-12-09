@@ -1,0 +1,36 @@
+# Rust
+**/target/
+firmware/.probe-radio/
+
+# ESP-IDF
+**/build/
+**/sdkconfig
+**/sdkconfig.old
+**/sdkconfig.bak
+*.elf
+*.bin
+*.map
+*.hex
+*.uf2
+
+# Mobile dependencies and generated projects
+mobile/node_modules/
+mobile/**/build/
+mobile/**/.gradle/
+mobile/**/DerivedData/
+mobile/**/Pods/
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local Codex metadata
+.serena/
+
+# ESP-IDF downloaded dependencies
+**/managed_components/
+
+# Android SDK path
+mobile/android/local.properties

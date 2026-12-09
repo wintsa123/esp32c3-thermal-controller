@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <title>温控器控制台</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#top" aria-label="温控器控制台首页">
+      <span class="brand-mark" aria-hidden="true">温</span>
+      <span><strong>温控器</strong><small>LOCAL CONTROL</small></span>
+    </a>
+    <div class="connection-pill" id="connection-pill"><i></i><span id="connection-label">未连接</span></div>
+  </header>
+
+  <main id="top">
+    <section class="intro">
+      <p class="eyebrow">ESP32-C3 · 本地控制</p>
+      <h1>设备控制台</h1>
+      <p>通过蓝牙完成配置，设备会在断网后继续独立调温。</p>
+    </section>
+
+    <aside class="notice" id="bridge-notice" role="status" hidden></aside>
+    <aside class="notice notice-error" id="error-notice" role="alert" hidden></aside>
+
+    <section class="panel device-panel" aria-labelledby="device-title">
+      <div class="panel-heading">
+        <div><p class="eyebrow">01 / DEVICE</p><h2 id="device-title">蓝牙设备</h2></div>
+        <div class="button-row">
+          <button class="button button-secondary" id="scan-button">扫描设备</button>
+          <button class="button button-quiet" id="disconnect-button" disabled>断开</button>
+        </div>
+      </div>
+      <div id="device-list" class="device-list"><p class="muted empty-state">开始扫描附近的温控器。</p></div>
+      <div class="connected-device" id="connected-device" hidden>
+        <span class="status-dot"></span><span id="connected-device-name">—</span>
+        <button class="text-button" id="read-config-button">读取配置</button>
+      </div>
+    </section>
+
+    <section class="section-heading"><div><p class="eyebrow">02 / LIVE</p><h2>实时状态</h2></div><span class="muted" id="firmware-label">固件 —</span></section>
+    <section class="metrics-grid" aria-live="polite">
+      <article class="metric-card metric-temperature"><div class="metric-label">当前温度</div><div class="metric-value"><span id="temperature-value">—</span><small>°C</small></div><div class="metric-foot" id="temperature-foot">等待设备状态</div></article>
+      <article class="metric-card"><div class="metric-label">风扇 A</div><div class="metric-value"><span id="fan-a-rpm">—</span><small>RPM</small></div><div class="metric-foot">输出 <span id="fan-a-duty">—</span></div></article>
+      <article class="metric-card"><div class="metric-label">风扇 B</div><div class="metric-value"><span id="fan-b-rpm">—</span><small>RPM</small></div><div class="metric-foot">输出 <span id="fan-b-duty">—</span></div></article>
+      <article class="metric-card"><div class="metric-label">水泵</div><div class="metric-value"><span id="pump-rpm">—</span><small>RPM</small></div><div class="metric-foot">输出 <span id="pump-duty">—</span></div></article>
+    </section>
+    <section class="fault-panel" id="fault-panel"><div><strong>故障状态</strong><span id="fault-summary">等待设备状态</span></div><div class="fault-tags" id="fault-tags"></div></section>
+
+    <section class="panel" aria-labelledby="config-title">
+      <div class="panel-heading"><div><p class="eyebrow">03 / CONFIGURATION</p><h2 id="config-title">温控与输出</h2></div><button class="button button-primary" id="save-config-button" disabled>保存到设备</button></div>
+      <div class="form-grid config-general">
+        <label>设备名称<div class="inline-field"><input id="device-name" maxlength="48" autocomplete="off" value="温控器"><button class="button button-secondary button-small" id="rename-button" type="button" disabled>更新名称</button></div></label>
+        <label>超温门限（°C）<input id="over-temp" type="number" min="-40" max="150" step="0.5" value="90"></label>
+        <label>NTC 供电（mV）<input id="ntc-supply" type="number" min="1" max="5000" step="1" value="3300"></label>
+      </div>
+      <div class="subheading"><div><h3>物理输出</h3><p>分组内的输出共用曲线，频率必须相同。</p></div></div>
+      <div id="outputs-editor" class="output-grid"></div>
+      <div class="subheading group-heading"><div><h3>输出分组与温度曲线</h3><p>每个输出必须且只能属于一个组。两线负载只使用电源启停。</p></div><button class="button button-secondary button-small" id="add-group-button">添加分组</button></div>
+      <div id="groups-editor" class="groups-list"></div>
+      <div class="panel-actions"><span class="muted" id="config-hint">编辑后保存；无效配置会在发送前拦截。</span><button class="button button-primary" id="save-config-button-bottom" disabled>保存配置</button></div>
+    </section>
+
+    <section class="panel" aria-labelledby="wifi-title">
+      <div class="panel-heading"><div><p class="eyebrow">04 / NETWORK</p><h2 id="wifi-title">Wi-Fi 配网</h2></div><span class="network-state" id="wifi-state">未连接设备</span></div>
+      <form id="wifi-form" autocomplete="off">
+        <div class="form-grid wifi-grid">
+          <label>Wi-Fi 名称<input id="wifi-ssid" name="ssid" maxlength="32" autocomplete="off" required></label>
+          <label>Wi-Fi 密码<input id="wifi-password" name="password" type="password" maxlength="63" autocomplete="new-password"></label>
+        </div>
+        <div class="panel-actions"><span class="muted">密码只在本次配网期间保存在内存中。</span><button class="button button-primary" id="wifi-submit" type="submit" disabled>发送配网信息</button></div>
+      </form>
+    </section>
+
+    <section class="panel" aria-labelledby="ota-title">
+      <div class="panel-heading"><div><p class="eyebrow">05 / FIRMWARE</p><h2 id="ota-title">局域网固件升级</h2></div><span class="network-state" id="ota-address">设备地址 —</span></div>
+      <p class="panel-copy">选择 ESP-IDF 固件镜像（.bin，最大 1,966,080 字节）。上传前会向设备申请一次性授权。</p>
+      <label class="file-picker" for="firmware-file"><span class="file-icon" aria-hidden="true">↑</span><span><strong id="firmware-name">选择固件文件</strong><small id="firmware-size">仅支持 .bin 文件，不会上传到公网</small></span><input id="firmware-file" type="file" accept=".bin,application/octet-stream"></label>
+      <div class="progress-wrap" id="ota-progress-wrap" hidden><div class="progress-label"><span id="ota-progress-label">准备中</span><span id="ota-progress-value">0%</span></div><progress id="ota-progress" max="100" value="0"></progress></div>
+      <div class="panel-actions"><span class="muted" id="ota-hint">需蓝牙已连接，且手机与设备位于同一 Wi-Fi 网段。</span><button class="button button-primary" id="ota-button" disabled>授权并上传</button></div>
+      <div class="ota-result" id="ota-result" role="status" hidden></div>
+    </section>
+
+
+    <footer><span>温控在设备本地运行</span><span>协议 v1 · BLE 配置 / LAN OTA</span></footer>
+  </main>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
+

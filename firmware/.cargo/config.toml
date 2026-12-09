@@ -1,0 +1,32 @@
+# 说明：
+# - 不设置 `[build] target`，这样主机测试 `cargo test -p thermal-core` 直接在本机运行。
+# - 固件二进制必须显式指定目标：
+#     cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf
+# - esp-hal 1.2 自带 ld/esp32c3/linkall.x，`-Tlinkall.x` 由本文件提供（只需一份）。
+
+# 本仓库工作目录名含非 ASCII 字符（中文）。Windows 上会把产物路径交给
+# WinLibs/MinGW 的 ld.exe 与 dlltool.exe，两者都无法处理非 ASCII 路径：
+#   - ld.exe: "cannot find ...lib*.rlib No such file or directory"
+#   - dlltool.exe: "Can't create .lib file: ...\?¿?... No such file or directory"
+#     （由 windows-sys 的 raw-dylib 导入库生成触发，凡是依赖 esp-hal-procmacros
+#      → termcolor → windows-sys 的构建都会命中）
+# 主机 GNU 目标改用 Rust 自带的 rust-lld，并把 target 目录放到项目根之上的纯
+# ASCII 路径。相对路径的基准是**含 `.cargo` 的目录**（即 firmware/），因此
+# `../../../thermal-fw-target` = C:\Users\77077\thermal-fw-target（可用
+# `cargo metadata --no-deps` 的 target_directory 核对）。若仓库位于纯 ASCII
+# 路径下，可以删除 target-dir 这一行，产物会回到 firmware/target/。
+[build]
+target-dir = "../../../thermal-fw-target"
+
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+
+[target.riscv32imc-unknown-none-elf]
+runner = "espflash flash --monitor --chip esp32c3"
+rustflags = [
+    "-C", "link-arg=-Tlinkall.x",
+    "-C", "force-frame-pointers",
+]
+
+[env]
+MCU = "esp32c3"

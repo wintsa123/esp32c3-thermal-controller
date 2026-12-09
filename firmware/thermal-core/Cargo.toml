@@ -1,0 +1,15 @@
+[package]
+name = "thermal-core"
+description = "温控器纯逻辑：NTC 换算、曲线、配置、BLE 分帧、OTA 校验（no_std，可主机测试）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+heapless = { workspace = true }
+# no_std 浮点函数（logf/expf）：NTC 换算需要，core 不提供。
+libm = "0.2"
