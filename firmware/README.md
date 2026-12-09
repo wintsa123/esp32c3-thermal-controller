@@ -53,6 +53,16 @@ ELF：`C:\Users\77077\thermal-fw-target\riscv32imc-unknown-none-elf\release\ther
 cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf --features radio
 ```
 
+两种构建产物路径相同（`target/.../release/thermal-controller`），**后构建的会覆盖前一个**。
+切换 feature 后请重新构建；需要同时保留两份时请自行复制。本机实测：
+
+| 构建 | ELF（含 debug=2） | 镜像 `.bin` | 占 OTA 槽 |
+| --- | ---: | ---: | ---: |
+| 默认（本地温控 + 串口） | 2,580,968 B | 139,696 B | 7.11% |
+| `--features radio` | 14,143,144 B | 849,952 B | 43.23% |
+
+OTA 槽容量 1,966,080 B，两种镜像都在上限内。
+
 ## 生成可烧录镜像
 
 ```powershell
@@ -95,7 +105,27 @@ ROM 下载模式；应答 `OK DOWNLOAD GPIO9=LOW RESET`，之后由连接 J5 RX/
 ## OTA
 
 手机经加密 BLE 授权取得一次性令牌后，在同一局域网内向设备明文 HTTP `POST /api/v1/ota`
-上传原始应用镜像。固件写入非活动槽并校验镜像，随后切换启动槽；新固件启动后完成最小初始化
-与配置读取即确认有效，未确认则由引导程序回滚到上一槽。
+上传原始应用镜像。固件**边收边流式校验**（`thermal_core::ota::ImageValidator`，1.875 MiB
+上限远大于 SRAM，无法整包缓冲），写入非活动槽；只有校验通过才切槽并把新槽标记为 `New`，
+失败路径一律放弃，不留可启动的半写入槽。令牌只在切槽成功后核销，失败的上传可在剩余有效期
+（5 分钟）内直接重试。响应码约定见 `protocol/README.md`。
+
+新固件启动后完成最小硬件初始化与配置读取（`thermal_core::boot::SelfCheck`）即确认有效；
+自检失败则标记当前槽无效并切回另一槽。策略函数 `thermal_core::boot::decide` 由主机测试覆盖。
+注意：自动回滚由固件自己执行，因为 espflash 烧录的预编译 bootloader 未开启
+`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`；若新镜像在跑到该自检之前就崩溃，则不会自动回滚。
+
+## 功能边界
+
+- 温控在本地运行，断网或 BLE 断开不影响；手机只做配置与监视。
+- 探头短路、断线、ADC 失败或超过 `overTempC`（默认 90 °C）时蜂鸣并请求风扇全速；水泵保持
+  自身曲线与保护。
+- 三路 PWM 为反相开漏语义：协议 `dutyPercent` 是接口第 4 脚的释放时间比例，LEDC 的 GPIO
+  高电平比例取 `100 - dutyPercent`。`two_wire` 负载只用 GPIO5/GPIO6 启停。
+- 配置与 Wi-Fi 凭据保存在 `storage` 分区（双槽 + CRC，A/B 轮换）；凭据不会出现在状态、
+  日志或错误文本中，但**明文存于 flash**，需要保密须启用 flash encryption。
+- 测速用 GPIO 边沿中断计数（ESP32-C3 无 PCNT 外设），窗口 1000 ms，每脉冲只计一个边沿。
+- 无线（`--features radio`）包含 BLE GATT 配置/状态/控制特征、Wi-Fi STA 配网与局域网
+  HTTP OTA 服务；关闭该 feature 时本地温控与串口功能不受影响。
 
 [esp-hal]: https://github.com/esp-rs/esp-hal

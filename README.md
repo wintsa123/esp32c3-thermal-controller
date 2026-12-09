@@ -16,11 +16,20 @@ rustup target add riscv32imc-unknown-none-elf
 cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf
 ```
 
+带无线（BLE 配网、状态轮询与局域网 OTA）：
+
+```powershell
+cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf --features radio
+```
+
 在 `firmware/` 目录内执行，或用脚本：
 
 ```powershell
 scripts/build-firmware.ps1 -Image   # 构建并生成可烧录 .bin
 ```
+
+实测产物：默认构建 139,696 B，`--features radio` 849,952 B（OTA 槽上限 1,966,080 B）。
+两种构建输出同一路径，切换 feature 后需重新构建。
 
 ## 主机测试
 

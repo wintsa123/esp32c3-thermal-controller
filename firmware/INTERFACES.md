@@ -14,6 +14,12 @@
 
 ## 1. 物理映射（固定，不可配置）
 
+**Vs（NTC 分压基准）说明**：交接文档要求 `Vs` 为"实测的 3.3 V 电源轨"。本板没有电源轨
+采样通路——ESP32-C3 的 ADC1 只有 GPIO0..GPIO4，其中 GPIO0/1/2 已作测速输入、GPIO4 作风扇
+PWM，GPIO3 是唯一的 NTC 输入，也没有内部 VDD 通道。因此 `Vs` 取**配置项 `ntcSupplyMv`**
+（默认 3300 mV，协议 v1 中为可配置字段）：上板时用万用表实测 3.3 V 轨后写入该配置即可，
+无需改固件。ADC 本身的线性度由 esp-hal 的 eFuse 校准（`AdcCalLine`）保证。
+
 | 逻辑输出 | PWM | 电源 EN | 测速 | 备注 |
 | --- | --- | --- | --- | --- |
 | `fan_a` | GPIO4 | GPIO6（与 fan_b 共用） | GPIO0 | PWM 反相开漏，25 kHz 默认 |
@@ -224,8 +230,24 @@ pub enum ImageError { TooShort, TooLong, BadMagic, BadSegmentCount, SegmentOverr
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageInfo { pub segment_count: u8, pub entry_addr: u32, pub length: u32 }
 
-/// ESP-IDF app 镜像：magic 0xE9、段头、XOR 校验字节（含 0xEF 初值）、16 字节对齐后 32 字节 SHA-256。
+/// ESP-IDF app 镜像：24 字节镜像头 + 每段 8 字节段头 + 段数据；
+/// 校验和 = 0xEF ^ 所有**段数据**字节（头与段头只进 SHA-256）；
+/// 校验字节位于 (unpadded + 1 + 15) & !15 - 1；SHA-256 覆盖 [0, aligned)，
+/// 摘要紧随其后（32 字节）。依据 ESP-IDF `esp_image_format.c` 的
+/// `process_segment_data` 与 `process_checksum`。
 pub fn validate_image(bytes: &[u8]) -> Result<ImageInfo, ImageError>;
+
+/// 流式校验器：控制器内存不足以整包缓冲（1.875 MiB 上限、无 PSRAM）。
+/// 与 `validate_image` 对同一份字节给出完全一致的结论（含错误种类），
+/// 任意分片大小均成立。
+pub struct ImageValidator { /* ... */ }
+impl ImageValidator {
+    pub fn new(max_len: u32) -> Self;
+    pub fn update(&mut self, chunk: &[u8]) -> Result<(), ImageError>;
+    /// 权威结论：返回规范长度（含尾部 SHA-256）。
+    pub fn finish(self) -> Result<ImageInfo, ImageError>;
+    pub fn received(&self) -> u32;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenError { NotAuthorized, Expired, AlreadyUsed, Mismatch }
@@ -236,6 +258,8 @@ impl UploadToken {
     pub fn authorize(&mut self, random: [u8; 16], now_secs: u64);
     pub fn hex(&self) -> heapless::String<32>;
     pub fn is_active(&self, now_secs: u64) -> bool;
+    /// 只读校验：已授权、未过期、未使用且与签发值一致；**不**置 `used`。
+    pub fn verify(&self, presented: &str, now_secs: u64) -> Result<(), TokenError>;
     pub fn consume(&mut self, presented: &str, now_secs: u64) -> Result<(), TokenError>;
 }
 ```
@@ -322,7 +346,7 @@ pub const STORE_VERSION: u8 = 1;
 ```text
 src/main.rs            入口：时钟/堆/RTOS 启动、任务创建、本地温控主循环
 src/hw/pwm.rs          LEDC 三路 PWM，duty_percent -> (100 - duty) 的 GPIO 高电平比例
-src/hw/ntc.rs          ADC1_CH3 采样、Vref/曲线校准、Vs 实测
+src/hw/ntc.rs          ADC1_CH3 采样（多次平均），Vs 取配置 ntcSupplyMv（默认 3300 mV）
 src/hw/tach.rs         三路测速：GPIO 边沿中断计数（ESP32-C3 无 PCNT 外设），窗口 1000 ms，每脉冲只计一个边沿
 src/hw/power.rs        GPIO5/GPIO6 电源 EN，默认低
 src/hw/buzzer.rs       GPIO7 蜂鸣器

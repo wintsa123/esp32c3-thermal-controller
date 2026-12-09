@@ -11,6 +11,7 @@ extern crate alloc;
 
 mod num;
 
+pub mod boot;
 pub mod config;
 pub mod control;
 pub mod curve;
@@ -20,6 +21,7 @@ pub mod protocol;
 pub mod status;
 pub mod store;
 
+pub use boot::{BootAction, OtaImageState, SelfCheck};
 pub use config::{ConfigError, DeviceConfig, GroupConfig, OutputConfig, OutputId, OutputMode};
 pub use control::{Faults, OutputCommand};
 pub use curve::Node;

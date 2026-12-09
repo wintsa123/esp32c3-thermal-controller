@@ -1,6 +1,7 @@
 # Rust
 **/target/
 firmware/.probe-radio/
+*.log
 
 # ESP-IDF
 **/build/

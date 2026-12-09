@@ -23,15 +23,22 @@ use trouble_host::prelude::*;
 
 use super::wifi::WifiCredentials;
 
+// UUID 常量：`#[gatt_service]` / `#[characteristic]` 宏只接受字符串字面量，
+// 因此这些常量不参与宏展开，仅作为固件侧的可读清单（与 `protocol/README.md` 一致）。
 /// 自定义 GATT 服务 UUID。
+#[allow(dead_code)]
 pub const SERVICE_UUID: &str = "a34f0000-7b8c-4d1a-9e22-6f83e0d10000";
 /// 配置特征（读写，≤4096）。
+#[allow(dead_code)]
 pub const CONFIG_UUID: &str = "a34f0001-7b8c-4d1a-9e22-6f83e0d10000";
 /// Wi-Fi 特征（写，≤256，仅 `{"ssid","password"}`）。
+#[allow(dead_code)]
 pub const WIFI_UUID: &str = "a34f0002-7b8c-4d1a-9e22-6f83e0d10000";
 /// 状态特征（读写，≤1024，仅接受单字节 `0x03` 快照）。
+#[allow(dead_code)]
 pub const STATUS_UUID: &str = "a34f0003-7b8c-4d1a-9e22-6f83e0d10000";
 /// 控制特征（写，≤256，rename / ota.authorize）。
+#[allow(dead_code)]
 pub const CONTROL_UUID: &str = "a34f0004-7b8c-4d1a-9e22-6f83e0d10000";
 
 /// HCI 命令槽位（trouble-host 要求先包 `ExternalController`）。
@@ -57,13 +64,6 @@ pub enum Role {
     Control,
 }
 
-impl Role {
-    /// 该特征是否支持读取（`0x03` 快照 + `0x04`/`0x05` 分帧）。
-    pub fn readable(self) -> bool {
-        matches!(self, Role::Config | Role::Status)
-    }
-}
-
 /// 一片 GATT 写的处理结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Chunk {
@@ -78,27 +78,19 @@ pub enum Chunk {
 /// 单个特征的读/写会话状态。
 #[derive(Debug)]
 pub struct Channel {
-    /// 该特征 JSON 上限。
-    max_len: usize,
     assembler: WriteAssembler,
     snapshot: Vec<u8>,
     offset: usize,
 }
 
 impl Channel {
-    /// `max_len` 取对应特征上限（4096/256/1024/256）。
+    /// `max_len` 取对应特征上限（4096/256/1024/256），由 `WriteAssembler` 强制执行。
     pub fn new(max_len: usize) -> Self {
         Self {
-            max_len,
             assembler: WriteAssembler::new(max_len),
             snapshot: Vec::new(),
             offset: 0,
         }
-    }
-
-    /// 该特征上限。
-    pub fn max_len(&self) -> usize {
-        self.max_len
     }
 
     /// 清除未完成事务与快照（新事务、断连或安全状态丢失时调用）。
@@ -197,9 +189,15 @@ pub trait BleHandlers {
     fn config_json(&mut self) -> Result<String, ()>;
     /// 校验并应用/持久化配置 JSON；`Err` 会让写请求被拒绝。
     fn apply_config(&mut self, json: &str) -> Result<(), ()>;
-    /// 保存 Wi-Fi 凭据（已由 `thermal_core::protocol` 校验）；
+    /// 保存 Wi-Fi 凭据（已由 `thermal_core::protocol` 校验）。
+    ///
+    /// `credentials` 是解析结果，`raw_json` 是协议原文（供持久化层原样保存，避免重新编码）。
     /// 不得把凭据回显到状态、日志或配置读取中。
-    fn apply_wifi_credentials(&mut self, credentials: &WifiCredentials) -> Result<(), ()>;
+    fn apply_wifi_credentials(
+        &mut self,
+        credentials: &WifiCredentials,
+        raw_json: &str,
+    ) -> Result<(), ()>;
     /// 读取状态 JSON（STATUS 特征的读快照）。
     fn status_json(&mut self) -> Result<String, ()>;
     /// 设备重命名。
@@ -295,10 +293,13 @@ fn commit(
             Role::Config => handlers.apply_config(&json),
             Role::Wifi => {
                 let parsed = protocol::parse_wifi_credentials(&json).map_err(|_| ())?;
-                handlers.apply_wifi_credentials(&WifiCredentials {
-                    ssid: parsed.ssid,
-                    password: parsed.password,
-                })
+                handlers.apply_wifi_credentials(
+                    &WifiCredentials {
+                        ssid: parsed.ssid,
+                        password: parsed.password,
+                    },
+                    &json,
+                )
             }
             Role::Control => match protocol::parse_control(&json).map_err(|_| ())? {
                 protocol::ControlOp::Rename(name) => handlers.rename(&name),

@@ -2,11 +2,24 @@
 //!
 //! 对外约定（`protocol/README.md`「配网及 OTA」）：
 //! - `POST /api/v1/ota`，`Authorization: Bearer <token>`，令牌由
-//!   `thermal_core::ota::UploadToken` 核销（5 分钟有效、只能成功使用一次）。
+//!   `thermal_core::ota::UploadToken` 校验/核销（5 分钟有效、**只能成功使用一次**）。
 //! - 镜像最大 [`OTA_IMAGE_MAX_BYTES`]；边收边写 inactive OTA 槽；校验通过后切槽。
 //! - 状态码：200 成功切槽 / 400 空镜像·非镜像·校验失败 / 401 令牌问题 /
-//!   404 路径不符 / 405 方法不符 / 413 超长 / 500 写入或切槽失败。
+//!   404 路径不符 / 405 方法不符 / 409 已有 OTA 会话进行中 / 413 超长 /
+//!   500 写入或切槽失败。
 //! - 失败时不得留下可启动的半写入槽（一律 [`OtaUpdate::abort`]）。
+//!
+//! ## 令牌核销时机（「只能成功使用一次」）
+//!
+//! 请求开始时只做**非破坏性校验**（[`TokenGate::check`]：已授权、未过期、未使用、
+//! 与签发值一致），**不**核销；只有镜像写入 inactive 槽并由
+//! [`OtaUpdate::finish`] 成功切槽之后才 [`TokenGate::consume`]。
+//! 因此失败的上传不会烧掉令牌，手机端无需重新 `ota.authorize` 即可重试
+//! （直到 5 分钟有效期结束）。
+//!
+//! 同一时刻只允许一个 OTA 会话：[`OtaServer::serve`] 串行处理连接
+//! （单个 `TcpSocket`，`handle` 会被 `await` 到结束才接受下一个连接），
+//! 另外用 `in_flight` 做纵深防御（命中时回 409 + `ota.error="ota_busy"`）。
 //!
 //! 只使用 STA 协议栈（[`super::wifi::Sta::stack`]）即可保证「仅接受 Wi-Fi STA 地址」：
 //! 该栈只绑定 STA 接口，不存在 AP/其他接口的监听地址。
@@ -17,7 +30,7 @@ use core::fmt::Write as _;
 use embassy_net::{Stack, tcp::TcpSocket};
 use embassy_time::{Duration, Timer};
 use thermal_core::OTA_IMAGE_MAX_BYTES;
-use thermal_core::ota::TokenError;
+use thermal_core::ota::{TokenError, UploadToken};
 use thermal_core::status::OtaState;
 
 /// OTA 上传路径（精确匹配，不接受查询串）。
@@ -37,13 +50,13 @@ pub const HTTP_NOT_FOUND: u16 = 404;
 pub const HTTP_METHOD_NOT_ALLOWED: u16 = 405;
 /// 超过 [`OTA_IMAGE_MAX_BYTES`]。
 pub const HTTP_PAYLOAD_TOO_LARGE: u16 = 413;
+/// 已有 OTA 上传会话进行中。
+pub const HTTP_CONFLICT: u16 = 409;
 /// 写入或切槽失败（启动分区未改变）。
 pub const HTTP_INTERNAL_ERROR: u16 = 500;
 
-/// 请求头上限（含 CRLFCRLF）。
-const HEADER_MAX: usize = 1024;
-/// 单次读取缓冲区上限。
-const READ_CHUNK: usize = 1024;
+/// 请求头 / 单次读取缓冲区上限。
+const BUFFER_MAX: usize = 1024;
 /// 单次 TCP 读写超时。
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 /// 进度上报间隔（字节）。
@@ -52,19 +65,25 @@ const PROGRESS_STEP: u32 = 65_536;
 /// ESP-IDF app 镜像 magic（`thermal_core::ota::validate_image` 的第一条判据）。
 const IMAGE_MAGIC: u8 = 0xE9;
 
-/// 令牌核销：由 app 层实现，内部调用 `UploadToken::consume`。
+/// 令牌校验与核销：由 app 层实现（内部通常借用 `thermal_core::ota::UploadToken`）。
+///
+/// 拆成两个方法是为了让**失败的上传不消耗令牌**（协议：令牌「只能成功使用一次」）：
+/// [`TokenGate::check`] 在请求开始时做非破坏性校验，
+/// [`TokenGate::consume`] 只在镜像写入 inactive 槽并成功切槽之后调用。
 pub trait TokenGate {
-    /// 核销一次性令牌；`now_secs` 为当前时刻（秒）。
+    /// 非破坏性校验：已授权、未过期、未使用、且与签发值一致。**不得**置 `used`。
+    fn check(&mut self, presented: &str, now_secs: u64) -> Result<(), TokenError>;
+
+    /// 核销令牌（置 `used`）。仅在镜像写入 inactive 槽并成功切槽之后调用。
     fn consume(&mut self, presented: &str, now_secs: u64) -> Result<(), TokenError>;
 }
 
-impl<F> TokenGate for F
-where
-    F: FnMut(&str, u64) -> Result<(), TokenError>,
-{
-    fn consume(&mut self, presented: &str, now_secs: u64) -> Result<(), TokenError> {
-        self(presented, now_secs)
-    }
+/// 非破坏性校验的参考实现（`RadioBridge` 可直接调用）。
+///
+/// 直接转调 `thermal_core::ota::UploadToken::verify`（只读，不置 `used`），
+/// 保持「校验」与「核销」分离：失败的上传不消耗令牌。
+pub fn check_token(token: &UploadToken, presented: &str, now_secs: u64) -> Result<(), TokenError> {
+    token.verify(presented, now_secs)
 }
 
 /// 收尾失败的原因，用于区分 400 与 500。
@@ -107,18 +126,27 @@ enum Request {
 pub struct OtaServer<'a> {
     token: &'a mut dyn TokenGate,
     update: &'a mut dyn OtaUpdate,
+    /// 是否有 OTA 会话正在进行（同一时刻只允许一个）。
+    in_flight: bool,
 }
 
 impl<'a> OtaServer<'a> {
     /// `token` 与 `update` 由 app 层提供（各自通常是内部持锁的共享状态）。
     pub fn new(token: &'a mut dyn TokenGate, update: &'a mut dyn OtaUpdate) -> Self {
-        Self { token, update }
+        Self {
+            token,
+            update,
+            in_flight: false,
+        }
     }
 
     /// 常驻服务循环。`stack` 必须是 Wi-Fi STA 协议栈。
+    ///
+    /// 连接被串行处理：`handle` 结束（`await` 完成）后才接受下一个连接，
+    /// 所以同一时刻最多只有一个 OTA 会话。
     pub async fn serve(&mut self, stack: Stack<'_>, port: u16) -> ! {
-        let mut rx = [0u8; READ_CHUNK];
-        let mut tx = [0u8; READ_CHUNK];
+        let mut rx = [0u8; BUFFER_MAX];
+        let mut tx = [0u8; BUFFER_MAX];
         loop {
             let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
             socket.set_timeout(Some(SOCKET_TIMEOUT));
@@ -135,7 +163,7 @@ impl<'a> OtaServer<'a> {
 
     /// 处理一个连接。
     async fn handle(&mut self, socket: &mut TcpSocket<'_>) -> Result<(), ()> {
-        let mut buf = [0u8; HEADER_MAX];
+        let mut buf = [0u8; BUFFER_MAX];
         let (head_end, buffered_body) = match read_head(socket, &mut buf).await {
             Ok(found) => found,
             Err(()) => return Err(()),
@@ -149,11 +177,16 @@ impl<'a> OtaServer<'a> {
         };
 
         let (request, content_length) = parse_head(head);
-        let length = match request {
+        let (token, length) = match request {
             Request::WrongMethod => return respond(socket, HTTP_METHOD_NOT_ALLOWED).await,
             Request::WrongPath => return respond(socket, HTTP_NOT_FOUND).await,
             Request::Malformed => return respond(socket, HTTP_BAD_REQUEST).await,
             Request::Ota { token } => {
+                // 纵深防御：正常情况下 `serve` 已保证串行，这里不会命中。
+                if self.in_flight {
+                    self.update.set_state(OtaState::Failed, 0, Some("ota_busy"));
+                    return respond(socket, HTTP_CONFLICT).await;
+                }
                 // 令牌缺失 → 401（不区分「缺失」与「无效」，避免信息泄漏）。
                 let Some(token) = token else {
                     return respond(socket, HTTP_UNAUTHORIZED).await;
@@ -167,61 +200,83 @@ impl<'a> OtaServer<'a> {
                 if length == 0 {
                     return respond(socket, HTTP_BAD_REQUEST).await;
                 }
+                // 只校验，不核销：失败的上传不能烧掉令牌。
                 let now = embassy_time::Instant::now().as_secs();
-                if self.token.consume(&token, now).is_err() {
+                if self.token.check(&token, now).is_err() {
                     return respond(socket, HTTP_UNAUTHORIZED).await;
                 }
-                length
+                (token, length)
             }
         };
 
-        // 令牌已核销；从这里开始任何失败都必须 abort，避免留下半写入槽。
+        // 令牌已校验通过；从这里开始任何失败都必须 abort，避免留下半写入槽。
+        self.in_flight = true;
+        let code = self
+            .transfer(socket, &token, length, &mut buf, head_end, buffered_body)
+            .await;
+        self.in_flight = false;
+        respond(socket, code).await
+    }
+
+    /// 收完正文、写 inactive 槽、校验并切槽，返回要回给手机的状态码。
+    ///
+    /// 正文开头已缓冲在 `buf[head_end .. head_end + buffered_body]`。
+    async fn transfer(
+        &mut self,
+        socket: &mut TcpSocket<'_>,
+        token: &str,
+        length: u32,
+        buf: &mut [u8],
+        head_end: usize,
+        buffered_body: usize,
+    ) -> u16 {
         if self.update.begin(length).is_err() {
             self.update.abort();
             self.update.set_state(OtaState::Failed, 0, Some("ota_slot"));
-            return respond(socket, HTTP_INTERNAL_ERROR).await;
+            return HTTP_INTERNAL_ERROR;
         }
         self.update.set_state(OtaState::Receiving, 0, None);
 
-        // 正文：先处理已经读进缓冲区的部分，再继续拉取。
+        // 头部之后的空间同时用作正文缓冲（已缓冲部分先消费掉，再原地复用）。
+        let body = &mut buf[head_end..];
+
         let mut received: u32 = 0;
         let mut reported: u32 = 0;
-        let initial = &buf[head_end..head_end + buffered_body];
-        if let Err(code) = self.consume_body(initial, &mut received, &mut reported, length) {
-            self.fail();
-            return respond(socket, code).await;
+
+        if buffered_body > 0 {
+            if body[0] != IMAGE_MAGIC {
+                // 非 ESP-IDF app 镜像。
+                self.fail();
+                return HTTP_BAD_REQUEST;
+            }
+            if (buffered_body as u32) > length {
+                self.fail();
+                return HTTP_BAD_REQUEST;
+            }
+            let initial = &body[..buffered_body];
+            if let Err(code) = self.push(initial, length, &mut received, &mut reported) {
+                self.fail();
+                return code;
+            }
         }
 
         while received < length {
-            let want = ((length - received) as usize).min(HEADER_MAX);
-            let read = match socket.read(&mut buf[..want]).await {
+            let want = ((length - received) as usize).min(body.len());
+            let read = match socket.read(&mut body[..want]).await {
                 Ok(0) => {
                     // 对端提前关闭：镜像不完整。
                     self.fail();
-                    return respond(socket, HTTP_BAD_REQUEST).await;
+                    return HTTP_BAD_REQUEST;
                 }
                 Ok(read) => read,
                 Err(_) => {
                     self.fail();
-                    return respond(socket, HTTP_INTERNAL_ERROR).await;
+                    return HTTP_INTERNAL_ERROR;
                 }
             };
-            let slice_start = 0;
-            let slice_end = read;
-            let mut cursor = slice_start;
-            while cursor < slice_end {
-                let take = (slice_end - cursor).min(PROGRESS_STEP as usize);
-                if self.update.write(&buf[cursor..cursor + take]).is_err() {
-                    self.fail();
-                    return respond(socket, HTTP_INTERNAL_ERROR).await;
-                }
-                received += take as u32;
-                cursor += take;
-                if received - reported >= PROGRESS_STEP {
-                    reported = received;
-                    let percent = ((received as u64 * 100) / length as u64) as u8;
-                    self.update.set_state(OtaState::Receiving, percent, None);
-                }
+            if let Err(code) = self.push(&body[..read], length, &mut received, &mut reported) {
+                self.fail();
+                return code;
             }
         }
 
@@ -229,43 +284,39 @@ impl<'a> OtaServer<'a> {
         self.update.set_state(OtaState::Verifying, 100, None);
         match self.update.finish() {
             Ok(()) => {
+                // 「只能成功使用一次」：切槽成功后才核销。此处的核销失败只可能是上传
+                // 跨过了 5 分钟有效期（值已在请求开始时校验过），令牌本身已不可用，
+                // 不影响本次已成功的结果。
+                let _ = self
+                    .token
+                    .consume(token, embassy_time::Instant::now().as_secs());
                 self.update.set_state(OtaState::Applying, 100, None);
-                respond(socket, HTTP_OK).await
+                HTTP_OK
             }
             Err(OtaError::NotImage) => {
                 self.fail();
-                respond(socket, HTTP_BAD_REQUEST).await
+                HTTP_BAD_REQUEST
             }
             Err(OtaError::Write) => {
                 self.update.abort();
                 self.update.set_state(OtaState::Failed, 100, Some("ota_write"));
-                respond(socket, HTTP_INTERNAL_ERROR).await
+                HTTP_INTERNAL_ERROR
             }
         }
     }
 
-    /// 处理正文开头已经缓冲的字节。
-    fn consume_body(
+    /// 把一段正文写进 inactive 槽，并按 [`PROGRESS_STEP`] 上报进度。
+    fn push(
         &mut self,
-        initial: &[u8],
+        data: &[u8],
+        length: u32,
         received: &mut u32,
         reported: &mut u32,
-        length: u32,
     ) -> Result<(), u16> {
-        if initial.is_empty() {
-            return Ok(());
-        }
-        if initial[0] != IMAGE_MAGIC {
-            // 非 ESP-IDF app 镜像。
-            return Err(HTTP_BAD_REQUEST);
-        }
-        if (initial.len() as u32) > length {
-            return Err(HTTP_BAD_REQUEST);
-        }
         let mut cursor = 0usize;
-        while cursor < initial.len() {
-            let take = (initial.len() - cursor).min(PROGRESS_STEP as usize);
-            if self.update.write(&initial[cursor..cursor + take]).is_err() {
+        while cursor < data.len() {
+            let take = (data.len() - cursor).min(PROGRESS_STEP as usize);
+            if self.update.write(&data[cursor..cursor + take]).is_err() {
                 return Err(HTTP_INTERNAL_ERROR);
             }
             *received += take as u32;
@@ -295,6 +346,7 @@ async fn respond(socket: &mut TcpSocket<'_>, code: u16) -> Result<(), ()> {
         HTTP_NOT_FOUND => "Not Found",
         HTTP_METHOD_NOT_ALLOWED => "Method Not Allowed",
         HTTP_PAYLOAD_TOO_LARGE => "Payload Too Large",
+        HTTP_CONFLICT => "Conflict",
         HTTP_INTERNAL_ERROR => "Internal Server Error",
         _ => "Error",
     };
@@ -354,7 +406,7 @@ fn parse_head(head: &str) -> (Request, Option<u32>) {
         };
         let value = value.trim();
         if name.eq_ignore_ascii_case("authorization") {
-            token = bearer(value).map(alloc::string::String::from);
+            token = bearer(value).map(String::from);
         } else if name.eq_ignore_ascii_case("content-length") {
             content_length = value.parse::<u32>().ok();
         }

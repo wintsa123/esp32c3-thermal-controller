@@ -120,12 +120,14 @@ impl<'d> Sta<'d> {
         self.stack
     }
 
-    /// 当前状态。
+    /// 当前状态（`WifiBridge` 通过 [`CredentialSource::report`] 上报，不直接读这里）。
+    #[allow(dead_code)]
     pub fn state(&self) -> WifiState {
         self.state
     }
 
     /// 是否已关联。
+    #[allow(dead_code)]
     pub fn is_connected(&self) -> bool {
         self.controller.is_connected()
     }
