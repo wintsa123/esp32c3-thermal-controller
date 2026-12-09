@@ -182,6 +182,7 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
         case 400: return "设备拒绝固件：镜像为空、非 ESP-IDF app 镜像或校验失败（HTTP 400）。"
         case 404: return "设备未提供 OTA 接口 /api/v1/ota（HTTP 404），请确认设备固件版本。"
         case 405: return "设备拒绝 POST 方法（HTTP 405）。"
+        case 409: return "设备正在接收固件，请稍后重试（HTTP 409）。"
         case 413: return "固件镜像超过 1,966,080 字节，设备拒绝接收（HTTP 413）。"
         case 500: return "设备写入或切换启动分区失败，启动分区未改变（HTTP 500）。"
         default: return "设备拒绝固件上传（HTTP \(code)）。"

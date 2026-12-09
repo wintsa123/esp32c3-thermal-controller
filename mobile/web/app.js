@@ -496,8 +496,13 @@
       document.getElementById('ota-progress-label').textContent = '上传完成';
     } catch (error) {
       state.uploadToken = null;
-      const authError = /授权|token|401|403/i.test(error.message);
-      showOtaResult(authError ? 'OTA 授权缺失或已过期，请重新申请授权后上传。' : error.message, true);
+      const message = String(error?.message || '');
+      const authError = /授权|token|401|403|OTA_AUTH_REQUIRED/i.test(message);
+      // 409：设备已有 OTA 上传会话（protocol/README.md:98）；不能与授权失效混淆。
+      const busyError = /409|正在接收|稍后重试/.test(message);
+      showOtaResult(authError ? 'OTA 授权缺失或已过期，请重新申请授权后上传。'
+        : busyError ? '设备正在接收固件（HTTP 409），请稍后重试。'
+        : message, true);
     } finally {
       state.authPending = false;
       updateOtaAvailability();
