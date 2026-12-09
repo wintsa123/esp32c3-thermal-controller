@@ -13,7 +13,7 @@
 | 主机测试（快照 A，00:46，task-8 前） | ✅ 97 passed / 0 failed | §2.1.1 |
 | 主机测试（快照 B，00:48，task-8 编辑中） | ⚠️ `tests/ota.rs` 11 failed（中间态，已被快照 C 取代） | §2.1.3 |
 | 主机测试（快照 C，task-8 完成后） | ✅ **108 passed / 0 failed**（ota 27 个用例全绿） | §2.1.4 |
-| 主机测试（快照 D，task-10/11 后，最新） | ✅ **120 passed / 0 failed**（新增 boot 9 例、ota 30 例） | §2.1.5 |
+| 主机测试（快照 D，task-10/11 后，第一轮最新） | ✅ **120 passed / 0 failed**（新增 boot 9 例、ota 30 例） | §2.1.5 |
 | 目标构建 `riscv32imc-unknown-none-elf --release` | ✅ exit=0 | §2.2 |
 | 依赖版本（esp-hal 1.2.3 + esp32c3） | ✅ | §2.3 |
 | 分区表（4 MB、双 0x1E0000 槽、对齐） | ✅ | §2.4 |
@@ -23,12 +23,12 @@
 | 恶意/边界输入（14 项，独立夹具） | ✅ ALL PASS，无 panic | §2.8 |
 | 真实镜像 OTA 校验（thermal-core，task-8 后） | ✅ 通过：整包 / 流式（11 种块长）/ 第三方 Python 实现 三方一致；篡改、截断被拒 | §2.9 |
 | 控制器镜像校验去重（task-9） | ✅ 已去重（`ImageVerifier` 删除，改用 `thermal_core::ota::ImageValidator`），无 radio 构建 exit=0 | §7 |
-| 带 `radio` 构建（task-7） | ❌ 链接失败（`undefined symbol: esp_rtos_*`）；task-7 仍 pending，属其范围 | §7、§4.1 |
+| 带 `radio` 构建（task-7） | ✅ **第二轮已复验通过**：exit=0、0 warning、ELF 14,143,144 B、镜像 849,952 B | §8.2、§8.3 |
+| 第二轮（最终冻结修订）全部检查 | ✅ 见 §8（120/120 测试、两构建 0 warning、两种镜像、无线审计、P-1 定论） | §8 |
 
-**剩余未决**：`--features radio` 的构建（task-7，无线接线）仍失败，见 §7 与 §4.1；
-控制器 `on_boot` 复用 `thermal_core::boot::decide`（task-12）在本次验证结束时仍在写入。
-其余项（task-8 / task-9 / task-10 / task-11）均已复验通过；真机项见 §4。
-所有结论绑定到报告中记录的修订哈希（§6），修订再变则需重跑（命令见 §6，约 1 分钟）。
+**剩余未决**：`--features radio` 构建与 `on_boot` 复用已在第二轮（§8）复验通过。
+当前仍存在的是文档/产物类小问题（N-1…N-5，见 §8.9）与真机未验证项（§4、§8.10），
+**没有阻塞级缺陷**。所有结论绑定到报告中记录的修订哈希（§6、§8 开头）。
 
 ---
 
@@ -722,3 +722,330 @@ firmware\thermal-controller.bin（00:59:12 重新生成，139,696 B） 8F592A9DC
   `thermal_core::boot` 中，由 `tests/boot.rs` 9 个用例覆盖，见 §2.1.5）。
 - 因此"全仓最终冻结修订"的构建结论需在 task-7 完成后补跑；
   如需要，通知本验证者即可（所有命令见 §6，复跑成本约 1 分钟）。
+
+> ↓ 以上两项已在第二轮（§8）复验完成。
+
+---
+
+# 8. 最终冻结修订复验（第二轮，task-13）
+
+验证时间 2026-12-10 01:02–01:08。冻结判据：`thermal-controller/src` 与 `thermal-core/src`
+下全部 `.rs` 的最后修改时间为 **00:59:56**，本次验证全程（01:02–01:08）无新写入。
+
+冻结修订 SHA-256（前 16 位）：
+
+```text
+thermal-core\src\ota.rs                013365B9E07F5B63…
+thermal-core\src\boot.rs               977AC08AFA790DB5…
+thermal-core\src\lib.rs                61B7C7F3F04E42EE…
+thermal-controller\src\main.rs         A610733A5A18676C…
+thermal-controller\src\ota.rs          29216F57C1F69585…
+thermal-controller\src\radio\ble.rs    1989E18F1E1CAB66…
+thermal-controller\src\radio\wifi.rs   22DB9D86CB16AEB3…
+thermal-controller\src\radio\http.rs   6AC70AF694FD48FB…
+thermal-controller\src\radio\mod.rs    7469E03F21C87AC9…
+firmware\partitions.csv                8C225A4118E800BC…
+```
+
+## 8.1 主机测试（期望 120 passed / 0 failed）
+
+```powershell
+cargo test -p thermal-core        # exit=0
+```
+
+```text
+9 (boot) + 18 (config) + 11 (control) + 7 (curve) + 9 (ntc) + 30 (ota)
+ + 19 (protocol) + 11 (status) + 6 (store) + 0 (lib) + 0 (doc)
+全部 test result: ok
+```
+
+✅ **120 passed / 0 failed**，`exit=0`，与预期一致。
+
+## 8.2 两种构建：exit=0 且 0 warning（强制重编，非缓存）
+
+先删掉本包产物以强制重编（`Removed 16 files, 29.4MiB total`），再分别构建，捕获全部输出：
+
+```powershell
+cargo clean -p thermal-controller --release --target riscv32imc-unknown-none-elf
+cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf
+cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf --features radio
+```
+
+```text
+no-radio : Compiling thermal-controller v1.0.0 … → Finished `release` in 4.02s   exit=0   warning 行数 = 0
+radio    : Compiling thermal-controller v1.0.0 … → Finished `release` in 18.43s  exit=0   warning 行数 = 0
+```
+
+ELF：
+
+```text
+no-radio  C:\Users\77077\thermal-fw-target\riscv32imc-unknown-none-elf\release\thermal-controller = 2,580,968 B
+--features radio 同上路径 = 14,143,144 B   （与 lead 复核的数字一致 ✅）
+```
+
+✅ 两个构建都 exit=0、**0 warning**（此前 task-7 之前残留的 `undefined symbol: esp_rtos_*`
+与 59 warnings 已消失）。
+
+## 8.3 用**仓库自己的 partitions.csv**测镜像尺寸
+
+```powershell
+espflash save-image --chip esp32c3 --partition-table partitions.csv <elf> <out>.bin
+```
+
+```text
+no-radio : Merge: false   App/part. size: 139,696/1,966,080 bytes,  7.11%   → tc-noradio-fresh.bin 139,696 B
+radio    : Merge: false   App/part. size: 849,952/1,966,080 bytes, 43.23%   → tc-radio-fresh.bin   849,952 B
+```
+
+- 二者均 **≤ 1,966,080** ✅，分母就是仓库 `ota_0`/`ota_1` 的槽容量（若用 espflash 默认表会得到 0x3F0000，
+  与仓库不符；本次显式传 `--partition-table partitions.csv`）。
+- 镜像头：no-radio `segments=5, entry=0x42010072`；radio `segments=5, entry=0x42020072`。
+
+**构建可复现性（顺带澄清 P-2 的性质）**：clean 前后两次独立构建得到的镜像
+**SHA-256 完全相同**（no-radio `3DBE378BC32C4EE0FAECABC6BD4DDBD0A2A17632B28989F3E5C957E7693AA259`、
+radio `A1D2A9DD4CC8C6520899411E97536F69DFFA7B7F9834C1F0E7C5614BF8033762`）⇒ 构建是确定性的，
+**镜像哈希不同只可能来自源码不同**，不是时间戳之类的非确定性。
+
+⚠️ 因此仓库里的 `firmware/thermal-controller.bin`（139,696 B，`8F592A9D…`）与当前冻结修订
+构建出的 `3DBE378B…` **仍不一致**（同为 139,696 B，内容不同）⇒ 该 .bin 停留在更早的修订（见 N-2）。
+
+## 8.4 真实镜像矩阵复跑（结论不变）
+
+独立夹具 `C:\Users\77077\thermal-verify`（仓库外）：
+
+```text
+thermal-controller.bin  (仓库产物, 139,696) : whole=Ok(segments=5, entry=0x42010072, length=139696)  stream=Ok(同)
+tc-noradio-fresh.bin    (当前源码, 139,696) : whole=Ok(segments=5, entry=0x42010072, length=139696)  stream=Ok(同)
+tc-radio-fresh.bin      (radio,    849,952) : whole=Ok(segments=5, entry=0x42020072, length=849952)  stream=Ok(同)
+
+radio 镜像 sweep: chunk=1/2/3/7/13/19/23/64/255/4096/65536 → 全部 SAME  (SWEEP SUMMARY: all chunk sizes agree with bulk)
+radio 镜像 tamper: tamper[33]^=1→BadChecksum ; truncate(50%)→SegmentOverrun ; truncate(24B)→SegmentOverrun ;
+                   append 64B padding→Ok(len=849952) ; segment_count=17→BadSegmentCount
+radio 镜像 boundary: 14 项 PASS（含 real_image_accepted、real_image_tamper_and_truncate_rejected）→ BOUNDARY SUMMARY: ALL PASS
+```
+
+✅ 新镜像（139,696 B 版与 radio 849,952 B 版）上"接受 / 分片一致 / 篡改截断拒绝 / 边界不 panic"
+四项结论与第一轮完全相同。第三方 Python 实现（`check_docs.py`）对 139,696 版同样给出
+`Ok(segments=5, entry=0x42010072, length=139696)`。
+
+## 8.5 无线实现审计（`src/radio/*` + `main.rs` 接线）
+
+### 8.5.1 GATT 与 `protocol/README.md` 一致性 —— ✅ 无冲突
+
+| 协议要求 | 实现（文件:行） | 结论 |
+| --- | --- | --- |
+| 服务 `a34f0000-…`，特征 `0001/0002/0003/0004`（:7-12） | `ble.rs:30-42`（常量清单）、`ble.rs:213-248`（宏内字面量逐字符相同） | ✅ |
+| 四特征全部加密 + bonding（:7） | `ble.rs:220,230,239,247` = `permissions(encrypted)`；`ble.rs:404-409` Just Works + `set_secure_connections_only(true)`（拒绝 legacy pairing）；`ble.rs:49` `HostResources<…,1,1,1,4>`（4 个 bond） | ✅ （配对算法为 LE Secure Connections；实际 bonding 落盘需真机确认） |
+| 不使用通知/无 CCCD（:11） | `ble.rs:214` 无 `notify`/`indicate` | ✅ |
+| 上限 4096/256/1024/256（:9-12） | `ble.rs:160-163` `Channel::new(CONFIG/WIFI/STATUS/CONTROL_MAX_BYTES)` + `HeaplessString::<N>` | ✅ |
+| STATUS 只收单字节 `0x03`（:11） | `ble.rs:106-109`（单字节 `0x03` → Snapshot）、`ble.rs:308-309`（Status 收到 JSON → Err）、`ble.rs:312-317`（Wifi/Control 不接受快照） | ✅ |
+| 读快照 `0x04`/`0x05` + 1..19（:34） | `ble.rs:127-134`（`protocol::read_frame` → 加类型字节，`HeaplessVec<u8,20>`）；未先写 `0x03` 则回 `INVALID_HANDLE`（`ble.rs:341-346`） | ✅ |
+| 写分帧 `0x01`/`0x02`、≤20、错误即清空（:33,35） | `ble.rs:104-117` 走 `thermal_core::protocol::WriteAssembler`；`ble.rs:362-368` 超 20 字节 → `reset()` + ATT 拒绝；`ble.rs:385` 任何错误 → `reset()` | ✅ |
+| **末片成功响应前完成校验与应用**（:33） | `ble.rs:374-383`：`commit()`（校验/应用）在 `write.accept()` **之前** | ⚠️ 见 N-3（"应用+持久化"实际在 2 ms 内的主循环完成，不是响应前） |
+| 断连清除未完成事务（:35） | `ble.rs:455`（新连接）、`ble.rs:468`（断连）`sessions.reset_all()` | ✅ |
+
+### 8.5.2 HTTP OTA（`http.rs`）—— ✅ 与协议（含新增 409）一致
+
+| 协议（`protocol/README.md:89-105`） | 实现 | 结论 |
+| --- | --- | --- |
+| `POST /api/v1/ota` 精确路径 | `http.rs:37,415-420`（`target != OTA_PATH` → 404） | ✅ |
+| 200/400/401/404/405/409/413/500 全部存在 | `http.rs:42-56`（常量）+ 使用点 `:181-188,191-206,233-236,296-303`；409 在 `:186-189`（`in_flight` → `ota.error="ota_busy"`） | ✅ |
+| 方法不是 POST → 405 | `http.rs:415-417`（注意：先判方法再判路径，两者都不对时回 405） | ✅（顺序差异，非冲突） |
+| 令牌缺失/过期/已用/不符 → 401 | `http.rs:191-193`（缺失）、`:203-207`（`token.check()` 失败） | ✅ |
+| 镜像最大 1,966,080 → 413 | `http.rs:197-199`；再对槽容量确认（`mod.rs:254-257`） | ✅ |
+| 空镜像 → 400 | `http.rs:200-202`（`length == 0`）、`:247-251`（首个缓冲字节非 `0xE9`） | ✅ |
+| **令牌"校验不核销、成功后才核销"**（:104-105） | `http.rs:74-87`（`check` = `UploadToken::verify`，`consume` 独立）、`:205`（只 check）、`:285-294`（**`finish()` 成功切槽之后**才 `consume`） | ✅ **P-4 已修**（见 N-4 的时序说明） |
+| 无 3xx、无 TLS、响应体为空 | `http.rs:341-359` 只发 `HTTP/1.1 <code> … Content-Length: 0`；无 Location/301/302；`TcpSocket` 明文 | ✅ |
+| 失败不留可启动半写入槽 | `http.rs:233-237,249,258,268,278,296-303,334-337` 全部走 `OtaUpdate::abort()`；`mod.rs:274-279` → `Session::abort()`（不切槽） | ✅ |
+| 仅接受 STA 地址 | `main.rs:486,496,566` 用 `Sta::stack()`；`wifi.rs:98,119-121` `Interface::station()` | ✅（无 AP 接口，无其他监听地址） |
+| 凭据不得出现在状态/日志/错误文本 | 见 §8.5.3 | ✅ |
+
+补充观察（INFO）：
+
+- 请求头超长（>1024 B）或首行无法按 CRLF 结束：`http.rs:369-376` 返回 `Err` → `handle` 返回 `Err`
+  → `serve` 只 `socket.close()`，**不回任何状态码**。手机端只能按"连接中断"处理（协议的状态码表未覆盖此情形）。
+- 令牌有效期在**请求开始时**判定（`http.rs:204`）。若上传跨越 5 分钟有效期，仍会成功；
+  之后的 `consume` 失败被忽略（`http.rs:290-292` 有注释说明）。符合"只能成功使用一次"，无副作用。
+
+### 8.5.3 凭据不外泄 —— ✅ 逐路径核对
+
+- 凭据出入路径只有：BLE `Wifi` 特征 →（`thermal_core::protocol::parse_wifi_credentials` 校验）
+  → `Mailbox.wifi_json`（`mod.rs:122-132`，注释明确"只转交，不打印"）→ 主循环 `drain_mailbox`
+  → `storage.save_wifi` 写 flash（`main.rs:435-444`），日志只有固定串 `wifi: 凭据已保存/保存失败`。
+- `WifiCredentials` 的 `Debug` 手写为 `ssid: <redacted>, password: <redacted>`（`wifi.rs:39-44`），
+  杜绝 `{:?}` 泄漏。
+- 状态对象字段固定（`status.rs` 的 `wifi:{connected,ipv4}`），不含 ssid/口令；
+  全仓 grep `ssid|password|credentials` 的 30 处命中里**没有一处**把凭据写进日志、状态或错误文本。
+- CONFIG 读回只走 `DeviceConfig`，其结构体无凭据字段。
+
+### 8.5.4 `wifi.rs` 与 `esp_rtos::start` 位置
+
+- ✅ **`stack()` 在 `run()` 之前取出**：`main.rs:496` `let stack = sta.stack();`（`wifi.rs:119-121`
+  是 `&self`，文档也写明"请在进入 `Sta::run` 之前取出并复制"），随后 `main.rs:566` 把它交给
+  `OtaServer::serve(stack, HTTP_PORT)`，`main.rs:570` 才是 `sta.run(&mut wifi_bridge)`。
+- ⚠️ `esp_rtos::start` 的位置：**不是官方示例的顺序，但被 esp-rtos 0.4.0 显式支持**。
+  - 本实现：`main.rs:150-155` 先 `executor.run(|spawner| spawner.spawn(radio_app(..)))`，
+    `esp_rtos::start(timg0.timer0, FROM_CPU_INTR0)` 在 **任务内部**（`main.rs:206-210`，`App::new` 的第一条语句）。
+  - 官方示例顺序（`esp-rtos-0.4.0/src/lib.rs:114-128`）是先 `esp_rtos::start(...)` 再跑执行器；
+    `embassy/mod.rs:177-181` 也写"thread-mode executor … 需要先启动调度器"。
+  - **但** `embassy/mod.rs:280-286` 明确写着："*The main task may start the scheduler from inside this
+    executor, so we cannot require the scheduler to run already.*"，随后的守卫是
+    `#[cfg(multi_core)]`。ESP32-C3 是单核 ⇒ 该 cfg 关闭。**二进制层面已证实**：radio ELF 中
+    搜不到守卫字符串 `scheduler is not running on the current CPU`（`present = False`），
+    而 `esp_rtos::start` 的断言串存在（`present = True`）。
+  - 线程模式断言（`lib.rs:404-405`：必须 thread mode + ProCpu）在执行器 poll 内成立。
+  - **上板风险（需实测，按风险从高到低）**：
+    1. **栈共用**：`esp_rtos::start` 会把"当前上下文"变成 esp-rtos 主任务，并用
+       `_stack_start_cpu0/_stack_end_cpu0`（`lib.rs:413-419`）取栈边界。此处当前上下文就是执行器线程，
+       因此**主任务与 `radio_app` 共用同一栈**。深层异步调用链可能静默溢出（代码已把
+       `HostResources`/`StackResources` 放堆上减轻，`main.rs:473-476`）。上板需观察是否出现
+       栈溢出复位（`panic-halt` 表现为停机）。
+    2. **隐式前置条件**：在 `esp_rtos::start` 之前不得出现任何依赖调度器的异步操作
+       （`Timer`/`Instant::now()`/esp-radio 控制器）。当前 `radio_app` 的第一步就是 `App::new`
+       且 `start` 是其中第一条语句，✅ 满足；但**这是脆弱的**——日后在它之前插入一个 `await`
+       或 `RfController` 创建就会踩坑。建议在 `radio_app`/`App::new` 处加注释（现有注释已部分说明）。
+    3. **依赖实现注释而非公开契约**：官方示例顺序是"先 start 后 run"。升级 esp-rtos 时该行为可能变化，
+       建议上板前把这一条列入回归项。
+    4. `#[ram(reclaimed)]` 无线堆（`main.rs:139-140`，`radio/mod.rs:63`）取自 bootloader 回收区，
+       依赖 ESP-IDF 兼容 bootloader 且该 RAM 真被释放；换 bootloader 配置需重新验证。
+- 其他（INFO）：`wifi.rs:147-151` 固定用 `Wpa2Personal(password)`，开放网络/WPA3 不在支持范围
+  （协议未定义，属产品选择）。
+- 其他（INFO）：无线路径**无 `unwrap()/expect()/panic!/unreachable!`**（对 `src/radio/**` grep 无命中）。
+
+### 8.5.5 无线分支的调度与阻塞（`main.rs` join5）
+
+- `main.rs:548-572` 用 `join5`（温控 `step` 循环 / `net_runner` / BLE / HTTP OTA / STA），
+  温控分支用 `Timer::after_millis(IDLE_MS=2).await` 让出执行器；`step` 内**无 `await`**
+  （`main.rs:354-357` 注释 + 通读确认），因此所有 `RefCell` 借用不跨挂起点。
+- ⚠️ 但 `step() → drain_mailbox()` 里有**同步 flash 写**（保存配置/凭据，`main.rs:437,451`），
+  会阻塞同一个执行器上的 BLE/HTTP/Wi-Fi 数十毫秒。`protocol/README.md` 只要求"无线不得阻塞本地温控"，
+  本地温控与它们在**同一任务**里，顺序执行 ⇒ 不违反协议；上板需确认这不触发 HTTP 上传超时
+  （socket 超时 30 s，`http.rs:61`）。
+
+## 8.6 `on_boot` 复用 `thermal_core::boot::decide` —— ✅ 等价
+
+- `thermal-controller/src/ota.rs:146`：`match boot::decide(map_state(state), self_check_ok)`。
+- `Confirm` → `set_current_ota_state(Valid)` → `BootOutcome::Confirmed`（:148-151）；
+  `Rollback` → `set_current_ota_state(Invalid)` + `activate_next_partition()` → `RolledBack`（:153-159）；
+  `None` → `NotPending`（:161）；构造/读取失败 → `Unknown`（:137,143,150,157）。
+- `map_state`（:169-179）覆盖 `New/PendingVerify/Valid/Invalid/Aborted`，并用 `_ => Undefined` 兜底
+  `#[non_exhaustive]` 的未来取值；策略层对 `Undefined` 返回 `None`（`boot.rs:55-58`）⇒ 不动 otadata，安全。
+- 与旧实现的等价性：旧代码是"非 New/PendingVerify 直接返回 NotPending"，新代码由 `decide` 对同样 4 个
+  状态返回 `None` ⇒ **逐状态等价**；`thermal-core/tests/boot.rs` 用
+  `decide_covers_all_six_states_times_two`（6 状态 × 2 自检）、`pending_states_are_the_only_ones_acted_on`、
+  `confirmed_or_already_rolled_back_images_are_left_alone` 三个用例把该策略钉住（§8.1 全绿）。
+- 文档化限制保留：`:126-132` 说明 bootloader 侧自动回滚需要 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`，
+  espflash 预编译 bootloader 默认未开 ⇒ "自检失败 → 主动标记 Invalid + 切槽"是本固件的回滚职责；
+  **上板必须验证**（见 §8.10）。
+
+## 8.7 复核 P-1：`Vs` 是否存在运行时测量路径 —— 结论：**lead 的论断成立**
+
+硅与工具链证据（ESP-IDF 6.0.2 源码 + esp-hal 1.2.3）：
+
+```text
+components/soc/esp32c3/include/soc/adc_channel.h
+  ADC1_GPIO0_CHANNEL 0 … ADC1_GPIO4_CHANNEL 4     ← ADC1 只有 GPIO0..GPIO4
+  ADC2_GPIO5_CHANNEL 0                            ← ADC2 只有 GPIO5
+components/soc/esp32c3/include/soc/soc_caps.h
+  :99  SOC_ADC_CHANNEL_NUM(PERIPH_NUM)  ((PERIPH_NUM==0)? 5 : 1)
+  :100 SOC_ADC_MAX_CHANNEL_NUM          (5)
+ESP-IDF 6.0.2 全 components 目录 grep "ADC_CHANNEL_VDD" → 无任何命中（C3 没有内部 VDD 通道）
+```
+
+本板占用（`Rev I 固件交接.md:26-40` + 实现）：GPIO0/GPIO1 = 测速、GPIO3 = NTC（就是被测信号本身）、
+GPIO4 = fan_a PWM、GPIO5 = PUMP_EN。**GPIO2 未被交接文档分配、固件中也没有任何引用**，
+但它同样没有连到 3.3 V 轨（交接文档 GPIO 表与接线表都没有该网络）。
+另外 ADC2（GPIO5）在 ESP32-C3 上与射频共用，本项目又启用了 Wi-Fi，进一步不可用。
+
+⇒ **没有运行时测 Vs 的通路**；"实测"只能是台面标定后写进配置 `ntcSupplyMv`。lead 的定论正确，
+`INTERFACES.md:17-21` 的说明与 `hw/ntc.rs` 注释方向正确。
+
+⚠️ 但 `INTERFACES.md:18` 的理由有一处**事实错误**（见 N-1）：它写「GPIO0/1/2 已作测速输入」，
+而实际只有 GPIO0/GPIO1 是测速（fan_b 测速在 GPIO10），GPIO2 是**未分配**引脚。
+结论不变，但理由应改成"PCB 未把 3.3 V 轨引到任何 ADC 引脚（GPIO2 未分配且未接该网络）"。
+
+## 8.8 仓库一致性（README / firmware/README / INTERFACES / protocol）
+
+已更新且与实现一致 ✅：
+
+| 文档 | 与实现/实测的对应 | 结论 |
+| --- | --- | --- |
+| `README.md:22,31` | radio 构建命令；"实测产物：默认 139,696 B，`--features radio` 849,952 B（槽上限 1,966,080）" | ✅ 与 §8.3 实测**逐位一致** |
+| `protocol/README.md:98` | 409 行 | ✅ 与 `http.rs:54,186-189` 一致 |
+| `protocol/README.md:104-105` | "令牌只在镜像成功写入 inactive 槽并切换启动分区后才核销；失败不消耗；同一时刻只允许一个会话" | ✅ 与 `http.rs:74-87,205,285-294` 一致 |
+| `firmware/README.md:62,64` | 两种构建的 ELF/镜像尺寸与占用率表 | ✅ 与实测一致 |
+| `firmware/README.md:108,114` | OTA 流式校验用 `thermal_core::ota::ImageValidator`；回滚策略 `thermal_core::boot::decide` | ✅ |
+| `firmware/README.md:27-28` | target 目录 `../../../thermal-fw-target` = `C:\Users\77077\thermal-fw-target` | ✅ 与 `cargo metadata` 一致 |
+| `INTERFACES.md:17-21,243-244,349` | Vs 说明、`ImageValidator` 签名、`hw/ntc.rs` 描述 | ✅（除 N-1 的 GPIO2 措辞） |
+| `firmware/README.md` Flash 布局表 | 分区表 | ✅ 第一轮已用 espflash 比对 |
+
+新发现（见问题清单）：**N-1**（INTERFACES GPIO2 措辞）、**N-2**（仓库 .bin 非冻结修订产物）、
+**N-3**（BLE 写响应早于落盘）、**N-4**（令牌核销时序的 INFO 说明）、
+**N-5**（`mobile/AUDIT.md` 状态码表缺 409，且列了协议没有的 403）。
+
+## 8.9 问题清单更新
+
+| 编号 | 首轮结论 | 本轮状态 |
+| --- | --- | --- |
+| **P-1** Vs 无实测路径 | 中 | **已定论（关闭为文档问题）**：运行时确无测量通路（§8.7，硅证据），"实测"= 台面标定写入 `ntcSupplyMv`，已写进 `INTERFACES.md:17-21` 与 `hw/ntc.rs`。残留 N-1（措辞） |
+| **P-2** 仓库 .bin 与源码不符 | 低 | **仍存在（更新）**：本轮证明构建是确定性的，故哈希差异 = 修订不同；当前 .bin `8F592A9D…`(139,696) ≠ 冻结修订构建 `3DBE378B…`(139,696) → 见 N-2 |
+| **P-3** `esp_app_desc.idf_ver="0.0.0"` | 观察 | 仍存在（无影响，OTA 路径不读该字段） |
+| **P-4** 失败上传烧令牌 | 低 | **已修 ✅**：`TokenGate::check`（只读 `UploadToken::verify`）在请求开始，`consume` 只在 `finish()` 成功切槽后（`http.rs:74-87,205,285-294`）；协议 `:104-105` 同步更新 |
+| **P-5** 旧夹具/旧实现自洽但错 | 过程 | 已修（真实镜像夹具 + 30 个 ota 用例，§8.1） |
+| **P-6** 并发编辑导致瞬时编译失败 | 信息 | 本轮冻结修订上无此现象（§8.2 两次强制重编均 0 warning） |
+
+**本轮新增**：
+
+- **N-1【低｜文档】** `firmware/INTERFACES.md:18` 写「GPIO0/1/2 已作测速输入」，实际 GPIO2 **未分配**
+  （测速为 GPIO0/GPIO1/GPIO10，见 `Rev I 固件交接.md:28-35` 与 `main.rs:298`）。
+  影响：仅为推理依据的准确性；结论（无 Vs 测量通路）不变。
+  复现：`grep -n "GPIO2" "Rev I 固件交接.md" firmware/INTERFACES.md firmware/thermal-controller/src -r`。
+  建议：改为"GPIO2 未分配且未接 3.3 V 轨，PCB 未把电源轨引到任何 ADC 引脚（ADC2/GPIO5 与 Wi-Fi 共用）"。
+- **N-2【低｜产物】** `firmware/thermal-controller.bin`（`8F592A9D…`，139,696 B，00:59:12）
+  不是冻结修订的构建结果（冻结修订重建为 `3DBE378B…`，同为 139,696 B）。
+  影响：拿它做 OTA 冒烟等同于测"上一个修订"。建议收尾时重新生成，或在 `firmware/README.md`
+  标注该文件为构建产物、以源码为准（与 P-2 同一建议）。
+- **N-3【低｜协议语义】** `protocol/README.md:33` 说"末片成功响应表示 JSON 已校验并**应用/持久化**"，
+  而实现是：BLE 侧**同步完成校验**并把动作投进 `Mailbox`（`radio/mod.rs:115-120`），
+  真正"应用 + 写 flash"在温控主循环的下一次迭代完成（`main.rs:357-359,416-445`，间隔 ≤ 2 ms，
+  flash 写本身再耗时数十 ms）。
+  影响：手机在收到写响应后**立刻**回读配置/状态，理论上可能读到旧值（窗口 ≥ 2 ms + flash 写时长）；
+  另外 `Mailbox.config` 是**单槽**（`radio/mod.rs:72`），同一窗口内的两次配置写会后者覆盖前者，
+  而两者都已收到成功响应。
+  复现/上板验证：BLE 写 CONFIG 后立即写 `0x03` 读快照，比对是否已是新值；连续两次写观察是否丢一次。
+  建议：要么在文档中把措辞改为"已校验并入队，随后由本地循环应用/持久化"，
+  要么把 `apply_config` 改成同步应用（`Shared` 可直接改，只有 PWM 需要主循环）。
+- **N-4【信息｜时序】** 令牌有效期在**请求开始**判定，上传跨越 5 分钟仍会成功返回 200 且
+  `consume` 失败被忽略（`http.rs:204,290-294` 有注释）。语义上仍是"最多成功一次"，无安全影响；
+  建议在协议里补一句"令牌在请求受理时判定有效性"。
+- **N-5【低｜文档/手机端】** `protocol/README.md:98` 已定义 **409**（已有 OTA 会话进行中），
+  但 `mobile/AUDIT.md:217-227` 的状态码表**没有 409**，反而列了协议中不存在的 **403**
+  （标注"协议未列（保留兼容）"）；`mobile/web/app.js` 也没有 409 分支（会落到兜底文案）。
+  影响：多设备/并发上传时手机提示为通用"设备拒绝固件上传（HTTP 409）"，可接受但不精确。
+  复现：`grep -n "409\|403" mobile/AUDIT.md protocol/README.md`。建议由手机端 owner 补一行 409
+  （并说明 403 不在协议内）。
+
+## 8.10 未验证项（仍需真机/真环境）
+
+1. **烧录与启动**：两种镜像实际烧到 C3、启动日志（`safe: PUMP_EN=0 FAN_EN=0`）、
+   `#[ram(reclaimed)]` 无线堆是否可用、`radio_app` 是否稳定运行（§8.5.4 风险 1、2、4）。
+2. **BLE**：LE Secure Connections 配对与 bonding 落盘、20 字节分帧端到端、`0x03` 快照、
+   非加密连接必须失败、凭据不回显（本轮只做了代码级核对）。
+3. **HTTP OTA 端到端**：真实上传 849,952 B（radio）/139,696 B 镜像、401/400/409/413/500 的实际返回、
+   切槽重启、以及"自检失败 → 标记 Invalid + 切槽回滚"演练（§8.6 的限制：预编译 bootloader 不自动回滚）。
+4. **N-3 的时序**：写 CONFIG 后立即回读是否已是新值；同一窗口连写两次是否丢配置。
+5. **并发/阻塞**：`drain_mailbox` 的同步 flash 写期间 BLE/HTTP 是否超时（§8.5.5）。
+6. 其余真机项与上板清单沿用 §4、§5（PWM 反相波形、NTC 实物、测速、超温报警、两线/四线负载、
+   断网后本地温控继续运行、UART `DOWNLOAD` 后 ROM 握手）。
+
+## 8.11 本轮结论
+
+- 主机测试 **120/120 全绿**；两种构建 **exit=0 且 0 warning**；两种镜像在**仓库自己**的分区表下
+  **139,696 B / 849,952 B，均 ≤ 1,966,080**，且构建可复现。
+- 真实镜像矩阵（含 radio 镜像）在第一轮的全部结论上**保持不变**：接受、分片一致、篡改/截断被拒、边界不 panic。
+- 无线实现与 `protocol/README.md`（含新增 409 与令牌语义）**逐条一致**；凭据无外泄路径；
+  `stack()` 在 `run()` 之前取出；`esp_rtos::start` 的位置虽非官方示例顺序，但
+  **被 esp-rtos 0.4.0 显式支持（单核、守卫已编译掉，二进制已验证）**，剩余为上板风险清单。
+- `on_boot` 已确实复用 `thermal_core::boot::decide`，逐状态等价，`#[non_exhaustive]` 有安全兜底。
+- P-1 经硅级证据复核**成立**（无运行时 Vs 测量通路），仅其文档措辞有 1 处需更正（N-1）；
+  P-4（令牌先核销）**已修**；P-2 更新为 N-2；新增 3 条 LOW 与 1 条 INFO（N-3/N-4/N-5 及 N-1）。

@@ -15,10 +15,12 @@
 ## 1. 物理映射（固定，不可配置）
 
 **Vs（NTC 分压基准）说明**：交接文档要求 `Vs` 为"实测的 3.3 V 电源轨"。本板没有电源轨
-采样通路——ESP32-C3 的 ADC1 只有 GPIO0..GPIO4，其中 GPIO0/1/2 已作测速输入、GPIO4 作风扇
-PWM，GPIO3 是唯一的 NTC 输入，也没有内部 VDD 通道。因此 `Vs` 取**配置项 `ntcSupplyMv`**
-（默认 3300 mV，协议 v1 中为可配置字段）：上板时用万用表实测 3.3 V 轨后写入该配置即可，
-无需改固件。ADC 本身的线性度由 esp-hal 的 eFuse 校准（`AdcCalLine`）保证。
+采样通路——ESP32-C3 的 ADC1 只有 GPIO0..GPIO4（GPIO0/GPIO1/GPIO10 已作测速输入，GPIO4 作
+风扇 PWM，GPIO3 是唯一的 NTC 输入，GPIO2 未分配且 PCB 未把电源轨引到任何 ADC 引脚），
+C3 也没有内部 VDD 通道（`soc_caps.h` 无 `ADC_CHANNEL_VDD`；ADC2 仅 GPIO5，且与 Wi-Fi 共用）。
+因此 `Vs` 取**配置项 `ntcSupplyMv`**（默认 3300 mV，协议 v1 中为可配置字段）：上板时用万用表
+实测 3.3 V 轨后写入该配置即可，无需改固件。ADC 本身的线性度由 esp-hal 的 eFuse 校准
+（`AdcCalLine`）保证。
 
 | 逻辑输出 | PWM | 电源 EN | 测速 | 备注 |
 | --- | --- | --- | --- | --- |

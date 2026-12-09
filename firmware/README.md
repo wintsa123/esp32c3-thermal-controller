@@ -56,12 +56,13 @@ cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf
 两种构建产物路径相同（`target/.../release/thermal-controller`），**后构建的会覆盖前一个**。
 切换 feature 后请重新构建；需要同时保留两份时请自行复制。本机实测：
 
-| 构建 | ELF（含 debug=2） | 镜像 `.bin` | 占 OTA 槽 |
-| --- | ---: | ---: | ---: |
-| 默认（本地温控 + 串口） | 2,580,968 B | 139,696 B | 7.11% |
-| `--features radio` | 14,143,144 B | 849,952 B | 43.23% |
+| 构建 | ELF（含 debug=2） | 镜像 `.bin` | 占 OTA 槽 | 镜像 SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| 默认（本地温控 + 串口） | 2,580,968 B | 139,696 B | 7.11% | `3dbe378bc32c4ee0faecabc6bd4ddbd0a2a17632b28989f3e5c957e7693aa259` |
+| `--features radio` | 14,143,144 B | 849,952 B | 43.23% | `a1d2a9dd4cc8c6520899411e97536f69dffa7b7f9834c1f0e7c5614bf8033762` |
 
-OTA 槽容量 1,966,080 B，两种镜像都在上限内。
+OTA 槽容量 1,966,080 B，两种镜像都在上限内。构建是确定性的（同一源码两次构建镜像哈希一致）；
+本目录下的 `thermal-controller.bin` 与 `thermal-controller-radio.bin` 就是上表两份产物（构建产物，未纳入版本库）。
 
 ## 生成可烧录镜像
 
