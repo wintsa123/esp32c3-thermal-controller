@@ -45,6 +45,8 @@ pub struct Shared {
     pub faults: Faults,
     /// 最近一次温度（`None` = 不可用）。
     pub temperature_c: Option<f32>,
+    /// 最近一次 NTC 采样电压（伏；`None` = ADC 读取失败）。上板诊断用。
+    pub last_volts: Option<f32>,
     /// 三路输出状态（顺序同 [`OUTPUT_ORDER`]）。
     pub outputs: [OutputStatus; 3],
     /// OTA 状态。
@@ -55,10 +57,16 @@ pub struct Shared {
     pub ota_error: Option<String>,
     /// OTA 上传令牌（十六进制）。属于设备状态的一部分，不是凭据。
     pub upload_token: Option<String>,
+    /// 升级应答已排队发送，延迟复位以便手机收到结果。
+    #[cfg(feature = "radio")]
+    pub ota_reboot_at: Option<embassy_time::Instant>,
     /// Wi-Fi 是否已连接。
     pub wifi_connected: bool,
     /// IPv4 地址。
     pub ipv4: Option<String>,
+    /// ESP 热点配网状态；用户提供的 STA 凭据不进入状态对象。
+    #[cfg(feature = "radio")]
+    pub wifi_provisioning: crate::radio::wifi::ProvisioningStatus,
     /// 硬件初始化失败（PWM 等）：保持全部负载断电。
     pub hardware_fault: bool,
     /// 配置里的 PWM 频率与当前硬件频率不一致，需重启生效。
@@ -79,6 +87,7 @@ impl Shared {
             config,
             faults: Faults::default(),
             temperature_c: None,
+            last_volts: None,
             outputs: [
                 OutputStatus {
                     duty_percent: 0.0,
@@ -97,13 +106,34 @@ impl Shared {
             ota_progress_percent: 0,
             ota_error: None,
             upload_token: None,
+            #[cfg(feature = "radio")]
+            ota_reboot_at: None,
             wifi_connected: false,
             ipv4: None,
+            #[cfg(feature = "radio")]
+            wifi_provisioning: {
+                // 默认**开启热点配网**：设备一上电就有 192.168.4.1 可达，
+                // 于是 `GET /log`、`GET /status` 与 Wi-Fi OTA 在串口/BLE 都不好用
+                // 时仍然可用（热点是 WPA2 密码保护的本地链路）。
+                // 用户在 App 里关掉 `wifi.setEnabled` 后即不再开启。
+                let mut provisioning = crate::radio::wifi::ProvisioningStatus::default();
+                provisioning.set_enabled(true);
+                provisioning
+            },
             hardware_fault: false,
             restart_required: false,
             restart_pending_ticks: 0,
             tick_index: 0,
         }
+    }
+
+    /// 接收、校验、切槽到重启期间只允许一个 OTA 会话。
+    #[cfg(feature = "radio")]
+    pub fn ota_busy(&self) -> bool {
+        matches!(
+            self.ota_state,
+            OtaState::Receiving | OtaState::Verifying | OtaState::Applying
+        )
     }
 
     /// 设备名（来自配置）。
@@ -137,11 +167,16 @@ impl Shared {
     /// 因此这里比较"配置频率 vs 当前硬件频率"，不一致就置 `restart_required`，
     /// 由 `main` 延时软件复位让新频率生效。
     pub fn apply_config(&mut self, config: DeviceConfig, pwm: Option<&Pwm>) {
-        for (index, id) in OUTPUT_ORDER.iter().enumerate() {
-            let wanted = frequency_of(&config, *id);
-            let active = pwm.and_then(|pwm| pwm.frequency_hz(index));
-            if active != Some(wanted) {
-                self.restart_required = true;
+        // PWM 不可用（初始化失败）时不要置 `restart_required`：那会导致"改一次配置就重启一次"，
+        // 而重启后 PWM 依旧失败、自检依旧失败，形成无意义的重启循环。
+        // 此时负载本来就由 `hardware_fault` 强制断电，重启不会让频率生效。
+        if pwm.is_some() {
+            for (index, id) in OUTPUT_ORDER.iter().enumerate() {
+                let wanted = frequency_of(&config, *id);
+                let active = pwm.and_then(|pwm| pwm.frequency_hz(index));
+                if active != Some(wanted) {
+                    self.restart_required = true;
+                }
             }
         }
         self.config = config;
@@ -184,11 +219,16 @@ pub fn tick(shared: &mut Shared, io: &mut Io<'_>, tick_ms: u32) {
         shared.restart_pending_ticks = shared.restart_pending_ticks.saturating_add(1);
     }
 
+    // 配置里的 `ntcSupplyMv` 即时生效：它只参与换算与门限计算，不涉及硬件寄存器，
+    // 所以不必像 PWM 频率那样靠复位。否则用户在台面重新标定后，值会被静默丢弃。
+    io.ntc.set_supply_mv(shared.config.ntc_supply_mv);
+
     // ---- 1. NTC 采样与故障判定 ----
     let supply_volts = io.ntc.supply_volts();
     let volts = io.ntc.sample_volts();
     let (temperature_c, ntc_fault) = thermal_core::ntc::read_temperature(volts, supply_volts);
     shared.temperature_c = temperature_c;
+    shared.last_volts = volts;
 
     let mut faults = Faults::default();
     match ntc_fault {

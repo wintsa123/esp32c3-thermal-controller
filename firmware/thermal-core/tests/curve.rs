@@ -54,15 +54,15 @@ fn interpolation_never_panics_on_dirty_input() {
 #[test]
 fn validate_accepts_boundaries() {
     assert!(curve::validate(&fan_curve()).is_ok());
-    assert!(curve::validate(&[Node::new(-40.0, 0.0), Node::new(150.0, 100.0)]).is_ok());
+    assert!(curve::validate(&[Node::new(0.0, 0.0), Node::new(90.0, 100.0)]).is_ok());
 
     let sixteen: Vec<Node> = (0..16)
-        .map(|index| Node::new(-40.0 + index as f32 * 10.0, index as f32))
+        .map(|index| Node::new(index as f32 * 6.0, index as f32))
         .collect();
     assert!(curve::validate(&sixteen).is_ok());
 
     let seventeen: Vec<Node> = (0..17)
-        .map(|index| Node::new(-40.0 + index as f32 * 10.0, 0.0))
+        .map(|index| Node::new(index as f32 * 5.0, 0.0))
         .collect();
     assert_eq!(curve::validate(&seventeen), Err(ConfigError::Curve));
 }
@@ -91,11 +91,11 @@ fn validate_rejects_node_count_and_monotonicity() {
 #[test]
 fn validate_rejects_out_of_range_values() {
     assert_eq!(
-        curve::validate(&[Node::new(-40.1, 0.0), Node::new(25.0, 10.0)]),
+        curve::validate(&[Node::new(-0.1, 0.0), Node::new(25.0, 10.0)]),
         Err(ConfigError::Curve)
     );
     assert_eq!(
-        curve::validate(&[Node::new(25.0, 0.0), Node::new(150.1, 10.0)]),
+        curve::validate(&[Node::new(25.0, 0.0), Node::new(90.1, 10.0)]),
         Err(ConfigError::Curve)
     );
     assert_eq!(
@@ -106,12 +106,16 @@ fn validate_rejects_out_of_range_values() {
         curve::validate(&[Node::new(25.0, 0.0), Node::new(30.0, 100.1)]),
         Err(ConfigError::Curve)
     );
+    assert_eq!(
+        curve::validate(&[Node::new(25.0, f32::NAN), Node::new(30.0, 10.0)]),
+        Err(ConfigError::Curve)
+    );
 }
 
 #[test]
 fn constants_match_contract() {
     assert_eq!(thermal_core::curve::MIN_NODES, 2);
     assert_eq!(thermal_core::curve::MAX_NODES, 16);
-    assert_eq!(thermal_core::curve::TEMP_MIN_C, -40.0);
-    assert_eq!(thermal_core::curve::TEMP_MAX_C, 150.0);
+    assert_eq!(thermal_core::curve::TEMP_MIN_C, 0.0);
+    assert_eq!(thermal_core::curve::TEMP_MAX_C, 90.0);
 }

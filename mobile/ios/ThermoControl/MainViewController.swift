@@ -58,7 +58,9 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
         NSLayoutConstraint.activate([
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            // 顶部不缩进到安全区：由页面用 env(safe-area-inset-top) 自己让开状态栏，
+            // 状态栏区域显示页面自身的深色渐变，而不是一块与页面断开固定底色。
+            webView.topAnchor.constraint(equalTo: view.topAnchor),
             webView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 

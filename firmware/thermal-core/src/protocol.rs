@@ -251,6 +251,11 @@ pub const UART_ERR_EXECUTION: &str = "ERR EXECUTION\r\n";
 const CONTROL_NAME_MAX_CHARS: usize = 24;
 /// SSID 长度上限（UTF-8 字节数）。
 const SSID_MAX_BYTES: usize = 32;
+/// WPA2-PSK 口令长度下限（字节）。
+const PASSWORD_MIN_BYTES: usize = 8;
+/// WPA2-PSK 口令长度上限（字节；`esp-radio` 的 `Password` 同样是 64 字节上限，
+/// 这里取 63 以符合 WPA2-PSK 的规范长度）。
+const PASSWORD_MAX_BYTES: usize = 63;
 
 /// CONTROL 特征对象（`protocol/README.md` 第「控制对象」节）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,8 +327,13 @@ struct WifiCredentialsWire {
 
 /// 解析 Wi-Fi 凭据对象。
 ///
-/// 无 `schemaVersion` 字段；SSID 1..=32 个 UTF-8 字节；整个 JSON 不超过
-/// [`WIFI_MAX_BYTES`]；密码允许为空串但字段必须存在；未知字段整体拒绝。
+/// 无 `schemaVersion` 字段；SSID 1..=32 个 UTF-8 字节；密码为空（开放网络）或
+/// 8..=63 字节（WPA2-PSK 的合法长度）；整个 JSON 不超过 [`WIFI_MAX_BYTES`]；
+/// 密码字段必须存在；未知字段整体拒绝。
+///
+/// 口令长度必须在**这里**就拦住：越界值如果放过去，`esp-radio` 的 `Password`
+/// 转换会失败，无线任务会把 `StationConfig::default()`（空 SSID、开放网络）
+/// 写进控制器，把已经连上的路由器配置覆盖掉。
 pub fn parse_wifi_credentials(json: &str) -> Result<WifiCredentials, ConfigError> {
     if json.len() > WIFI_MAX_BYTES {
         return Err(ConfigError::WifiCredentials);
@@ -332,6 +342,10 @@ pub fn parse_wifi_credentials(json: &str) -> Result<WifiCredentials, ConfigError
         serde_json::from_str(json).map_err(|_| ConfigError::WifiCredentials)?;
     let ssid_bytes = wire.ssid.as_bytes().len();
     if ssid_bytes == 0 || ssid_bytes > SSID_MAX_BYTES {
+        return Err(ConfigError::WifiCredentials);
+    }
+    let password_bytes = wire.password.as_bytes().len();
+    if password_bytes != 0 && !(PASSWORD_MIN_BYTES..=PASSWORD_MAX_BYTES).contains(&password_bytes) {
         return Err(ConfigError::WifiCredentials);
     }
     Ok(WifiCredentials {

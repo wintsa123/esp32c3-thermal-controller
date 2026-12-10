@@ -4,11 +4,12 @@
 //! 解析失败一律映射为 [`ConfigError::Json`]，不做部分应用。
 
 use crate::curve::{self, Node};
-use crate::ntc::{SUPPLY_MV_MAX, SUPPLY_MV_MIN};
+use crate::ntc::{OPERATING_TEMP_MAX_C, OPERATING_TEMP_MIN_C, SUPPLY_MV_MAX, SUPPLY_MV_MIN};
 use crate::num;
 use crate::SCHEMA_VERSION;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 use serde::{Deserialize, Serialize};
 
 /// 设备名长度上限（UTF-8 字符数）。
@@ -17,6 +18,8 @@ const DEVICE_NAME_MAX_CHARS: usize = 24;
 const MAX_FREQUENCY_HZ: u32 = 40_000;
 /// 每转脉冲数上限。
 const MAX_PPR: u8 = 16;
+/// 旧固件写入 Flash 的曲线和超温门限范围，不适用于新配置写入。
+const LEGACY_TEMP_RANGE: RangeInclusive<f32> = -40.0..=150.0;
 
 /// 逻辑输出 ID（物理映射固定，不可配置）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +85,7 @@ pub struct GroupConfig {
 pub struct DeviceConfig {
     pub schema_version: u32,
     pub device_name: String,
+    /// 达到或超过该温度即报警；可配置范围为 Rev I 的 NTC 工作区间。
     #[serde(serialize_with = "num::serialize_f32")]
     pub over_temp_c: f32,
     pub ntc_supply_mv: u32,
@@ -152,14 +156,44 @@ impl DeviceConfig {
         Ok(config)
     }
 
+    /// 只用于加载通过记录校验的 Flash 配置。迁移只改返回值，不改变持久化内容。
+    ///
+    /// 当前配置原样返回。若仅有旧温度范围差异，保留其他设置并迁移温度字段。
+    /// 新配置写入必须继续使用 [`Self::from_json`]。
+    pub fn from_stored_json(json: &str) -> Result<Self, ConfigError> {
+        let mut config: Self = serde_json::from_str(json).map_err(|_| ConfigError::Json)?;
+        match config.validate() {
+            Ok(()) => return Ok(config),
+            Err(ConfigError::OverTemp | ConfigError::Curve) => {}
+            Err(error) => return Err(error),
+        }
+
+        config.validate_with_temperature_range(&LEGACY_TEMP_RANGE)?;
+        config.over_temp_c = config
+            .over_temp_c
+            .clamp(OPERATING_TEMP_MIN_C, OPERATING_TEMP_MAX_C);
+        for group in &mut config.groups {
+            curve::clip_to_operating_range(&mut group.curve);
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
     /// 校验后序列化；非法配置不产出 JSON。
     pub fn to_json(&self) -> Result<String, ConfigError> {
         self.validate()?;
         serde_json::to_string(self).map_err(|_| ConfigError::Json)
     }
 
-    /// 完整校验（协议第「配置对象」节的全部规则）。
+    /// 完整校验协议配置和 Rev I 的 NTC 工作区间。
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_with_temperature_range(&(OPERATING_TEMP_MIN_C..=OPERATING_TEMP_MAX_C))
+    }
+
+    fn validate_with_temperature_range(
+        &self,
+        temperature_range: &RangeInclusive<f32>,
+    ) -> Result<(), ConfigError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(ConfigError::SchemaVersion);
         }
@@ -169,10 +203,7 @@ impl DeviceConfig {
             return Err(ConfigError::DeviceName);
         }
 
-        if !self.over_temp_c.is_finite()
-            || self.over_temp_c < curve::TEMP_MIN_C
-            || self.over_temp_c > curve::TEMP_MAX_C
-        {
+        if !temperature_range.contains(&self.over_temp_c) {
             return Err(ConfigError::OverTemp);
         }
 
@@ -234,7 +265,7 @@ impl DeviceConfig {
                     return Err(ConfigError::TachOutput);
                 }
             }
-            curve::validate(&group.curve)?;
+            curve::validate_in_range(&group.curve, temperature_range)?;
 
             let mut frequency: Option<u32> = None;
             for id in &group.outputs {
@@ -307,7 +338,7 @@ pub enum ConfigError {
     Curve,
     /// 名称长度不在 1..=24 个 UTF-8 字符。
     DeviceName,
-    /// 超温门限超出 -40..=150。
+    /// 超温门限不在 Rev I 的 NTC 工作区间（含非有限值）。
     OverTemp,
     /// 供电毫伏超出 2500..=3600。
     NtcSupply,

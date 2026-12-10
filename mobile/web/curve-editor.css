@@ -1,0 +1,154 @@
+.thermo-curve {
+  --curve-line: var(--line, #293b46);
+  --curve-muted: var(--muted, #a3b4bd);
+  --curve-accent: var(--mint, #8de9bf);
+  --curve-warning: var(--amber, #ffd37e);
+  margin-block-start: 16px;
+  min-width: 0;
+  background: var(--curve-surface, #111a1f);
+  color: var(--curve-text, #eaf3f5);
+  font-size: 13px;
+}
+
+.thermo-curve__heading,
+.thermo-curve__actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.thermo-curve__count {
+  color: var(--curve-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.thermo-curve__chart {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  max-width: 560px;
+  height: auto;
+  margin: 8px auto 0;
+  border: 1px solid var(--curve-line);
+  border-radius: 10px;
+  background: #0d171e;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.thermo-curve__plot {
+  fill: #14222a;
+  cursor: crosshair;
+}
+
+.thermo-curve__grid,
+.thermo-curve__line,
+.thermo-curve__point {
+  vector-effect: non-scaling-stroke;
+}
+
+.thermo-curve__grid,
+.thermo-curve__tick,
+.thermo-curve__axis,
+.thermo-curve__line {
+  pointer-events: none;
+}
+
+.thermo-curve__grid { stroke: var(--curve-line); }
+.thermo-curve__tick { fill: var(--curve-muted); font-size: 11px; }
+.thermo-curve__axis { fill: #d7e6eb; font-size: 12px; }
+
+.thermo-curve__line {
+  fill: none;
+  stroke: var(--curve-accent);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.thermo-curve__point {
+  fill: #14222a;
+  stroke: var(--curve-accent);
+  stroke-width: 2;
+  cursor: grab;
+}
+
+.thermo-curve__chart:active .thermo-curve__point { cursor: grabbing; }
+.thermo-curve__point.is-selected { fill: var(--curve-accent); stroke: #f2fff9; }
+
+.thermo-curve__point.is-invalid {
+  fill: #14222a;
+  stroke: var(--curve-warning);
+  stroke-dasharray: 2 2;
+}
+
+.thermo-curve__point.is-invalid.is-selected { fill: #604b2e; }
+
+.thermo-curve__hint,
+.thermo-curve__warning,
+.thermo-curve__message {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.thermo-curve__hint { color: var(--curve-muted); }
+.thermo-curve__warning, .thermo-curve__message { color: var(--curve-warning); }
+.thermo-curve__warning:empty, .thermo-curve__message:empty { margin: 0; }
+
+.thermo-curve__fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-block-start: 12px;
+}
+
+.thermo-curve .thermo-curve__field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--curve-muted);
+  font-size: 12px;
+}
+
+.thermo-curve__field:first-child { grid-column: 1 / -1; }
+
+.thermo-curve .thermo-curve__field :is(select, input) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 7px 9px;
+  border: 1px solid var(--curve-line);
+  border-radius: 8px;
+  background: #0d171e;
+  color: #e8f0f1;
+  color-scheme: dark;
+  font: inherit;
+  font-size: 16px;
+}
+
+.thermo-curve .thermo-curve__field [aria-invalid="true"] { border-color: var(--curve-warning); }
+.thermo-curve__actions { margin-block-start: 8px; }
+
+.thermo-curve__actions button {
+  min-height: 44px;
+  padding: 7px 11px;
+  border: 1px solid var(--curve-line);
+  border-radius: 8px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.thermo-curve__add { background: #23352e; color: #c1f2d7; }
+.thermo-curve__remove { background: #281a19; color: #ffb1a9; }
+.thermo-curve__actions button:disabled { opacity: .5; cursor: not-allowed; }
+
+.thermo-curve :is(button, input, select):focus-visible {
+  outline: 2px solid var(--curve-accent);
+  outline-offset: 2px;
+}

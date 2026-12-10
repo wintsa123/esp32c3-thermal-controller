@@ -5,8 +5,10 @@
 //! 结构体字段与签名仍与 `INTERFACES.md` 第 2.2 节一致。
 
 use crate::config::ConfigError;
+pub use crate::ntc::{OPERATING_TEMP_MAX_C as TEMP_MAX_C, OPERATING_TEMP_MIN_C as TEMP_MIN_C};
 use crate::num;
-use core::fmt;
+use alloc::vec::Vec;
+use core::{fmt, ops::RangeInclusive};
 use serde::de::{Error as DeError, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -14,10 +16,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub const MIN_NODES: usize = 2;
 /// 曲线最多节点数。
 pub const MAX_NODES: usize = 16;
-/// 允许的最低温度（°C）。
-pub const TEMP_MIN_C: f32 = -40.0;
-/// 允许的最高温度（°C）。
-pub const TEMP_MAX_C: f32 = 150.0;
 
 /// 曲线节点：温度（°C）+ 接口释放占空比（%）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,20 +121,23 @@ pub fn interpolate(nodes: &[Node], temperature_c: f32) -> f32 {
     clamp_duty(last.duty_percent)
 }
 
-/// 校验曲线：2..=16 个节点、温度严格递增且在 -40..=150、占空比 0..=100。
+/// 校验曲线：2..=16 个节点、温度在 NTC 工作区间内且严格递增、占空比 0..=100。
 pub fn validate(nodes: &[Node]) -> Result<(), ConfigError> {
+    validate_in_range(nodes, &(TEMP_MIN_C..=TEMP_MAX_C))
+}
+
+pub(crate) fn validate_in_range(
+    nodes: &[Node],
+    temperature_range: &RangeInclusive<f32>,
+) -> Result<(), ConfigError> {
     if nodes.len() < MIN_NODES || nodes.len() > MAX_NODES {
         return Err(ConfigError::Curve);
     }
     let mut previous: Option<f32> = None;
     for node in nodes {
-        if !node.temperature_c.is_finite() || !node.duty_percent.is_finite() {
-            return Err(ConfigError::Curve);
-        }
-        if node.temperature_c < TEMP_MIN_C || node.temperature_c > TEMP_MAX_C {
-            return Err(ConfigError::Curve);
-        }
-        if node.duty_percent < 0.0 || node.duty_percent > 100.0 {
+        if !temperature_range.contains(&node.temperature_c)
+            || !(0.0..=100.0).contains(&node.duty_percent)
+        {
             return Err(ConfigError::Curve);
         }
         if let Some(previous_temperature) = previous {
@@ -147,6 +148,43 @@ pub fn validate(nodes: &[Node]) -> Result<(), ConfigError> {
         previous = Some(node.temperature_c);
     }
     Ok(())
+}
+
+/// 将已按旧规则校验的曲线裁剪到 NTC 工作区间，不改变区间内的折线。
+pub(crate) fn clip_to_operating_range(nodes: &mut Vec<Node>) {
+    let (Some(first), Some(last)) = (nodes.first(), nodes.last()) else {
+        return;
+    };
+    let clips_lower = first.temperature_c < TEMP_MIN_C;
+    let clips_upper = last.temperature_c > TEMP_MAX_C;
+    if !clips_lower && !clips_upper {
+        return;
+    }
+
+    // 删除旧节点前求边界值，保留跨边界线段的斜率以及端点外的常值。
+    let lower = Node::new(TEMP_MIN_C, interpolate(nodes, TEMP_MIN_C));
+    let upper = Node::new(TEMP_MAX_C, interpolate(nodes, TEMP_MAX_C));
+    nodes.retain(|node| (TEMP_MIN_C..=TEMP_MAX_C).contains(&node.temperature_c));
+
+    match nodes.as_slice() {
+        [] => nodes.extend([lower, upper]),
+        // 若只剩一个恰好在边界的节点，补另一端点，保证至少两个节点。
+        [only] if only.temperature_c == TEMP_MIN_C => nodes.push(upper),
+        [only] if only.temperature_c == TEMP_MAX_C => nodes.insert(0, lower),
+        _ => {
+            // 每侧最多补一个节点，而且该侧至少已删除一个节点，故不会超出节点上限。
+            if clips_lower && nodes[0].temperature_c > TEMP_MIN_C {
+                nodes.insert(0, lower);
+            }
+            if clips_upper
+                && nodes
+                    .last()
+                    .is_some_and(|node| node.temperature_c < TEMP_MAX_C)
+            {
+                nodes.push(upper);
+            }
+        }
+    }
 }
 
 fn clamp_duty(duty: f32) -> f32 {

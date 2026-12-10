@@ -47,14 +47,14 @@ cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf
 ELF：`C:\Users\77077\thermal-fw-target\riscv32imc-unknown-none-elf\release\thermal-controller`
 （即 `.cargo/config.toml` 中 `target-dir` 下同名的目标目录）。
 
-带无线（BLE + Wi-Fi + 局域网 OTA）：
+带无线（BLE 直传 OTA + Wi-Fi 热点 / STA OTA）：
 
 ```powershell
 cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf --features radio
 ```
 
 两种构建产物路径相同（`target/.../release/thermal-controller`），**后构建的会覆盖前一个**。
-切换 feature 后请重新构建；需要同时保留两份时请自行复制。本机实测：
+切换 feature 后请重新构建；需要同时保留两份时请自行复制。1.0.0 留档构建数据（不代表新版镜像大小）：
 
 | 构建 | ELF（含 debug=2） | 镜像 `.bin` | 占 OTA 槽 | 镜像 SHA-256 |
 | --- | ---: | ---: | ---: | --- |
@@ -62,7 +62,7 @@ cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf
 | `--features radio` | 14,143,144 B | 849,952 B | 43.23% | `a1d2a9dd4cc8c6520899411e97536f69dffa7b7f9834c1f0e7c5614bf8033762` |
 
 OTA 槽容量 1,966,080 B，两种镜像都在上限内。构建是确定性的（同一源码两次构建镜像哈希一致）；
-本目录下的 `thermal-controller.bin` 与 `thermal-controller-radio.bin` 就是上表两份产物（构建产物，未纳入版本库）。
+构建产物 `.bin` 不纳入版本库。供 Android OTA 使用的 1.1.0 镜像须以 `--features radio` 构建，使用 `save-image` 时不要传 `--merge`。
 
 ## 生成可烧录镜像
 
@@ -105,8 +105,7 @@ ROM 下载模式；应答 `OK DOWNLOAD GPIO9=LOW RESET`，之后由连接 J5 RX/
 
 ## OTA
 
-手机经加密 BLE 授权取得一次性令牌后，在同一局域网内向设备明文 HTTP `POST /api/v1/ota`
-上传原始应用镜像。固件**边收边流式校验**（`thermal_core::ota::ImageValidator`，1.875 MiB
+Wi-Fi OTA 经加密 BLE 取得一次性令牌后，在路由器网络或 ESP 热点内向设备明文 HTTP `POST /api/v1/ota` 上传原始应用镜像；BLE OTA 通过已配对加密的 GATT 直接分帧传输，不需要 Wi-Fi 或令牌。两个通道共用一套 OTA 分区写入逻辑，同一时刻仅允许一个 OTA 会话。固件**边收边流式校验**（`thermal_core::ota::ImageValidator`，1.875 MiB
 上限远大于 SRAM，无法整包缓冲），写入非活动槽；只有校验通过才切槽并把新槽标记为 `New`，
 失败路径一律放弃，不留可启动的半写入槽。令牌只在切槽成功后核销，失败的上传可在剩余有效期
 （5 分钟）内直接重试。响应码约定见 `protocol/README.md`。
@@ -119,14 +118,12 @@ ROM 下载模式；应答 `OK DOWNLOAD GPIO9=LOW RESET`，之后由连接 J5 RX/
 ## 功能边界
 
 - 温控在本地运行，断网或 BLE 断开不影响；手机只做配置与监视。
-- 探头短路、断线、ADC 失败或超过 `overTempC`（默认 90 °C）时蜂鸣并请求风扇全速；水泵保持
+- 探头短路、断线、ADC 失败或达到 `overTempC`（默认及上限 90 °C）时蜂鸣并请求风扇全速；水泵保持
   自身曲线与保护。
 - 三路 PWM 为反相开漏语义：协议 `dutyPercent` 是接口第 4 脚的释放时间比例，LEDC 的 GPIO
   高电平比例取 `100 - dutyPercent`。`two_wire` 负载只用 GPIO5/GPIO6 启停。
-- 配置与 Wi-Fi 凭据保存在 `storage` 分区（双槽 + CRC，A/B 轮换）；凭据不会出现在状态、
-  日志或错误文本中，但**明文存于 flash**，需要保密须启用 flash encryption。
+- 配置与路由器凭据保存在 `storage` 分区（双槽 + CRC，A/B 轮换）；路由器凭据不进入状态或日志，但**明文存于 flash**，需要保密须启用 flash encryption。ESP 热点密码每次重新打开时随机生成，仅在内存中保存并经加密 BLE 状态读取。
 - 测速用 GPIO 边沿中断计数（ESP32-C3 无 PCNT 外设），窗口 1000 ms，每脉冲只计一个边沿。
-- 无线（`--features radio`）包含 BLE GATT 配置/状态/控制特征、Wi-Fi STA 配网与局域网
-  HTTP OTA 服务；关闭该 feature 时本地温控与串口功能不受影响。
+- 无线（`--features radio`）包含 BLE 配置/状态/OTA、路由器配网、ESP 热点和 HTTP OTA；关闭该 feature 时本地温控与串口功能不受影响。
 
 [esp-hal]: https://github.com/esp-rs/esp-hal

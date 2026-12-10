@@ -35,4 +35,4 @@ pub const WIFI_MAX_BYTES: usize = 256;
 pub const CONTROL_MAX_BYTES: usize = 256;
 pub const STATUS_MAX_BYTES: usize = 1024;
 pub const OTA_IMAGE_MAX_BYTES: u32 = 1_966_080;
-pub const FIRMWARE_VERSION: &str = "1.0.0";
+pub const FIRMWARE_VERSION: &str = env!("CARGO_PKG_VERSION");

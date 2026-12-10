@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Port = 'COM11',
     [int]$Baud = 115200,
     [int]$Seconds = 20
@@ -8,7 +8,7 @@ param(
 # 用途：验证 ESP32-C3 的 TX 是否真的接到了转串口，以及板子是否进入了 ROM 下载模式
 # （进入下载模式后上电，115200 下一定会打印 "ESP-ROM:esp32c3..."）。
 #
-# 用法：pwsh -File scripts/listen-serial.ps1 -Port COM11 -Seconds 20
+# 用法：powershell -File scripts\listen-serial.ps1 -Port COM11 -Seconds 20
 # 然后在监听期间给板上电（手动烧录时 J5.4/BOOT 需接 GND）。
 
 $ErrorActionPreference = 'Stop'
@@ -28,8 +28,9 @@ try {
             $read = $sp.Read($buffer, 0, $buffer.Length)
             if ($read -gt 0) {
                 $total += $read
-                $text = [Text.Encoding]::ASCII.GetString($buffer, 0, $read)
-                Write-Host ("[{0,6:N2}s] {1} 字节: {2}" -f $watch.Elapsed.TotalSeconds, $read, ($text -replace '[^\x20-\x7E\r\n]', '.'))
+                # 固件日志是 UTF-8（含中文），按 UTF-8 解码后再显示
+                $text = [Text.Encoding]::UTF8.GetString($buffer, 0, $read)
+                Write-Host ("[{0,6:N2}s] {1} 字节: {2}" -f $watch.Elapsed.TotalSeconds, $read, $text)
             }
         } catch [TimeoutException] {
         }

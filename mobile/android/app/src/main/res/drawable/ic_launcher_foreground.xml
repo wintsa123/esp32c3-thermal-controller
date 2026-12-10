@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 由 scripts/make-app-icon.py 根据 mobile/web/icon.svg 生成。 -->
+<vector xmlns:aapt="http://schemas.android.com/aapt" xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.755" android:scaleY="0.755">
+        <path android:pathData="M46 44H34l-7 7h-3M62 48h9l9-9h4" android:strokeWidth="4.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" android:strokeColor="#51D4C3" />
+        <path android:pathData="M20 46.8a4.2 4.2 0 1 1 0 8.4 4.2 4.2 0 1 1 0-8.4ZM88 34.8a4.2 4.2 0 1 1 0 8.4 4.2 4.2 0 1 1 0-8.4Z" android:strokeWidth="3.2" android:fillColor="#00000000" android:strokeColor="#76E7CD" />
+        <path android:pathData="M46 57V33a8 8 0 0 1 16 0v24a16 16 0 1 1-16 0Z" android:strokeWidth="6.5" android:strokeLineJoin="round" android:fillColor="#00000000">
+            <aapt:attr name="android:strokeColor">
+                <gradient android:type="linear" android:startX="41" android:startY="30" android:endX="67" android:endY="86">
+                    <item android:color="#B7FBE4" android:offset="0" />
+                    <item android:color="#68E9CA" android:offset="0.5" />
+                    <item android:color="#32C7B8" android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path android:pathData="M51 64V46a3 3 0 0 1 6 0v18a7.5 7.5 0 1 1-6 0Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="54" android:startY="43" android:endX="54" android:endY="79">
+                    <item android:color="#FFCF9D" android:offset="0" />
+                    <item android:color="#FF9D68" android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

@@ -652,3 +652,27 @@ fn token_hex_pads_nibbles() {
     assert_eq!(token.hex().as_str(), "000ff0ff123456789abcdef001020304");
     assert_eq!(token.hex().len(), 32);
 }
+
+#[test]
+fn hotspot_proof_matches_android_vector_without_consuming_the_token() {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let mut token = UploadToken::new();
+    assert_eq!(token.hotspot_proof(nonce, 11), None);
+    token.authorize([0x42; 16], 10);
+    let proof = token.hotspot_proof(nonce, 11).unwrap();
+    let hex: String = proof.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(
+        hex,
+        "37ab0b2d61eae0a572536434cb836f086308b11da35dce927002cb8a79dd909f"
+    );
+    assert_ne!(
+        token.hotspot_proof("00000000000000000000000000000000", 11),
+        Some(proof)
+    );
+    assert_eq!(token.hotspot_proof("not-a-nonce", 11), None);
+    assert_eq!(token.hotspot_proof("0123456789ABCDEF0123456789ABCDEF", 11), None);
+    assert_eq!(token.hotspot_proof(nonce, 10 + TOKEN_TTL_SECS), None);
+    let bearer = token.hex();
+    assert_eq!(token.consume(&bearer, 11), Ok(()));
+    assert_eq!(token.hotspot_proof(nonce, 12), None);
+}

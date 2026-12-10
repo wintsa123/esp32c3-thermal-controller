@@ -1,47 +1,17 @@
 //! 无线模块入口（feature = "radio"）。
 //!
-//! 本文件由 lead 维护；`ble.rs`、`wifi.rs`、`http.rs` 的协议实现由无线实现者维护。
-//! 关闭 `radio` feature 时本模块不参与编译，主构建只包含本地温控与串口功能。
-//!
-//! 接线方式（见 `task-7` 与 `firmware/.probe-radio/README.md`）：
-//!
-//! ```text
-//! 1. main.rs 在 esp_hal::init 之后调用 esp_rtos::start(timg0.timer0, FROM_CPU_INTR0)；
-//! 2. wifi::Sta::runner(WIFI, &mut NET_RESOURCES, seed) -> (Sta, embassy_net::Runner)；
-//! 3. sta.stack() 取出 Stack（Copy），在进入 sta.run() 之前使用；
-//! 4. 任务：net_runner.run() / ble::run(handlers, radio, resources) /
-//!    http::OtaServer::new(token, update).serve(stack, http::HTTP_PORT) / sta.run(&mut creds)。
-//! ```
-//!
-//! 凭据、配置持久化、令牌核销与 OTA 槽写入分别由 `src/store.rs`、`src/ota.rs`、`src/app.rs`
-//! 通过 `wifi::CredentialSource`、`ble::BleHandlers`、`http::{TokenGate, OtaUpdate}` 实现。
-//!
-//! # 适配层（本文件）
-//!
-//! 四个 trait 的薄适配结构体都在这里，**不修改** `app.rs` / `store.rs` / `ota.rs`：
-//!
-//! - [`BleBridge`]：`ble::BleHandlers`，把校验后的动作投进 [`Mailbox`]（见下）；
-//! - [`WifiBridge`]：`wifi::CredentialSource`，取凭据 / 上报 IPv4；
-//! - [`TokenBridge`]：`http::TokenGate`，`check` 走只读 `UploadToken::verify`；
-//! - [`OtaBridge`]：`http::OtaUpdate`，包装 `crate::ota::Session`。
-//!
-//! 分成四个小结构体而不是一个 `RadioBridge`，是为了满足借用检查：HTTP 分支需要
-//! `&mut dyn OtaUpdate`，BLE 分支需要 `&mut dyn BleHandlers`，两者不能同时从同一个值
-//! 借用。四个结构体各自持有 `&RefCell<..>`（不可变共享），内部按需 `borrow`/`borrow_mut`，
-//! 因此可以同时存在于同一个 `join`。共享单元都是**单线程协作式**访问，
-//! 且所有借用都在 `await` 之前释放（`RadioBridge` 的替代方案见汇报）。
-//!
-//! # [`Mailbox`]：把「应用/持久化」交还给温控主循环
-//!
-//! `Shared::apply_config` 需要 `Option<&Pwm>`，而 PWM 被温控主循环独占借用；
-//! 因此 BLE 侧只做**同步校验**（`thermal_core` 的解析/校验），把结果投进 [`Mailbox`]，
-//! 由主循环在下一次迭代（≤ `IDLE_MS`，即 2 ms）取出并完成应用 + 持久化。
-//! 这也符合 `firmware/INTERFACES.md`「无线不得阻塞本地温控」。
+//! BLE 与两个 Wi-Fi HTTP 入口共享 OTA 状态，只有一个入口可写 inactive 槽。
+//! 无线端的配置和 STA 凭据进入邮箱，由本地温控循环应用并持久化；热点口令只保留在内存。
 
 use core::cell::RefCell;
 
 use alloc::string::String;
-use esp_bootloader_esp_idf::partitions::FlashStorage;
+use esp_bootloader_esp_idf::{
+    ota_updater::OtaUpdater,
+    partitions::{
+        read_partition_table, AppPartitionSubType, FlashStorage, PARTITION_TABLE_MAX_LEN,
+    },
+};
 use thermal_core::config::DeviceConfig;
 use thermal_core::ota::{TokenError, UploadToken};
 use thermal_core::status::OtaState;
@@ -49,6 +19,8 @@ use thermal_core::status::OtaState;
 use crate::app::Shared;
 
 pub mod ble;
+/// BLE 事件诊断日志（静态队列，由主循环写串口）。
+pub mod diag;
 pub mod http;
 pub mod wifi;
 
@@ -83,6 +55,82 @@ impl Mailbox {
     pub fn new() -> Self {
         Self::default()
     }
+}
+
+/// 组装**完整**状态 JSON：供 BLE 的 STATUS 特征使用（链路已加密 + bonding）。
+///
+/// 含热点 `ssid`/`password` 与 `ota.uploadToken`，**绝不能用于明文 HTTP**——
+/// 明文通道请用 [`status_json_redacted`]。
+///
+/// 只在长度不超过 [`thermal_core::STATUS_MAX_BYTES`] 时返回（BLE 特征的容量上限）。
+pub fn status_json(shared: &Shared) -> Option<String> {
+    let mut report = base_status_value(shared)?;
+    let root = report.as_object_mut()?;
+
+    let wifi_status = &shared.wifi_provisioning;
+    let ap = wifi_status.active_credentials();
+    // 用 `as_object_mut` 而不是 `Value` 下标赋值：下标赋值在目标不是对象时会 panic
+    // （`serde_json` 的 `index_or_insert` 只对 Null 生效），而本工程是 `panic-halt`。
+    {
+        let wifi = root.get_mut("wifi")?.as_object_mut()?;
+        wifi.insert("enabled".into(), wifi_status.enabled.into());
+        wifi.insert("apActive".into(), wifi_status.ap_active().into());
+        wifi.insert("ssid".into(), ap.map(|ap| ap.ssid.as_str()).into());
+        wifi.insert("password".into(), ap.map(|ap| ap.password.as_str()).into());
+        wifi.insert("apIpv4".into(), ap.map(|_| wifi::AP_IPV4_TEXT).into());
+        wifi.insert("error".into(), wifi_status.error.into());
+    }
+    {
+        let ota = root.get_mut("ota")?.as_object_mut()?;
+        ota.insert(
+            "transports".into(),
+            serde_json::json!({"wifi": true, "ble": true}),
+        );
+    }
+
+    let json = serde_json::to_string(&report).ok()?;
+    (json.len() <= thermal_core::STATUS_MAX_BYTES).then_some(json)
+}
+
+/// 组装**脱敏**状态 JSON：供明文 HTTP 的 `GET /status` 使用。
+///
+/// 明文通道上**永不下发**任何凭据或令牌：热点 `ssid`/`password`/`apIpv4` 与
+/// `ota.uploadToken` 一律置 `null`，令牌只保留"是否已授权"这一位信息
+/// （`ota.authorized`）。否则同网段的任何人都能：
+/// 1. 读到热点口令；2. 在 `ota.authorize` 之后轮询拿到一次性上传令牌并抢先刷入任意固件。
+pub fn status_json_redacted(shared: &Shared) -> Option<String> {
+    let mut report = base_status_value(shared)?;
+    let root = report.as_object_mut()?;
+
+    let wifi_status = &shared.wifi_provisioning;
+    {
+        let wifi = root.get_mut("wifi")?.as_object_mut()?;
+        wifi.insert("enabled".into(), wifi_status.enabled.into());
+        wifi.insert("apActive".into(), wifi_status.ap_active().into());
+        wifi.insert("error".into(), wifi_status.error.into());
+        wifi.insert("ssid".into(), serde_json::Value::Null);
+        wifi.insert("password".into(), serde_json::Value::Null);
+        wifi.insert("apIpv4".into(), serde_json::Value::Null);
+    }
+    {
+        let ota = root.get_mut("ota")?.as_object_mut()?;
+        ota.insert("uploadToken".into(), serde_json::Value::Null);
+        ota.insert("authorized".into(), shared.upload_token.is_some().into());
+        ota.insert(
+            "transports".into(),
+            serde_json::json!({"wifi": true, "ble": true}),
+        );
+    }
+
+    let json = serde_json::to_string(&report).ok()?;
+    // 脱敏后不会比完整版更长，但保持同一上限检查，BLE 与 HTTP 的契约一致。
+    (json.len() <= thermal_core::STATUS_MAX_BYTES).then_some(json)
+}
+
+/// 状态对象 → `serde_json::Value`（公共前缀）。
+fn base_status_value(shared: &Shared) -> Option<serde_json::Value> {
+    let base = shared.status_report().to_json().ok()?;
+    serde_json::from_str(&base).ok()
 }
 
 /// BLE 侧动作 → 共享状态 / [`Mailbox`]。
@@ -132,11 +180,7 @@ impl ble::BleHandlers for BleBridge<'_> {
     }
 
     fn status_json(&mut self) -> Result<String, ()> {
-        self.shared
-            .borrow()
-            .status_report()
-            .to_json()
-            .map_err(|_| ())
+        status_json(&self.shared.borrow()).ok_or(())
     }
 
     fn rename(&mut self, name: &str) -> Result<(), ()> {
@@ -147,7 +191,21 @@ impl ble::BleHandlers for BleBridge<'_> {
         Ok(())
     }
 
+    fn set_wifi_enabled(&mut self, enabled: bool) -> Result<(), ()> {
+        let mut shared = self.shared.borrow_mut();
+        if shared.wifi_provisioning.enabled != enabled && shared.ota_busy() {
+            // 切换 AP/STA 模式会中断连接，不在正在升级时切换。
+            return Err(());
+        }
+        shared.wifi_provisioning.set_enabled(enabled);
+        Ok(())
+    }
+
     fn authorize_ota(&mut self) -> Result<(), ()> {
+        if self.shared.borrow().ota_busy() {
+            // 避免覆盖在途会话状态或它已经校验过的 HTTP 令牌。
+            return Err(());
+        }
         // 16 字节随机数来自硬件 TRNG。
         let rng = esp_hal::rng::Rng::new();
         let mut random = [0u8; 16];
@@ -188,6 +246,30 @@ impl wifi::CredentialSource for WifiBridge<'_> {
         self.mailbox.borrow_mut().wifi_credentials.take()
     }
 
+    fn has_pending(&self) -> bool {
+        self.mailbox.borrow().wifi_credentials.is_some()
+    }
+
+    fn provisioning_request(&self) -> wifi::ProvisioningRequest {
+        self.shared.borrow().wifi_provisioning.request()
+    }
+
+    fn report_provisioning(
+        &mut self,
+        request: wifi::ProvisioningRequest,
+        active: Option<&WifiCredentials>,
+        error: Option<&'static str>,
+    ) {
+        self.shared
+            .borrow_mut()
+            .wifi_provisioning
+            .report(request, active, error);
+    }
+
+    fn can_reconfigure(&self) -> bool {
+        !self.shared.borrow().ota_busy()
+    }
+
     fn report(&mut self, state: wifi::WifiState) {
         let mut shared = self.shared.borrow_mut();
         shared.wifi_connected = state.connected;
@@ -208,6 +290,10 @@ impl<'a> TokenBridge<'a> {
 }
 
 impl http::TokenGate for TokenBridge<'_> {
+    fn hotspot_proof(&self, nonce: &str, now_secs: u64) -> Option<[u8; 32]> {
+        self.token.borrow().hotspot_proof(nonce, now_secs)
+    }
+
     fn check(&mut self, presented: &str, now_secs: u64) -> Result<(), TokenError> {
         // 只读校验：失败的上传不消耗令牌。
         http::check_token(&self.token.borrow(), presented, now_secs)
@@ -247,15 +333,62 @@ fn map_ota_error(error: crate::ota::OtaError) -> http::OtaError {
     }
 }
 
+/// 在没有 factory 分区的双槽布局中，先确认 `otadata` 指向实际启动的镜像。
+fn check_ota_target(flash: &mut FlashStorage<'_>) -> Result<(), http::OtaError> {
+    let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
+    let running = read_partition_table(flash, &mut buffer)
+        .and_then(|table| table.booted_partition())
+        .map_err(|_| http::OtaError::Write)?
+        .ok_or(http::OtaError::Write)?;
+    let running =
+        AppPartitionSubType::try_from(running.raw_subtype()).map_err(|_| http::OtaError::Write)?;
+    if !matches!(
+        running,
+        AppPartitionSubType::Ota0 | AppPartitionSubType::Ota1
+    ) {
+        return Err(http::OtaError::Write);
+    }
+    let mut updater = OtaUpdater::new(flash, &mut buffer).map_err(|_| http::OtaError::Write)?;
+    let selected = updater
+        .selected_partition()
+        .map_err(|_| http::OtaError::Write)?;
+    if selected == AppPartitionSubType::Factory && running == AppPartitionSubType::Ota0 {
+        // 空 otadata 时 bootloader 回退到 ota_0。先登记同一个启动槽，不能直接写该槽。
+        updater
+            .ota_data()
+            .and_then(|mut data| data.set_current_app_partition(running))
+            .map_err(|_| http::OtaError::Write)?;
+    } else if selected != running {
+        return Err(http::OtaError::Write);
+    }
+    let (_, target) = updater
+        .next_partition()
+        .map_err(|_| http::OtaError::Write)?;
+    if !matches!(
+        (running, target),
+        (AppPartitionSubType::Ota0, AppPartitionSubType::Ota1)
+            | (AppPartitionSubType::Ota1, AppPartitionSubType::Ota0)
+    ) {
+        return Err(http::OtaError::Write);
+    }
+    Ok(())
+}
+
 impl http::OtaUpdate for OtaBridge<'_, '_> {
     fn begin(&mut self, image_len: u32) -> Result<(), http::OtaError> {
+        // 三个入口在同一 executor 上协作运行；检查与占用之间没有 await。
+        if self.shared.borrow().ota_busy() {
+            return Err(http::OtaError::Busy);
+        }
         let mut flash = self.flash.borrow_mut();
+        check_ota_target(&mut flash)?;
         let session = crate::ota::Session::begin(&mut flash).map_err(map_ota_error)?;
         if image_len > session.capacity() {
             // HTTP 层已按协议上限拦截；这里再对槽容量做一次确认。
             return Err(http::OtaError::Write);
         }
         self.session = Some(session);
+        self.set_state(OtaState::Receiving, 0, None);
         Ok(())
     }
 
@@ -268,7 +401,10 @@ impl http::OtaUpdate for OtaBridge<'_, '_> {
     fn finish(&mut self) -> Result<(), http::OtaError> {
         let session = self.session.take().ok_or(http::OtaError::Write)?;
         let mut flash = self.flash.borrow_mut();
-        session.commit(&mut flash).map(|_| ()).map_err(map_ota_error)
+        session
+            .commit(&mut flash)
+            .map(|_| ())
+            .map_err(map_ota_error)
     }
 
     fn abort(&mut self) {
@@ -287,6 +423,19 @@ impl http::OtaUpdate for OtaBridge<'_, '_> {
             // 令牌已核销（或即将核销），不再对外展示。
             shared.upload_token = None;
         }
+    }
+
+    fn schedule_reboot(&mut self) {
+        let mut shared = self.shared.borrow_mut();
+        if shared.ota_state == OtaState::Applying {
+            shared.ota_reboot_at =
+                Some(embassy_time::Instant::now() + embassy_time::Duration::from_secs(2));
+        }
+    }
+
+    fn status_json(&mut self) -> Option<String> {
+        // HTTP 是明文通道：只回脱敏版本（无凭据、无令牌）。
+        status_json_redacted(&self.shared.borrow())
     }
 }
 

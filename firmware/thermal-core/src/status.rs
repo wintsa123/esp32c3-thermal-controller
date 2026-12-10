@@ -5,7 +5,7 @@
 //! ```json
 //! {
 //!   "schemaVersion": 1,
-//!   "firmwareVersion": "1.0.0",
+//!   "firmwareVersion": "1.1.0",
 //!   "deviceName": "温控器",
 //!   "temperatureC": 42.5,
 //!   "faults": [],

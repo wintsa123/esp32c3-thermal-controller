@@ -33,5 +33,8 @@ Thumbs.db
 # ESP-IDF downloaded dependencies
 **/managed_components/
 
+# Python helpers（scripts/make-app-icon.py 等）
+__pycache__/
+
 # Android SDK path
 mobile/android/local.properties

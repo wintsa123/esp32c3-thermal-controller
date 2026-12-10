@@ -420,13 +420,13 @@ fn control_rejects_invalid_objects() {
 #[test]
 fn wifi_credentials_parsing() {
     assert_eq!(
-        parse_wifi_credentials(r#"{"ssid":"home","password":"secret"}"#),
+        parse_wifi_credentials(r#"{"ssid":"home","password":"secret12"}"#),
         Ok(thermal_core::protocol::WifiCredentials {
             ssid: String::from("home"),
-            password: String::from("secret"),
+            password: String::from("secret12"),
         })
     );
-    // 空密码允许，但字段必须存在
+    // 空密码允许（开放网络），但字段必须存在
     assert_eq!(
         parse_wifi_credentials(r#"{"ssid":"home","password":""}"#),
         Ok(thermal_core::protocol::WifiCredentials {
@@ -435,37 +435,61 @@ fn wifi_credentials_parsing() {
         })
     );
     // 字段顺序无关
-    assert!(parse_wifi_credentials(r#"{"password":"p","ssid":"s"}"#).is_ok());
+    assert!(parse_wifi_credentials(r#"{"password":"password1","ssid":"s"}"#).is_ok());
     // 32 字节 SSID 合法
     let ssid = "s".repeat(32);
     assert!(parse_wifi_credentials(&format!(
-        r#"{{"ssid":"{ssid}","password":"p"}}"#
+        r#"{{"ssid":"{ssid}","password":"password1"}}"#
     ))
     .is_ok());
     // 非 ASCII 按字节计：16 个汉字 = 48 字节 → 拒绝
     let wide = "温".repeat(16);
     assert_eq!(
-        parse_wifi_credentials(&format!(r#"{{"ssid":"{wide}","password":"p"}}"#)),
+        parse_wifi_credentials(&format!(r#"{{"ssid":"{wide}","password":"password1"}}"#)),
         Err(ConfigError::WifiCredentials)
     );
     // 10 个汉字 = 30 字节 → 合法
     let wide = "温".repeat(10);
     assert!(parse_wifi_credentials(&format!(
-        r#"{{"ssid":"{wide}","password":"p"}}"#
+        r#"{{"ssid":"{wide}","password":"password1"}}"#
     ))
     .is_ok());
+
+    // WPA2-PSK 口令长度：8 与 63 字节合法，7 与 64 字节非法。
+    // 越界口令必须在协议层拦住，否则 `esp-radio` 转换失败会让无线任务
+    // 用 `StationConfig::default()`（空 SSID、开放网络）覆盖已连上的路由器配置。
+    let p8 = "p".repeat(8);
+    assert!(parse_wifi_credentials(&format!(
+        r#"{{"ssid":"home","password":"{p8}"}}"#
+    ))
+    .is_ok());
+    let p63 = "p".repeat(63);
+    assert!(parse_wifi_credentials(&format!(
+        r#"{{"ssid":"home","password":"{p63}"}}"#
+    ))
+    .is_ok());
+    let p7 = "p".repeat(7);
+    assert_eq!(
+        parse_wifi_credentials(&format!(r#"{{"ssid":"home","password":"{p7}"}}"#)),
+        Err(ConfigError::WifiCredentials)
+    );
+    let p64 = "p".repeat(64);
+    assert_eq!(
+        parse_wifi_credentials(&format!(r#"{{"ssid":"home","password":"{p64}"}}"#)),
+        Err(ConfigError::WifiCredentials)
+    );
 }
 
 #[test]
 fn wifi_credentials_rejections() {
     for json in [
         r#"{"ssid":"home"}"#,
-        r#"{"password":"secret"}"#,
-        r#"{"ssid":"","password":"secret"}"#,
-        r#"{"ssid":"home","password":"secret","extra":1}"#,
-        r#"{"schemaVersion":1,"ssid":"home","password":"secret"}"#,
-        r#"{"ssid":"home","password":"secret""#,
-        r#"{"ssid":123,"password":"secret"}"#,
+        r#"{"password":"secret12"}"#,
+        r#"{"ssid":"","password":"secret12"}"#,
+        r#"{"ssid":"home","password":"secret12","extra":1}"#,
+        r#"{"schemaVersion":1,"ssid":"home","password":"secret12"}"#,
+        r#"{"ssid":"home","password":"secret12""#,
+        r#"{"ssid":123,"password":"secret12"}"#,
         r#"[]"#,
         r#"not json"#,
     ] {
@@ -478,7 +502,7 @@ fn wifi_credentials_rejections() {
     // SSID 33 字节
     let ssid = "s".repeat(33);
     assert_eq!(
-        parse_wifi_credentials(&format!(r#"{{"ssid":"{ssid}","password":"p"}}"#)),
+        parse_wifi_credentials(&format!(r#"{{"ssid":"{ssid}","password":"password1"}}"#)),
         Err(ConfigError::WifiCredentials)
     );
     // 整个 JSON 超过 256 字节

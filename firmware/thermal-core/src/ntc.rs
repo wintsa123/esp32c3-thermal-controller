@@ -14,13 +14,17 @@
 //! Vs = 3.300 V 时的标称 ADC 读数（交接文档表）：短路 0 V、90 °C 0.507 V、
 //! 60 °C 0.982 V、25 °C 1.701 V、0 °C 2.050 V、断线 2.245 V。
 //!
-//! 注意：`V ≥ 0.67 × Vs` 即判断线，而 −40 °C 的理论读数约 2.23 V 已经高于该门限，
-//! 因此低温端实际可测范围约到 −30 °C；门限针对预期 0～90 °C 工作范围，需实物校准。
+//! Rev I 的配置使用 0～90 °C 的预期工作区间；它不是 ADC 换算的硬边界。
+//! 例如 −40 °C 的理论读数已高于断线门限（`0.67 × Vs`），不能把理论换算区间当作可用量程。
 
 use libm::{expf, logf};
 
+/// Rev I 预期测温工作区间下限（°C），用于曲线和超温门限配置。
+pub const OPERATING_TEMP_MIN_C: f32 = 0.0;
+/// Rev I 预期测温工作区间上限（°C），也是允许配置的最高超温门限。
+pub const OPERATING_TEMP_MAX_C: f32 = 90.0;
 /// 默认超温门限（°C）。
-pub const DEFAULT_OVER_TEMP_C: f32 = 90.0;
+pub const DEFAULT_OVER_TEMP_C: f32 = OPERATING_TEMP_MAX_C;
 /// `V <= 0.05 V` 判短路。
 pub const SHORT_VOLTS_MAX: f32 = 0.05;
 /// `V >= 0.67 × Vs` 判断线。
@@ -54,8 +58,8 @@ pub enum NtcFault {
 
 /// 由 ADC 电压换算摄氏温度。
 ///
-/// 先判 ADC 失败、短路、断线，再做换算；温度范围外仍返回数值（不在本函数内钳位），
-/// 是否超温由 `config.over_temp_c` 判定。
+/// 先判 ADC 失败、短路、断线，再做换算；有效电压换算出的温度不按配置范围钳位，
+/// 以便按 `config.over_temp_c` 判定超温并上报实际换算值。
 pub fn celsius_from_volts(volts: f32, supply_volts: f32) -> Result<f32, NtcFault> {
     if !volts.is_finite() || !supply_volts.is_finite() || supply_volts <= 0.0 {
         return Err(NtcFault::AdcError);

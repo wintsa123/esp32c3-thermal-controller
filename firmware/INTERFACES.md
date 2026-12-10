@@ -41,7 +41,7 @@ pub const WIFI_MAX_BYTES: usize = 256;
 pub const CONTROL_MAX_BYTES: usize = 256;
 pub const STATUS_MAX_BYTES: usize = 1024;
 pub const OTA_IMAGE_MAX_BYTES: u32 = 1_966_080; // 1.875 MiB
-pub const FIRMWARE_VERSION: &str = "1.0.0";
+pub const FIRMWARE_VERSION: &str = "1.1.3";
 ```
 
 ### 2.1 `thermal_core::ntc`
@@ -72,8 +72,8 @@ pub fn read_temperature(
 ```rust
 pub const MIN_NODES: usize = 2;
 pub const MAX_NODES: usize = 16;
-pub const TEMP_MIN_C: f32 = -40.0;
-pub const TEMP_MAX_C: f32 = 150.0;
+pub const TEMP_MIN_C: f32 = 0.0;
+pub const TEMP_MAX_C: f32 = 90.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Node { pub temperature_c: f32, pub duty_percent: f32 }
@@ -354,7 +354,7 @@ src/hw/power.rs        GPIO5/GPIO6 电源 EN，默认低
 src/hw/buzzer.rs       GPIO7 蜂鸣器
 src/hw/uart.rs         UART0 行命令；DOWNLOAD -> GPIO9 拉低 + 软件复位
 src/app.rs             共享状态与温控 tick：读取配置 -> 采样 -> control -> 输出
-src/store.rs           nvs 分区持久化（配置 + Wi-Fi 凭据 + 设备名）
+src/store.rs           storage 分区持久化（双槽 + CRC：配置 + Wi-Fi 凭据 + BLE bond）
 src/ota.rs             镜像写入 inactive 槽、校验、切槽、首启确认与回滚
 src/radio/mod.rs       esp-radio 初始化（feature = "radio"）
 src/radio/ble.rs       GATT 服务、分帧读写、bonding/加密

@@ -19,7 +19,7 @@ fn new_report_defaults() {
     let report = StatusReport::new();
     let value = value_of(&report);
     assert_eq!(value["schemaVersion"], json!(1));
-    assert_eq!(value["firmwareVersion"], json!("1.0.0"));
+    assert_eq!(value["firmwareVersion"], json!(env!("CARGO_PKG_VERSION")));
     assert_eq!(value["deviceName"], json!(""));
     assert_eq!(value["temperatureC"], Value::Null);
     assert_eq!(value["faults"], json!([]));
@@ -36,7 +36,7 @@ fn new_report_defaults() {
 }
 
 #[test]
-fn report_matches_protocol_example() {
+fn base_report_matches_protocol_example() {
     let mut report = StatusReport::new();
     report.device_name = String::from("温控器");
     report.temperature_c = Some(42.5);
@@ -48,7 +48,8 @@ fn report_matches_protocol_example() {
     report.ipv4 = Some(String::from("192.168.1.25"));
 
     let produced = value_of(&report);
-    let expected: Value = serde_json::from_str(STATUS_EXAMPLE).expect("示例是合法 JSON");
+    let mut expected: Value = serde_json::from_str(STATUS_EXAMPLE).expect("示例是合法 JSON");
+    expected["firmwareVersion"] = json!(env!("CARGO_PKG_VERSION"));
     assert_eq!(produced, expected);
 }
 

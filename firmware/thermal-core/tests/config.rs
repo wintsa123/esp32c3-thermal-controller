@@ -3,8 +3,9 @@
 mod common;
 
 use common::CONFIG_EXAMPLE;
-use serde_json::Value;
+use serde_json::{json, Value};
 use thermal_core::config::{ConfigError, DeviceConfig, OutputId, OutputMode};
+use thermal_core::curve::{self, Node};
 use thermal_core::{CONFIG_MAX_BYTES, SCHEMA_VERSION};
 
 fn base() -> Value {
@@ -247,6 +248,13 @@ fn rejects_inconsistent_group_frequency() {
 }
 
 #[test]
+fn accepts_curve_at_ntc_operating_bounds() {
+    let mut value = base();
+    value["groups"][0]["curve"] = Value::from(vec![vec![0, 0], vec![90, 100]]);
+    assert!(parse(&value).is_ok());
+}
+
+#[test]
 fn rejects_bad_curves() {
     let mut value = base();
     value["groups"][0]["curve"] = Value::from(vec![vec![25, 0]]);
@@ -261,11 +269,11 @@ fn rejects_bad_curves() {
     assert_eq!(parse(&value), Err(ConfigError::Curve));
 
     let mut value = base();
-    value["groups"][0]["curve"] = Value::from(vec![vec![-41, 0], vec![25, 25]]);
+    value["groups"][0]["curve"] = Value::from(vec![vec![-1, 0], vec![25, 25]]);
     assert_eq!(parse(&value), Err(ConfigError::Curve));
 
     let mut value = base();
-    value["groups"][0]["curve"] = Value::from(vec![vec![25, 0], vec![151, 25]]);
+    value["groups"][0]["curve"] = Value::from(vec![vec![25, 0], vec![91, 25]]);
     assert_eq!(parse(&value), Err(ConfigError::Curve));
 
     let mut value = base();
@@ -315,12 +323,12 @@ fn rejects_device_name_lengths() {
 
 #[test]
 fn rejects_over_temp_and_supply_ranges() {
-    for over_temp in [-41, 151] {
+    for over_temp in [-0.1, 90.1, 150.0] {
         let mut value = base();
         value["overTempC"] = Value::from(over_temp);
         assert_eq!(parse(&value), Err(ConfigError::OverTemp));
     }
-    for over_temp in [-40, 150] {
+    for over_temp in [0, 90] {
         let mut value = base();
         value["overTempC"] = Value::from(over_temp);
         assert!(parse(&value).is_ok());
@@ -336,6 +344,128 @@ fn rejects_over_temp_and_supply_ranges() {
         value["ntcSupplyMv"] = Value::from(supply);
         assert!(parse(&value).is_ok());
     }
+}
+
+#[test]
+fn rejects_invalid_over_temp_when_serializing() {
+    let mut config = DeviceConfig::defaults();
+    for threshold in [90.1, f32::NAN, f32::INFINITY] {
+        config.over_temp_c = threshold;
+        assert_eq!(config.to_json(), Err(ConfigError::OverTemp));
+    }
+}
+
+#[test]
+fn stored_legacy_config_preserves_other_settings() {
+    let mut value = base();
+    value["deviceName"] = json!("旧设备");
+    value["ntcSupplyMv"] = json!(3200);
+    value["outputs"][2]["frequencyHz"] = json!(20_000);
+    value["outputs"][2]["minStartPercent"] = json!(45);
+    value["groups"][0]["id"] = json!("custom_fans");
+    value["groups"][0]["tachOutput"] = json!("fan_b");
+    value["overTempC"] = json!(150);
+    value["groups"][0]["curve"] = json!([[-40, 0], [20, 60], [70, 25], [150, 65]]);
+    value["groups"][1]["curve"] = json!([[-10, 100], [0, 20], [90, 70], [95, 99]]);
+
+    assert_eq!(parse(&value), Err(ConfigError::OverTemp));
+    let migrated = DeviceConfig::from_stored_json(&value.to_string()).unwrap();
+    value["overTempC"] = json!(90);
+    assert_eq!(parse(&value), Err(ConfigError::Curve));
+    value["groups"][0]["curve"] = json!([[0, 40], [20, 60], [70, 25], [90, 35]]);
+    value["groups"][1]["curve"] = json!([[0, 20], [90, 70]]);
+    assert_eq!(migrated, parse(&value).unwrap());
+
+    let saved = migrated.to_json().unwrap();
+    assert_eq!(DeviceConfig::from_json(&saved).unwrap(), migrated);
+    assert_eq!(DeviceConfig::from_stored_json(&saved).unwrap(), migrated);
+
+    value["overTempC"] = json!(-40);
+    assert_eq!(parse(&value), Err(ConfigError::OverTemp));
+    let migrated_cold = DeviceConfig::from_stored_json(&value.to_string()).unwrap();
+    value["overTempC"] = json!(0);
+    assert_eq!(migrated_cold, parse(&value).unwrap());
+}
+
+#[test]
+fn stored_legacy_curve_clips_without_losing_its_shape() {
+    let check = |old: &[Node], expected: &[Node]| {
+        let mut value = base();
+        value["groups"][0]["curve"] = json!(old);
+        let config = DeviceConfig::from_stored_json(&value.to_string()).unwrap();
+        let clipped = &config.groups[0].curve;
+        assert_eq!(clipped, expected);
+        config.validate().unwrap();
+        for step in 0..=360 {
+            let temperature = step as f32 / 4.0;
+            let before = curve::interpolate(old, temperature);
+            let after = curve::interpolate(clipped, temperature);
+            assert!(
+                (before - after).abs() < 0.0001,
+                "{temperature} °C: {before} != {after}"
+            );
+        }
+    };
+    let node = Node::new;
+    let constant = |duty| [node(0.0, duty), node(90.0, duty)];
+    check(&[node(-40.0, 85.0), node(-10.0, 15.0)], &constant(15.0));
+    check(&[node(100.0, 35.0), node(150.0, 95.0)], &constant(35.0));
+    check(&[node(-10.0, 50.0), node(0.0, 85.0)], &constant(85.0));
+    check(&[node(90.0, 35.0), node(120.0, 95.0)], &constant(35.0));
+    check(
+        &[node(-10.0, 0.0), node(100.0, 55.0)],
+        &[node(0.0, 5.0), node(90.0, 50.0)],
+    );
+    check(
+        &[node(40.0, 50.0), node(100.0, 80.0)],
+        &[node(40.0, 50.0), node(90.0, 75.0)],
+    );
+    check(
+        &[node(-10.0, 20.0), node(10.0, 60.0)],
+        &[node(0.0, 40.0), node(10.0, 60.0)],
+    );
+
+    let inside: Vec<_> = (1..=14).map(|i| node(i as f32 * 5.0, 50.0)).collect();
+    let mut old = vec![node(-10.0, 50.0)];
+    old.extend(&inside);
+    old.push(node(100.0, 50.0));
+    let mut expected = vec![node(0.0, 50.0)];
+    expected.extend(inside);
+    expected.push(node(90.0, 50.0));
+    assert_eq!(expected.len(), curve::MAX_NODES);
+    check(&old, &expected);
+}
+
+#[test]
+fn stored_migration_rejects_invalid_legacy_values_before_normalizing() {
+    let from_stored = |value: &Value| DeviceConfig::from_stored_json(&value.to_string());
+    for threshold in [-40.1, 150.1] {
+        let mut value = base();
+        value["overTempC"] = json!(threshold);
+        assert_eq!(from_stored(&value), Err(ConfigError::OverTemp));
+    }
+    for legacy_curve in [
+        json!([[-41, 0], [30, 50]]),
+        json!([[30, 50], [151, 100]]),
+        json!([[-10, 0], [-20, 0], [30, 50]]),
+        json!([[-10, 0], [-10, 0], [30, 50]]),
+        json!([[-10, 101], [30, 50]]),
+        json!([[-10, 50]]),
+        json!((0..17).map(|i| [-40 + i, 50]).collect::<Vec<_>>()),
+    ] {
+        let mut value = base();
+        value["groups"][0]["curve"] = legacy_curve;
+        assert_eq!(from_stored(&value), Err(ConfigError::Curve));
+    }
+
+    let mut value = base();
+    value["overTempC"] = json!(100);
+    value["outputs"][0]["ppr"] = json!(0);
+    assert_eq!(from_stored(&value), Err(ConfigError::Ppr));
+    value["schemaVersion"] = json!(2);
+    assert_eq!(from_stored(&value), Err(ConfigError::SchemaVersion));
+    value["unknown"] = json!(true);
+    assert_eq!(from_stored(&value), Err(ConfigError::Json));
 }
 
 #[test]

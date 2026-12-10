@@ -1,6 +1,7 @@
-//! 局域网 OTA 上传服务：明文 HTTP、无 TLS、无重定向，只监听 Wi-Fi STA 地址。
+//! Wi-Fi OTA 上传服务：明文 HTTP、无 TLS、无重定向；分别监听 STA 与 ESP 热点。
 //!
-//! 对外约定（`protocol/README.md`「配网及 OTA」）：
+//! 对外约定（`protocol/README.md`「Wi-Fi 配网与 OTA」）：
+//! - `GET /api/v1/ota/proof?nonce=...`，不发送令牌，验证热点目标后再上传。
 //! - `POST /api/v1/ota`，`Authorization: Bearer <token>`，令牌由
 //!   `thermal_core::ota::UploadToken` 校验/核销（5 分钟有效、**只能成功使用一次**）。
 //! - 镜像最大 [`OTA_IMAGE_MAX_BYTES`]；边收边写 inactive OTA 槽；校验通过后切槽。
@@ -17,24 +18,26 @@
 //! 因此失败的上传不会烧掉令牌，手机端无需重新 `ota.authorize` 即可重试
 //! （直到 5 分钟有效期结束）。
 //!
-//! 同一时刻只允许一个 OTA 会话：[`OtaServer::serve`] 串行处理连接
-//! （单个 `TcpSocket`，`handle` 会被 `await` 到结束才接受下一个连接），
-//! 另外用 `in_flight` 做纵深防御（命中时回 409 + `ota.error="ota_busy"`）。
-//!
-//! 只使用 STA 协议栈（[`super::wifi::Sta::stack`]）即可保证「仅接受 Wi-Fi STA 地址」：
-//! 该栈只绑定 STA 接口，不存在 AP/其他接口的监听地址。
+//! 每个 Wi-Fi 接口串行处理连接，两个入口与 BLE 由共享 OTA 状态互斥。
 
 use alloc::string::String;
 use core::fmt::Write as _;
 
-use embassy_net::{Stack, tcp::TcpSocket};
+use embassy_net::{tcp::TcpSocket, Stack};
 use embassy_time::{Duration, Timer};
-use thermal_core::OTA_IMAGE_MAX_BYTES;
 use thermal_core::ota::{TokenError, UploadToken};
 use thermal_core::status::OtaState;
+use thermal_core::OTA_IMAGE_MAX_BYTES;
 
 /// OTA 上传路径（精确匹配，不接受查询串）。
 pub const OTA_PATH: &str = "/api/v1/ota";
+const PROOF_QUERY: &str = "/api/v1/ota/proof?nonce=";
+/// 只读日志路径：`GET /log`（取出最近运行日志，便于不接串口时排障）。
+pub const LOG_PATH: &str = "/log";
+/// 只读状态路径：`GET /status`（与 BLE STATUS 特征同一份 JSON）。
+pub const STATUS_PATH: &str = "/status";
+/// 日志响应体上限（字节）。
+const LOG_BODY_MAX: usize = 6144;
 /// 监听端口（明文 HTTP）。
 pub const HTTP_PORT: u16 = 80;
 
@@ -57,8 +60,10 @@ pub const HTTP_INTERNAL_ERROR: u16 = 500;
 
 /// 请求头 / 单次读取缓冲区上限。
 const BUFFER_MAX: usize = 1024;
-/// 单次 TCP 读写超时。
+/// 单次 TCP 读写超时（注意：是"空闲"超时，不是请求总期限）。
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
+/// **单个请求的整体期限**（秒）：覆盖慢速发头与慢速上传，防止对端无限期占住唯一连接槽。
+const REQUEST_TIMEOUT_SECS: u64 = 300;
 /// 进度上报间隔（字节）。
 const PROGRESS_STEP: u32 = 65_536;
 
@@ -71,6 +76,9 @@ const IMAGE_MAGIC: u8 = 0xE9;
 /// [`TokenGate::check`] 在请求开始时做非破坏性校验，
 /// [`TokenGate::consume`] 只在镜像写入 inactive 槽并成功切槽之后调用。
 pub trait TokenGate {
+    /// 非破坏性挑战应答；返回值不能直接用于上传授权。
+    fn hotspot_proof(&self, nonce: &str, now_secs: u64) -> Option<[u8; 32]>;
+
     /// 非破坏性校验：已授权、未过期、未使用、且与签发值一致。**不得**置 `used`。
     fn check(&mut self, presented: &str, now_secs: u64) -> Result<(), TokenError>;
 
@@ -89,6 +97,8 @@ pub fn check_token(token: &UploadToken, presented: &str, now_secs: u64) -> Resul
 /// 收尾失败的原因，用于区分 400 与 500。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OtaError {
+    /// BLE 或另一个 Wi-Fi 接口正在更新（→ 409）。
+    Busy,
     /// 内容不是合法的 ESP-IDF app 镜像（→ 400）。
     NotImage,
     /// 写入或切槽失败（→ 500，启动分区未改变）。
@@ -107,14 +117,28 @@ pub trait OtaUpdate {
     fn abort(&mut self);
     /// 更新 OTA 状态（供状态 JSON 的 `ota` 字段使用）。
     fn set_state(&mut self, state: OtaState, progress_percent: u8, error: Option<&str>);
+    /// 传输端发出成功应答之后，安排设备重启。
+    fn schedule_reboot(&mut self);
+
+    /// 组装只读状态 JSON（供 `GET /status`）；返回 `None` 表示组装失败。
+    fn status_json(&mut self) -> Option<String>;
 }
 
 /// 请求分类。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Request {
     /// `POST /api/v1/ota`。
-    Ota { token: Option<String> },
-    /// 方法不是 POST。
+    Ota {
+        token: Option<String>,
+    },
+    Proof {
+        nonce: heapless::String<32>,
+    },
+    /// `GET /log`：只读运行日志。
+    Log,
+    /// `GET /status`：只读状态 JSON。
+    Status,
+    /// 方法不是 POST（且不是允许的 GET）。
     WrongMethod,
     /// 路径不符。
     WrongPath,
@@ -126,24 +150,15 @@ enum Request {
 pub struct OtaServer<'a> {
     token: &'a mut dyn TokenGate,
     update: &'a mut dyn OtaUpdate,
-    /// 是否有 OTA 会话正在进行（同一时刻只允许一个）。
-    in_flight: bool,
 }
 
 impl<'a> OtaServer<'a> {
     /// `token` 与 `update` 由 app 层提供（各自通常是内部持锁的共享状态）。
     pub fn new(token: &'a mut dyn TokenGate, update: &'a mut dyn OtaUpdate) -> Self {
-        Self {
-            token,
-            update,
-            in_flight: false,
-        }
+        Self { token, update }
     }
 
-    /// 常驻服务循环。`stack` 必须是 Wi-Fi STA 协议栈。
-    ///
-    /// 连接被串行处理：`handle` 结束（`await` 完成）后才接受下一个连接，
-    /// 所以同一时刻最多只有一个 OTA 会话。
+    /// 常驻服务循环，每个实例只监听对应的 Wi-Fi 协议栈。
     pub async fn serve(&mut self, stack: Stack<'_>, port: u16) -> ! {
         let mut rx = [0u8; BUFFER_MAX];
         let mut tx = [0u8; BUFFER_MAX];
@@ -155,7 +170,26 @@ impl<'a> OtaServer<'a> {
                 continue;
             }
             // 单请求单连接；不做重定向、不做 TLS。
-            let _ = self.handle(&mut socket).await;
+            //
+            // **必须有整体期限**：`socket.set_timeout` 在 smoltcp 里是"收到最后一个包之后的
+            // 空闲超时"，对端每 <30 秒发 1 个字节就能无限期占住这个唯一的连接槽，
+            // 进而让 OTA 无法开始、Wi-Fi 重配置与延迟复位被无限期推迟。
+            match embassy_time::with_timeout(
+                Duration::from_secs(REQUEST_TIMEOUT_SECS),
+                self.handle(&mut socket),
+            )
+            .await
+            {
+                Ok(result) => {
+                    let _ = result;
+                }
+                Err(_) => {
+                    // 超时：中止可能进行中的 OTA 会话，避免留下忙态。
+                    self.update.abort();
+                    self.update
+                        .set_state(OtaState::Failed, 0, Some("ota_timeout"));
+                }
+            }
             socket.close();
             Timer::after(Duration::from_millis(10)).await;
         }
@@ -178,15 +212,56 @@ impl<'a> OtaServer<'a> {
 
         let (request, content_length) = parse_head(head);
         let (token, length) = match request {
+            Request::Proof { nonce } => {
+                if buffered_body != 0 || content_length.is_some_and(|len| len != 0) {
+                    return respond(socket, HTTP_BAD_REQUEST).await;
+                }
+                let now = embassy_time::Instant::now().as_secs();
+                let Some(proof) = self.token.hotspot_proof(&nonce, now) else {
+                    return respond(socket, HTTP_UNAUTHORIZED).await;
+                };
+                let mut header = heapless::String::<160>::new();
+                header
+                    .push_str(concat!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\n",
+                        "Content-Length: 0\r\nX-Thermo-Proof: "
+                    ))
+                    .map_err(|_| ())?;
+                for byte in proof {
+                    write!(header, "{byte:02x}").map_err(|_| ())?;
+                }
+                header.push_str("\r\n\r\n").map_err(|_| ())?;
+                return send_response(socket, header.as_bytes()).await;
+            }
             Request::WrongMethod => return respond(socket, HTTP_METHOD_NOT_ALLOWED).await,
             Request::WrongPath => return respond(socket, HTTP_NOT_FOUND).await,
             Request::Malformed => return respond(socket, HTTP_BAD_REQUEST).await,
-            Request::Ota { token } => {
-                // 纵深防御：正常情况下 `serve` 已保证串行，这里不会命中。
-                if self.in_flight {
-                    self.update.set_state(OtaState::Failed, 0, Some("ota_busy"));
-                    return respond(socket, HTTP_CONFLICT).await;
+            Request::Log => {
+                if buffered_body != 0 || content_length.is_some_and(|len| len != 0) {
+                    return respond(socket, HTTP_BAD_REQUEST).await;
                 }
+                // 只读：不触碰 OTA 状态，也不消耗令牌。
+                let mut body = String::new();
+                crate::radio::diag::snapshot_into(&mut body, LOG_BODY_MAX);
+                return send_body(
+                    socket,
+                    HTTP_OK,
+                    "OK",
+                    "text/plain; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await;
+            }
+            Request::Status => {
+                if buffered_body != 0 || content_length.is_some_and(|len| len != 0) {
+                    return respond(socket, HTTP_BAD_REQUEST).await;
+                }
+                let Some(json) = self.update.status_json() else {
+                    return respond(socket, HTTP_INTERNAL_ERROR).await;
+                };
+                return send_body(socket, HTTP_OK, "OK", "application/json", json.as_bytes()).await;
+            }
+            Request::Ota { token } => {
                 // 令牌缺失 → 401（不区分「缺失」与「无效」，避免信息泄漏）。
                 let Some(token) = token else {
                     return respond(socket, HTTP_UNAUTHORIZED).await;
@@ -210,12 +285,16 @@ impl<'a> OtaServer<'a> {
         };
 
         // 令牌已校验通过；从这里开始任何失败都必须 abort，避免留下半写入槽。
-        self.in_flight = true;
         let code = self
             .transfer(socket, &token, length, &mut buf, head_end, buffered_body)
             .await;
-        self.in_flight = false;
-        respond(socket, code).await
+        // 即使对端断开，已经成功切槽也应重启；不要无限等待 HTTP 应答发送完毕。
+        let result =
+            embassy_time::with_timeout(Duration::from_secs(3), respond(socket, code)).await;
+        if code == HTTP_OK {
+            self.update.schedule_reboot();
+        }
+        result.map_err(|_| ())?
     }
 
     /// 收完正文、写 inactive 槽、校验并切槽，返回要回给手机的状态码。
@@ -230,21 +309,21 @@ impl<'a> OtaServer<'a> {
         head_end: usize,
         buffered_body: usize,
     ) -> u16 {
-        if self.update.begin(length).is_err() {
-            self.update.abort();
-            self.update.set_state(OtaState::Failed, 0, Some("ota_slot"));
-            return HTTP_INTERNAL_ERROR;
+        match self.update.begin(length) {
+            Ok(()) => {}
+            Err(OtaError::Busy) => return HTTP_CONFLICT,
+            Err(_) => {
+                self.update.set_state(OtaState::Failed, 0, Some("ota_slot"));
+                return HTTP_INTERNAL_ERROR;
+            }
         }
-        self.update.set_state(OtaState::Receiving, 0, None);
-
-        // 头部之后的空间同时用作正文缓冲（已缓冲部分先消费掉，再原地复用）。
-        let body = &mut buf[head_end..];
 
         let mut received: u32 = 0;
         let mut reported: u32 = 0;
 
         if buffered_body > 0 {
-            if body[0] != IMAGE_MAGIC {
+            let initial = &buf[head_end..head_end + buffered_body];
+            if initial[0] != IMAGE_MAGIC {
                 // 非 ESP-IDF app 镜像。
                 self.fail();
                 return HTTP_BAD_REQUEST;
@@ -253,7 +332,6 @@ impl<'a> OtaServer<'a> {
                 self.fail();
                 return HTTP_BAD_REQUEST;
             }
-            let initial = &body[..buffered_body];
             if let Err(code) = self.push(initial, length, &mut received, &mut reported) {
                 self.fail();
                 return code;
@@ -261,8 +339,8 @@ impl<'a> OtaServer<'a> {
         }
 
         while received < length {
-            let want = ((length - received) as usize).min(body.len());
-            let read = match socket.read(&mut body[..want]).await {
+            let want = ((length - received) as usize).min(buf.len());
+            let read = match socket.read(&mut buf[..want]).await {
                 Ok(0) => {
                     // 对端提前关闭：镜像不完整。
                     self.fail();
@@ -274,7 +352,7 @@ impl<'a> OtaServer<'a> {
                     return HTTP_INTERNAL_ERROR;
                 }
             };
-            if let Err(code) = self.push(&body[..read], length, &mut received, &mut reported) {
+            if let Err(code) = self.push(&buf[..read], length, &mut received, &mut reported) {
                 self.fail();
                 return code;
             }
@@ -297,9 +375,10 @@ impl<'a> OtaServer<'a> {
                 self.fail();
                 HTTP_BAD_REQUEST
             }
-            Err(OtaError::Write) => {
+            Err(_) => {
                 self.update.abort();
-                self.update.set_state(OtaState::Failed, 100, Some("ota_write"));
+                self.update
+                    .set_state(OtaState::Failed, 100, Some("ota_write"));
                 HTTP_INTERNAL_ERROR
             }
         }
@@ -316,9 +395,12 @@ impl<'a> OtaServer<'a> {
         let mut cursor = 0usize;
         while cursor < data.len() {
             let take = (data.len() - cursor).min(PROGRESS_STEP as usize);
-            if self.update.write(&data[cursor..cursor + take]).is_err() {
-                return Err(HTTP_INTERNAL_ERROR);
-            }
+            self.update
+                .write(&data[cursor..cursor + take])
+                .map_err(|error| match error {
+                    OtaError::NotImage => HTTP_BAD_REQUEST,
+                    _ => HTTP_INTERNAL_ERROR,
+                })?;
             *received += take as u32;
             cursor += take;
             if *received - *reported >= PROGRESS_STEP {
@@ -333,7 +415,8 @@ impl<'a> OtaServer<'a> {
     /// 失败清理：保证没有可启动的半写入槽。
     fn fail(&mut self) {
         self.update.abort();
-        self.update.set_state(OtaState::Failed, 0, Some("ota_rejected"));
+        self.update
+            .set_state(OtaState::Failed, 0, Some("ota_rejected"));
     }
 }
 
@@ -355,7 +438,38 @@ async fn respond(socket: &mut TcpSocket<'_>, code: u16) -> Result<(), ()> {
         head,
         "HTTP/1.1 {code} {reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     );
-    socket.write(head.as_bytes()).await.map_err(|_| ())?;
+    send_response(socket, head.as_bytes()).await
+}
+
+/// 发送带响应体的只读响应（`Connection: close`，写完即关）。
+async fn send_body(
+    socket: &mut TcpSocket<'_>,
+    code: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), ()> {
+    let mut head: heapless::String<160> = heapless::String::new();
+    write!(
+        head,
+        "HTTP/1.1 {code} {reason}\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .map_err(|_| ())?;
+    send_response(socket, head.as_bytes()).await?;
+    if body.is_empty() {
+        return Ok(());
+    }
+    send_response(socket, body).await
+}
+
+async fn send_response(socket: &mut TcpSocket<'_>, mut pending: &[u8]) -> Result<(), ()> {    while !pending.is_empty() {
+        let written = socket.write(pending).await.map_err(|_| ())?;
+        if written == 0 {
+            return Err(());
+        }
+        pending = &pending[written..];
+    }
     socket.flush().await.map_err(|_| ())
 }
 
@@ -412,6 +526,28 @@ fn parse_head(head: &str) -> (Request, Option<u32>) {
         }
     }
 
+    if method == "GET" {
+        if let Some(nonce) = target.strip_prefix(PROOF_QUERY) {
+            if nonce.len() == 32
+                && nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                if let Ok(nonce) = heapless::String::try_from(nonce) {
+                    return (Request::Proof { nonce }, content_length);
+                }
+            }
+            return (Request::Malformed, content_length);
+        }
+        // 只读排障接口：不参与 OTA，也不消耗令牌。
+        if target == LOG_PATH {
+            return (Request::Log, content_length);
+        }
+        if target == STATUS_PATH {
+            return (Request::Status, content_length);
+        }
+        return (Request::WrongPath, content_length);
+    }
     if method != "POST" {
         return (Request::WrongMethod, content_length);
     }

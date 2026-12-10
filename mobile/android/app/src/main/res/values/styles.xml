@@ -1,10 +1,13 @@
 ﻿<resources>
-    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+    <style name="AppTheme.Base" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#96ebc4</item>
-        <item name="android:statusBarColor">#0b1014</item>
-        <item name="android:navigationBarColor">#0b1014</item>
+        <!-- 顶/底部安全区由页面自己绘制，系统栏保持透明，避免出现独立黑条。 -->
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">@color/window_background</item>
         <item name="android:windowActionModeOverlay">true</item>
     </style>
+    <style name="AppTheme" parent="AppTheme.Base" />
 </resources>

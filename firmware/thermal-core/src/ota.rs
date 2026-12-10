@@ -475,6 +475,23 @@ impl UploadToken {
         self.authorized && !self.used && now_secs.saturating_sub(self.issued_at) < TOKEN_TTL_SECS
     }
 
+    /// 以加密 BLE 交付的一次性令牌证明本机身份；不公开令牌或改变有效期。
+    pub fn hotspot_proof(&self, nonce: &str, now_secs: u64) -> Option<[u8; SHA256_LEN]> {
+        if !self.is_active(now_secs)
+            || nonce.len() != 32
+            || !nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        // 固定长度 nonce + 域分隔 + 128 位随机秘密后缀，避免回传令牌本身。
+        let mut digest = Sha256::new();
+        digest.update(b"thermo-ap-ota-v1:");
+        digest.update(nonce.as_bytes());
+        digest.update(b":");
+        digest.update(self.hex().as_bytes());
+        Some(digest.finalize().into())
+    }
+
     /// 只读校验：已授权、未过期、未使用且与签发值一致；**不**改变任何状态。
     ///
     /// 判定顺序与错误分类和 [`UploadToken::consume`] 完全一致，供无线侧在

@@ -2,14 +2,17 @@
 
 use thermal_core::ntc::{
     celsius_from_volts, read_temperature, volts_from_celsius, NtcFault, DEFAULT_OVER_TEMP_C,
-    OPEN_VOLTS_RATIO, SHORT_VOLTS_MAX, SUPPLY_MV_MAX, SUPPLY_MV_MIN,
+    OPEN_VOLTS_RATIO, OPERATING_TEMP_MAX_C, OPERATING_TEMP_MIN_C, SHORT_VOLTS_MAX, SUPPLY_MV_MAX,
+    SUPPLY_MV_MIN,
 };
 
 const VS: f32 = 3.300;
 
 #[test]
 fn constants_match_handover_document() {
-    assert_eq!(DEFAULT_OVER_TEMP_C, 90.0);
+    assert_eq!(OPERATING_TEMP_MIN_C, 0.0);
+    assert_eq!(OPERATING_TEMP_MAX_C, 90.0);
+    assert_eq!(DEFAULT_OVER_TEMP_C, OPERATING_TEMP_MAX_C);
     assert_eq!(SHORT_VOLTS_MAX, 0.05);
     assert_eq!(OPEN_VOLTS_RATIO, 0.67);
     assert_eq!(SUPPLY_MV_MIN, 2500);
@@ -118,8 +121,15 @@ fn round_trip_across_measurable_range() {
 
 #[test]
 fn other_supply_voltages_scale_correctly() {
-    for supply in [2.5f32, 3.0, 3.3, 3.6] {
-        for celsius in [-20.0f32, 0.0, 25.0, 60.0, 90.0] {
+    for supply_mv in [SUPPLY_MV_MIN, 3000, 3300, SUPPLY_MV_MAX] {
+        let supply = supply_mv as f32 / 1000.0;
+        for celsius in [
+            -20.0,
+            OPERATING_TEMP_MIN_C,
+            25.0,
+            60.0,
+            OPERATING_TEMP_MAX_C,
+        ] {
             let volts = volts_from_celsius(celsius, supply);
             let (measured, fault) = read_temperature(Some(volts), supply);
             assert!(fault.is_none(), "Vs={supply} {celsius} °C 被判为故障");

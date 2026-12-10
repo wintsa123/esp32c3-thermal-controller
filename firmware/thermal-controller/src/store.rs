@@ -20,8 +20,9 @@
 //! record  = "TCFG" | version u8 | payload_len u16 LE | payload | crc32(payload) LE
 //! ```
 //!
-//! 读取时取 **CRC 通过的槽里 `seq` 最大** 的那条；写入时写到 **另一个槽**（seq 较小或空的那个）
-//! 并写入 `seq + 1`。这样任何时刻掉电最多丢最后一次写入，旧记录仍然完整。
+//! 读取按 `seq` 从新到旧优先选 CRC 有效的槽；设备配置还必须能解析并通过配置校验。
+//! 写入时写到 **另一个槽**（seq 较小或空的那个）并写入 `seq + 1`。这样任何时刻掉电
+//! 最多丢最后一次写入，旧记录仍然完整。
 //!
 //! # 凭据
 //!
@@ -53,6 +54,9 @@ const STORAGE_LABEL: &str = "storage";
 const CONFIG_SLOTS: [u32; 2] = [0x0000, 0x2000];
 /// Wi-Fi 凭据的 A/B 槽起始偏移。
 const WIFI_SLOTS: [u32; 2] = [0x4000, 0x6000];
+/// BLE 配对记录独占后续两槽，不覆盖配置或 STA 凭据。
+#[cfg(feature = "radio")]
+const BLE_BOND_SLOTS: [u32; 2] = [0x8000, 0xA000];
 /// 单槽容量（8 KiB，含记录头尾）。
 const SLOT_SIZE: u32 = 0x2000;
 /// 记录头：`"TCFG"`(4) + version(1) + payload_len u16 LE(2)。
@@ -100,11 +104,19 @@ impl Storage {
         entry.map(|entry| Self { entry }).ok_or(StoreError::NoPartition)
     }
 
-    /// 读取设备配置。任一槽的 CRC/JSON 校验失败时回退到另一槽；都失败返回 `None`。
+    /// 返回最新的有效配置；新槽不通过记录或内容校验时回退到旧槽。
+    /// OTA 后的旧配置只在内存迁移，以便回滚固件仍能读取原记录。
     pub fn load_config(&self, flash: &mut FlashStorage<'_>) -> Option<DeviceConfig> {
-        let slot = self.best_slot(flash, &CONFIG_SLOTS, CONFIG_MAX_BYTES)?;
-        let text = core::str::from_utf8(&slot.body).ok()?;
-        DeviceConfig::from_json(text).ok()
+        let [a, b] = CONFIG_SLOTS.map(|base| self.read_slot(flash, base, CONFIG_MAX_BYTES));
+        let newest_first = if a.as_ref().map(|slot| slot.seq) >= b.as_ref().map(|slot| slot.seq) {
+            [a, b]
+        } else {
+            [b, a]
+        };
+        newest_first.into_iter().flatten().find_map(|slot| {
+            let text = core::str::from_utf8(&slot.body).ok()?;
+            DeviceConfig::from_stored_json(text).ok()
+        })
     }
 
     /// 保存设备配置（写入另一个槽并递增序号）。
@@ -145,6 +157,18 @@ impl Storage {
     /// 清空 Wi-Fi 凭据（两个槽都写成空记录，等价于未配网）。
     pub fn clear_wifi(&self, flash: &mut FlashStorage<'_>) -> Result<(), StoreError> {
         self.write_next(flash, &WIFI_SLOTS, b"")
+    }
+
+    /// 读取加密配对的二进制密钥记录；只交给 BLE 安全管理器，不得输出到日志或协议。
+    #[cfg(feature = "radio")]
+    pub fn load_ble_bonds(&self, flash: &mut FlashStorage<'_>, max_bytes: usize) -> Option<Vec<u8>> {
+        self.best_slot(flash, &BLE_BOND_SLOTS, max_bytes).map(|slot| slot.body)
+    }
+
+    /// 复用双槽＋CRC 的写入策略；由无线层检查记录形状及大小。
+    #[cfg(feature = "radio")]
+    pub fn save_ble_bonds(&self, flash: &mut FlashStorage<'_>, bonds: &[u8]) -> Result<(), StoreError> {
+        self.write_next(flash, &BLE_BOND_SLOTS, bonds)
     }
 
     /// 取 CRC 通过的记录中序号最大的那条。

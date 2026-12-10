@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 由 scripts/make-app-icon.py 根据 mobile/web/icon.svg 生成。 -->
+<vector xmlns:aapt="http://schemas.android.com/aapt" xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M0 0H108V108H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="4" android:startY="2" android:endX="98" android:endY="109">
+                <item android:color="#1A3B52" android:offset="0" />
+                <item android:color="#0D2337" android:offset="0.51" />
+                <item android:color="#070F21" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

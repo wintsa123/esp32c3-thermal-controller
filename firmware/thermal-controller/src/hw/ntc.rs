@@ -87,6 +87,14 @@ impl<'d> Ntc<'d> {
         self.supply_mv as f32 / 1000.0
     }
 
+    /// 更新采样基准（配置里的 `ntcSupplyMv` 改变时调用）。
+    ///
+    /// 这个值**不需要重启**就能生效：它只参与换算与门限计算，不涉及任何硬件寄存器。
+    /// 协议允许 `2500..=3600`，这里再钳一次，避免非法值把门限算歪。
+    pub fn set_supply_mv(&mut self, supply_mv: u32) {
+        self.supply_mv = supply_mv.clamp(2500, 3600);
+    }
+
     /// 多次采样求平均，返回 ADC 输入电压（伏特）。
     ///
     /// `None` 表示 ADC 读取失败（上层记 `adc_error` 故障）。绝不 panic。

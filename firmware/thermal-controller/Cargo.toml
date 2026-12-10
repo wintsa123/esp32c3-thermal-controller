@@ -23,7 +23,6 @@ esp-hal = { version = "1.2.0", features = ["esp32c3", "unstable"] }
 # 分区表、OTA 元数据与 OtaUpdater 来自本 crate（0.6.0 的 partitions/ota/ota_updater 无需额外 feature）。
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32c3"] }
 esp-alloc = { version = "0.11.0", features = ["esp32c3"] }
-panic-halt = "1.0"
 nb = "1.1"
 critical-section = "1.2"
 static_cell = "2.1"

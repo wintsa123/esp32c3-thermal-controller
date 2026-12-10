@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Port = 'COM11',
     [int]$Baud = 115200
 )
