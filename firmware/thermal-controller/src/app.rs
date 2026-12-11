@@ -10,8 +10,11 @@ use alloc::string::String;
 
 use thermal_core::{
     FIRMWARE_VERSION,
+    channel::{fan_en_duty_percent, ChannelPlan, ChannelRoute},
     config::{DeviceConfig, OutputId, OutputMode},
-    control::{self, Faults},
+    control::{self, Faults, OutputCommand},
+    fan_test::{self, TemporaryFan},
+    history::History,
     ntc::NtcFault,
     status::{OtaState, OutputStatus, StatusReport},
 };
@@ -49,6 +52,12 @@ pub struct Shared {
     pub last_volts: Option<f32>,
     /// 三路输出状态（顺序同 [`OUTPUT_ORDER`]）。
     pub outputs: [OutputStatus; 3],
+    pub history: History,
+    pub temporary_fan: TemporaryFan,
+    temporary_applied: bool,
+    automatic_last_tick: bool,
+    automatic_tach_window: bool,
+    latest_window_automatic: bool,
     /// OTA 状态。
     pub ota_state: OtaState,
     /// OTA 进度百分比。
@@ -60,11 +69,7 @@ pub struct Shared {
     /// 升级应答已排队发送，延迟复位以便手机收到结果。
     #[cfg(feature = "radio")]
     pub ota_reboot_at: Option<embassy_time::Instant>,
-    /// Wi-Fi 是否已连接。
-    pub wifi_connected: bool,
-    /// IPv4 地址。
-    pub ipv4: Option<String>,
-    /// ESP 热点配网状态；用户提供的 STA 凭据不进入状态对象。
+    /// ESP 热点的期望状态与实际运行态。
     #[cfg(feature = "radio")]
     pub wifi_provisioning: crate::radio::wifi::ProvisioningStatus,
     /// 硬件初始化失败（PWM 等）：保持全部负载断电。
@@ -102,24 +107,20 @@ impl Shared {
                     rpm: None,
                 },
             ],
+            history: History::default(),
+            temporary_fan: TemporaryFan::default(),
+            temporary_applied: false,
+            automatic_last_tick: false,
+            automatic_tach_window: false,
+            latest_window_automatic: false,
             ota_state: OtaState::Idle,
             ota_progress_percent: 0,
             ota_error: None,
             upload_token: None,
             #[cfg(feature = "radio")]
             ota_reboot_at: None,
-            wifi_connected: false,
-            ipv4: None,
             #[cfg(feature = "radio")]
-            wifi_provisioning: {
-                // 默认**开启热点配网**：设备一上电就有 192.168.4.1 可达，
-                // 于是 `GET /log`、`GET /status` 与 Wi-Fi OTA 在串口/BLE 都不好用
-                // 时仍然可用（热点是 WPA2 密码保护的本地链路）。
-                // 用户在 App 里关掉 `wifi.setEnabled` 后即不再开启。
-                let mut provisioning = crate::radio::wifi::ProvisioningStatus::default();
-                provisioning.set_enabled(true);
-                provisioning
-            },
+            wifi_provisioning: crate::radio::wifi::ProvisioningStatus::default(),
             hardware_fault: false,
             restart_required: false,
             restart_pending_ticks: 0,
@@ -128,12 +129,37 @@ impl Shared {
     }
 
     /// 接收、校验、切槽到重启期间只允许一个 OTA 会话。
-    #[cfg(feature = "radio")]
     pub fn ota_busy(&self) -> bool {
         matches!(
             self.ota_state,
             OtaState::Receiving | OtaState::Verifying | OtaState::Applying
         )
+    }
+
+    pub fn temporary_busy(&self) -> bool {
+        self.temporary_applied || self.temporary_fan.target().is_some()
+    }
+
+    pub fn temporary_update_due(&self, now_ms: u64) -> bool {
+        self.temporary_applied != self.temporary_fan.target().is_some()
+            || self.temporary_fan.due(now_ms)
+    }
+
+    pub fn temporary_allowed(&self) -> bool {
+        !self.hardware_fault
+            && !self.faults.any()
+            && !self.ota_busy()
+            && !self.restart_required
+            && self.temperature_c.is_some_and(f32::is_finite)
+    }
+
+    /// 根据最近温度重算自动 EN，用于临时控制的共享供电校验。
+    pub fn automatic_fan_power(&self) -> bool {
+        self.config.groups.iter().any(|group| {
+            group.outputs.iter().any(|id| *id != OutputId::Pump)
+                && control::group_command(&self.config, group, self.temperature_c, self.faults)
+                    .power
+        })
     }
 
     /// 设备名（来自配置）。
@@ -151,8 +177,6 @@ impl Shared {
         for (index, output) in self.outputs.iter().enumerate() {
             report.outputs[index] = output.clone();
         }
-        report.wifi_connected = self.wifi_connected;
-        report.ipv4 = self.ipv4.clone();
         report.ota_state = self.ota_state;
         report.ota_progress_percent = self.ota_progress_percent;
         report.ota_error = self.ota_error.clone();
@@ -162,21 +186,41 @@ impl Shared {
 
     /// 应用一份新配置。
     ///
-    /// 占空比/曲线/MinStart 下一 tick 即生效；但 **PWM 频率只在启动时按配置设定**
-    /// （运行期改频率需要 `Timer::configure(&mut self)`，与通道持有的共享引用互斥，见 `hw::pwm`）。
-    /// 因此这里比较"配置频率 vs 当前硬件频率"，不一致就置 `restart_required`，
-    /// 由 `main` 延时软件复位让新频率生效。
+    /// 占空比/曲线/MinStart 下一 tick 即生效；但 **PWM 频率与通道挂载只在启动时按配置设定**：
+    /// 频率改动需要 `Timer::configure(&mut self)`，与通道持有的共享引用互斥；`mode` 改动会改变
+    /// 通道挂在第 4 脚控制脚还是 EN 脚，运行期无法改（见 `hw::pwm`、`thermal_core::channel`）。
+    /// 因此这里比较"配置频率 vs 当前硬件频率"和"配置挂载计划 vs 当前挂载计划"，
+    /// 任一不一致就置 `restart_required`，由 `main` 延时软件复位让新设置生效。
     pub fn apply_config(&mut self, config: DeviceConfig, pwm: Option<&Pwm>) {
         // PWM 不可用（初始化失败）时不要置 `restart_required`：那会导致"改一次配置就重启一次"，
         // 而重启后 PWM 依旧失败、自检依旧失败，形成无意义的重启循环。
-        // 此时负载本来就由 `hardware_fault` 强制断电，重启不会让频率生效。
-        if pwm.is_some() {
+        // 此时负载本来就由 `hardware_fault` 强制断电，重启不会让频率或挂载生效。
+        if let Some(pwm) = pwm {
             for (index, id) in OUTPUT_ORDER.iter().enumerate() {
                 let wanted = frequency_of(&config, *id);
-                let active = pwm.and_then(|pwm| pwm.frequency_hz(index));
-                if active != Some(wanted) {
+                if pwm.frequency_hz(index) != Some(wanted) {
                     self.restart_required = true;
                 }
+            }
+            if pwm.plan() != ChannelPlan::for_config(&config) {
+                self.restart_required = true;
+            }
+        }
+        self.replace_config(config);
+    }
+
+    /// 曲线事务不会变更 PWM 频率。任一温控参数变更后，旧统计和测速结果失效。
+    pub fn replace_config(&mut self, config: DeviceConfig) {
+        if self.config.groups != config.groups
+            || self.config.outputs != config.outputs
+            || self.config.over_temp_c != config.over_temp_c
+            || self.config.ntc_supply_mv != config.ntc_supply_mv
+        {
+            self.history.reset();
+            self.automatic_tach_window = false;
+            self.latest_window_automatic = false;
+            for output in &mut self.outputs {
+                output.rpm = None;
             }
         }
         self.config = config;
@@ -213,7 +257,7 @@ pub struct Io<'a> {
 }
 
 /// 本地温控 tick（周期 250 ms）。
-pub fn tick(shared: &mut Shared, io: &mut Io<'_>, tick_ms: u32) {
+pub fn tick(shared: &mut Shared, io: &mut Io<'_>, tick_ms: u32, now_ms: u64) {
     shared.tick_index = shared.tick_index.wrapping_add(1);
     if shared.restart_required {
         shared.restart_pending_ticks = shared.restart_pending_ticks.saturating_add(1);
@@ -248,62 +292,121 @@ pub fn tick(shared: &mut Shared, io: &mut Io<'_>, tick_ms: u32) {
     let tach_counts = io.tach.tick(tick_ms);
     let window_ms = io.tach.last_window_ms();
 
-    // ---- 3. 逐组求命令并写 PWM / EN ----
-    let mut fan_power = false;
-    let mut pump_power = false;
-
-    for group_index in 0..shared.config.groups.len() {
-        // 命令计算只读配置，但写回状态需要 &mut，所以先取出命令再释放配置借用。
-        let command = {
-            let config = &shared.config;
-            let group = &config.groups[group_index];
-            match temperature_c {
-                // 温度可用：按曲线求命令（超温/故障时由 thermal-core 强制风扇全速）。
-                Some(temperature) => {
-                    control::group_command(config, group, Some(temperature), faults)
-                }
-                // 温度不可用：安全默认（风扇 100%、水泵按缺液保护关闭）。
-                None => control::output_command(config, group, None, faults),
-            }
-        };
-
-        for id in shared.config.groups[group_index].outputs.iter().copied() {
-            let index = index_of(id);
-
-            match id {
-                OutputId::FanA | OutputId::FanB => fan_power |= command.power,
-                OutputId::Pump => pump_power |= command.power,
-            }
-
-            if let Some(pwm) = io.pwm.as_mut() {
-                // `two_wire` 只做电源启停：PWM 脚保持释放，占空比交给 EN。
-                let release = if command.pwm_active {
-                    command.duty_percent
-                } else {
-                    pwm::RELEASED_PERCENT
-                };
-                // PWM 写入失败不回滚：下一 tick 会重写；状态里仍上报命令值。
-                let _ = pwm.set_release_percent(index, release);
-            }
-
-            shared.outputs[index].duty_percent = command.duty_percent;
+    // ---- 3. 按原曲线求三路自动命令，再尝试仅覆盖目标风扇 ----
+    let mut commands = [OutputCommand {
+        duty_percent: 0.0,
+        pwm_active: false,
+        power: false,
+    }; 3];
+    for group in &shared.config.groups {
+        let command = control::group_command(&shared.config, group, temperature_c, faults);
+        for &id in &group.outputs {
+            commands[index_of(id)] = command;
         }
     }
+    let automatic_fan_power = commands[0].power || commands[1].power;
+    let mut fan_power = automatic_fan_power;
+    let mut pump_power = commands[2].power;
+    let hardware_ok = io.pwm.is_some() && !shared.hardware_fault;
+    let automatic = hardware_ok && shared.temporary_allowed();
+    let was_overridden = shared.temporary_applied;
+    let temporary = shared.temporary_fan.target().and_then(|(mode, id)| {
+        let allowed =
+            automatic && fan_test::can_override(&shared.config, mode, id, automatic_fan_power);
+        let tach_window = tach_counts.and_then(|counts| {
+            let ppr = shared.config.output(id)?.ppr;
+            let rpm = measured_rpm(counts[index_of(id)], window_ms, ppr)?;
+            Some((window_ms, rpm))
+        });
+        shared.temporary_fan.tick(now_ms, allowed, tach_window)
+    });
+    if let Some(id) = temporary {
+        commands[index_of(id)].duty_percent = 100.0;
+        fan_power = true;
+    }
+    shared.temporary_applied = temporary.is_some();
 
-    // ---- 4. 电源 EN（PWM 初始化失败时强制断电）----
-    if io.pwm.is_none() || shared.hardware_fault {
+    // ---- 4. 写 PWM 与电源 EN ----
+    //
+    // 通道挂载在开机时按 `mode` 决定（`thermal_core::channel`，运行期不变）：
+    // - 4 线/独立 PWM：通道挂在第 4 脚控制脚，写**接口释放比例**（反相开漏）；
+    // - 2 线/3 线：通道挂在 EN 脚做**斩波**，写**导通占空比**（非反相，0 = 断电、100 = 恒高）。
+    // 曲线给出的占空比在 2/3 线模式下就是斩波占空比（`minStartPercent` 同样生效）。
+    //
+    // 共用 FAN_EN（GPIO6）：斩波占空比取两只风扇要求值的**最大值**（安全侧，不让任何一只
+    // 欠供电；4 线风扇只要上电就需要满档供电，因此混装时 EN 不会被斩波）；
+    // "是否上电"仍取两者的 OR（`automatic_fan_power` / `fan_power`）。
+    // 斩波中的 EN 由 LEDC 通道持有，`Power::set_fans` / `set_pump` 对它们是空操作。
+    if !hardware_ok {
         fan_power = false;
         pump_power = false;
+    }
+    let plan = io.pwm.as_ref().map(Pwm::plan);
+    let fan_en_duty = match plan {
+        Some(plan) => fan_en_duty_percent(
+            [plan.chopped(0), plan.chopped(1)],
+            [commands[0].duty_percent, commands[1].duty_percent],
+            fan_power,
+        ),
+        None => 0.0,
+    };
+    for (index, command) in commands.iter().enumerate() {
+        let percent = match plan.and_then(|plan| plan.route(index)) {
+            // 4 线/独立 PWM：接口释放比例。
+            Some(ChannelRoute::ControlPin) => command.duty_percent,
+            // 2/3 线但不占用 EN 的那只风扇：通道恒释放，调速由共用 EN 承担。
+            Some(ChannelRoute::ReleasedControlPin) => pwm::RELEASED_PERCENT,
+            // 共用 FAN_EN：导通占空比（最大值）。
+            Some(ChannelRoute::FanEn) => fan_en_duty,
+            // PUMP_EN：导通占空比；未请求上电即 0（断电）。
+            Some(ChannelRoute::PumpEn) => {
+                if pump_power {
+                    command.duty_percent
+                } else {
+                    0.0
+                }
+            }
+            // PWM 不可用：不写任何通道（负载由硬件故障路径保持断电）。
+            None => 0.0,
+        };
+        // 只要 PWM 存在就写（与既有行为一致：`hardware_fault` 只在 PWM 初始化失败时置位，
+        // 此时 `io.pwm` 已经是 `None`，根本走不到这里）。
+        if let Some(pwm) = io.pwm.as_mut() {
+            let _ = pwm.set_percent(index, percent);
+        }
+        // 上报的是该路的**命令值**：4 线 = 接口释放比例，2/3 线 = 斩波占空比（0 = 断电）。
+        shared.outputs[index].duty_percent = if hardware_ok {
+            command.duty_percent
+        } else {
+            0.0
+        };
     }
     io.power.set_fans(fan_power);
     io.power.set_pump(pump_power);
 
-    // ---- 5. 转速上报 ----
+    // ---- 5. 正常转速仍按组选择；历史只接受全程处于常规温控的窗口 ----
+    let normal = automatic && temporary.is_none();
+    shared.automatic_tach_window &= shared.automatic_last_tick;
     if let Some(counts) = tach_counts {
+        shared.latest_window_automatic = shared.automatic_tach_window;
+        shared.automatic_tach_window = true;
         for (index, id) in OUTPUT_ORDER.iter().copied().enumerate() {
             shared.outputs[index].rpm = rpm_for(&shared.config, id, counts[index], window_ms);
         }
     }
+    shared.latest_window_automatic &= normal;
+    shared.automatic_last_tick = normal;
+    let history_outputs = shared.outputs.clone().map(|mut output| {
+        if !shared.latest_window_automatic {
+            output.rpm = None;
+        }
+        output
+    });
+    shared.history.tick(
+        tick_ms,
+        temperature_c.filter(|_| normal && !was_overridden),
+        &history_outputs,
+    );
 
     // ---- 6. 故障报警 ----
     let alarm = faults.any() || shared.hardware_fault;
@@ -321,7 +424,11 @@ fn rpm_for(config: &DeviceConfig, id: OutputId, count: u32, window_ms: u32) -> O
         // 两线负载没有 FG，RPM 不可用。
         return None;
     }
-    control::rpm_from_count(count, window_ms, output.ppr)
+    measured_rpm(count, window_ms, output.ppr)
+}
+
+fn measured_rpm(count: u32, window_ms: u32, ppr: u8) -> Option<u32> {
+    control::rpm_from_count(count, window_ms, ppr).filter(|rpm| *rpm != 0)
 }
 
 /// 配置里某输出的频率；缺项时用协议默认（风扇 25 kHz，水泵同风扇默认）。

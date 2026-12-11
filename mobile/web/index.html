@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="curve-editor.css">
   <script src="curve-editor.js" defer></script>
+  <script src="thermal-tools.js" defer></script>
   <script src="app.js" defer></script>
   <script src="vendor/thermo-three.min.js" defer></script>
   <script src="pcb-scene.js" defer></script>
@@ -25,6 +26,24 @@
 
   <main id="top">
     <aside class="notice notice-error" id="error-notice" role="alert" hidden></aside>
+    <aside class="notice update-banner" id="html-update-banner" aria-labelledby="html-banner-title" hidden>
+      <strong id="html-banner-title">HTML 更新已下载</strong>
+      <p class="panel-copy">立即刷新会断开蓝牙，并丢失未保存的编辑。</p>
+      <p class="panel-copy update-message" id="html-banner-message" role="status" hidden></p>
+      <div class="update-actions">
+        <button class="button button-primary" id="html-banner-apply" type="button" disabled>立即刷新</button>
+        <button class="button button-secondary" id="html-banner-defer" type="button" disabled>下次打开</button>
+      </div>
+    </aside>
+    <dialog class="update-dialog" id="html-update-dialog" aria-labelledby="html-dialog-title" aria-describedby="html-dialog-description">
+      <h2 id="html-dialog-title">HTML 更新已下载</h2>
+      <p class="panel-copy" id="html-dialog-description">现在刷新页面，还是下次打开应用时自动更新？立即刷新会断开蓝牙，并丢失未保存的编辑。</p>
+      <p class="panel-copy update-message" id="html-dialog-message" role="status" hidden></p>
+      <div class="update-actions">
+        <button class="button button-primary" id="html-dialog-apply" type="button">立即刷新</button>
+        <button class="button button-secondary" id="html-dialog-defer" type="button" autofocus>下次打开</button>
+      </div>
+    </dialog>
 
     <section class="view" id="view-device" role="tabpanel" aria-labelledby="tab-device" tabindex="-1">
       <div data-view-root>
@@ -36,7 +55,92 @@
           <article class="metric-card"><div class="metric-label">水泵</div><div class="metric-value"><span id="pump-rpm">—</span><small>RPM</small></div><div class="metric-foot">输出 <span id="pump-duty">—</span></div></article>
         </section>
         <section class="fault-panel" id="fault-panel"><div><strong>故障状态</strong><span id="fault-summary">等待设备状态</span></div><div class="fault-tags" id="fault-tags"></div></section>
+        <div class="detail-links" data-thermal-entry hidden>
+          <button class="detail-link" type="button" data-open-detail="thermal" aria-controls="detail-thermal">
+            <span><strong>运行统计</strong><small>温区样本、风扇自检、AI 曲线与本机方案</small></span><span class="port-arrow" aria-hidden="true"></span>
+          </button>
+          <p class="notice" id="thermal-active-shortcut" role="status" hidden></p>
+        </div>
       </div>
+
+      <section class="detail-page" id="detail-thermal" data-detail="thermal" aria-labelledby="thermal-title" tabindex="-1" hidden>
+        <button class="button button-quiet detail-back" type="button" data-detail-back><span class="port-arrow" aria-hidden="true"></span>返回</button>
+        <header class="intro detail-heading">
+          <p class="eyebrow">DEVICE / THERMAL</p>
+          <h1 id="thermal-title">运行统计</h1>
+          <p>查看实时读数和温区样本，导出数据或切换曲线方案。</p>
+        </header>
+        <section class="metrics-grid" aria-label="实时读数" aria-live="polite">
+          <article class="metric-card metric-temperature"><div class="metric-label">当前温度</div><div class="metric-value"><span id="thermal-temperature-value">—</span><small>°C</small></div><div class="metric-foot" id="thermal-temperature-foot">等待设备状态</div></article>
+          <article class="metric-card"><div class="metric-label">风扇 A</div><div class="metric-value"><span id="thermal-fan-a-rpm">—</span><small>RPM</small></div><div class="metric-foot">输出 <span id="thermal-fan-a-duty">—</span></div></article>
+          <article class="metric-card"><div class="metric-label">风扇 B</div><div class="metric-value"><span id="thermal-fan-b-rpm">—</span><small>RPM</small></div><div class="metric-foot">输出 <span id="thermal-fan-b-duty">—</span></div></article>
+          <article class="metric-card"><div class="metric-label">水泵</div><div class="metric-value"><span id="thermal-pump-rpm">—</span><small>RPM</small></div><div class="metric-foot">输出 <span id="thermal-pump-duty">—</span></div></article>
+        </section>
+        <p class="panel-copy thermal-gap">输出百分比不是转速；自动运行时，仅显示各组选定口的有效测速。</p>
+        <p class="notice thermal-gap" id="thermal-capability" role="status" hidden></p>
+        <button class="button button-secondary" id="thermal-retry-capabilities" type="button" hidden>重试检查固件</button>
+        <div id="thermal-tools" hidden>
+          <p class="notice notice-error thermal-gap" id="thermal-error" role="alert" hidden></p>
+          <section class="panel" aria-labelledby="thermal-fans-title">
+            <div class="panel-heading"><h2 id="thermal-fans-title">临时风扇控制</h2></div>
+            <p class="panel-copy">自检 10 秒，前 3 秒用于起转；满速最长 30 秒。设备计时，断连或故障时退出，不修改曲线，也不强制水泵满速。自检若开启共享 FAN_EN，另一风扇口也可能同时上电；单口满速若会影响另一只共电源风扇，设备会拒绝。</p>
+            <div class="thermal-fan-grid thermal-gap">
+              <article class="output-card thermal-fan">
+                <h3>风扇 A</h3><p class="panel-copy" id="thermal-fan-note-fan_a"></p>
+                <div class="thermal-actions"><button class="button button-secondary" id="thermal-test-fan_a" type="button" aria-label="风扇 A 测速自检" disabled>测速自检</button><button class="button button-secondary" id="thermal-full-fan_a" type="button" aria-label="风扇 A 一键满速" disabled>一键满速</button></div>
+              </article>
+              <article class="output-card thermal-fan">
+                <h3>风扇 B</h3><p class="panel-copy" id="thermal-fan-note-fan_b"></p>
+                <div class="thermal-actions"><button class="button button-secondary" id="thermal-test-fan_b" type="button" aria-label="风扇 B 测速自检" disabled>测速自检</button><button class="button button-secondary" id="thermal-full-fan_b" type="button" aria-label="风扇 B 一键满速" disabled>一键满速</button></div>
+              </article>
+            </div>
+            <div class="thermal-actions"><p class="panel-copy" id="thermal-temporary-status" role="status"></p><button class="button button-primary" id="thermal-stop" type="button" disabled>恢复自动</button></div>
+          </section>
+          <section class="panel" aria-labelledby="thermal-history-title">
+            <div class="panel-heading"><h2 id="thermal-history-title">温区统计</h2></div>
+            <p class="panel-copy">常规运行每 5 秒采样，按 5°C 聚合；重启或温控参数变更会重新统计。临时控制、故障保护、温度失效和 OTA 不计入。</p>
+            <div class="thermal-actions thermal-filter"><div class="form-field"><span class="select-caption" id="thermal-history-output-caption">查看输出</span><div class="select-host" id="thermal-history-output-host"><select id="thermal-history-output" class="thermal-input select-native" aria-labelledby="thermal-history-output-caption"><option value="fan_a">风扇 A</option><option value="fan_b">风扇 B</option><option value="pump">水泵</option></select></div></div><button class="button button-secondary" id="thermal-refresh" type="button" disabled>刷新温区</button></div>
+            <p class="muted" id="thermal-history-status" role="status" hidden></p>
+            <div class="thermal-table-wrap" id="thermal-history-table-wrap" hidden>
+              <table class="thermal-table"><thead><tr><th scope="col">温区</th><th scope="col">样本数</th><th scope="col">平均输出</th><th scope="col">平均转速 · 测速样本</th></tr></thead><tbody id="thermal-history-rows"></tbody></table>
+            </div>
+          </section>
+          <section class="panel" aria-labelledby="thermal-export-title">
+            <div class="panel-heading"><h2 id="thermal-export-title">导出给 AI</h2></div>
+            <p class="panel-copy">导出设备已保存的分组、曲线、保护上限与三路温区统计。数据不含设备标识或密钥，也不会自动发送。统计不等同于风量或能耗测试。</p>
+            <div class="thermal-actions"><button class="button button-primary" id="thermal-copy" type="button" disabled>复制 JSON</button><button class="button button-secondary" id="thermal-save-file" type="button" disabled>保存 JSON 文件</button></div>
+          </section>
+          <section class="panel" aria-labelledby="thermal-import-title">
+            <div class="panel-heading"><h2 id="thermal-import-title">导入曲线</h2></div>
+            <p class="panel-copy">只接受 <code>schemaVersion: 1</code> 与 <code>groups: [{id, curve}]</code>。先核对预览，再确认写入。</p>
+            <label class="form-field thermal-gap" for="thermal-import-text">粘贴曲线 JSON<textarea class="thermal-input thermal-json" id="thermal-import-text" rows="5" spellcheck="false" autocapitalize="off" disabled></textarea></label>
+            <label class="form-field thermal-gap" for="thermal-import-file">或选择 JSON 文件<input id="thermal-import-file" type="file" accept=".json,application/json,text/plain" disabled></label>
+            <div class="thermal-actions"><button class="button button-secondary" id="thermal-import-preview" type="button" disabled>预览导入</button></div>
+          </section>
+          <section class="panel" aria-labelledby="thermal-schemes-title">
+            <div class="panel-heading"><h2 id="thermal-schemes-title">本机曲线方案</h2><button class="button button-quiet button-small" id="thermal-scheme-reload" type="button" disabled>刷新列表</button></div>
+            <p class="panel-copy" id="thermal-scheme-status" role="status"></p>
+            <div class="form-field thermal-gap"><span class="select-caption" id="thermal-scheme-select-caption">已有方案</span><div class="select-host" id="thermal-scheme-select-host"><select class="thermal-input select-native" id="thermal-scheme-select" aria-labelledby="thermal-scheme-select-caption" disabled><option value="">暂无本机方案</option></select></div></div>
+            <label class="form-field thermal-gap" for="thermal-scheme-name">方案名称（新建或改名）<input id="thermal-scheme-name" maxlength="48" autocomplete="off" disabled></label>
+            <div class="thermal-actions">
+              <button class="button button-primary" id="thermal-scheme-save" type="button" disabled>保存当前曲线</button>
+              <button class="button button-secondary" id="thermal-scheme-apply" type="button" disabled>预览切换</button>
+              <button class="button button-quiet" id="thermal-scheme-rename" type="button" disabled>改名</button>
+              <button class="button button-quiet" id="thermal-scheme-delete" type="button" disabled>删除</button>
+            </div>
+            <div class="thermal-gap" id="thermal-scheme-delete-box" hidden>
+              <p class="panel-copy" id="thermal-scheme-delete-label" role="status"></p>
+              <div class="thermal-actions"><button class="button button-quiet" id="thermal-scheme-delete-cancel" type="button">取消</button><button class="button button-secondary" id="thermal-scheme-delete-confirm" type="button" disabled>确认删除</button></div>
+            </div>
+          </section>
+          <section class="panel thermal-preview" id="thermal-preview" aria-labelledby="thermal-preview-title" tabindex="-1" hidden>
+            <div class="panel-heading"><h2 id="thermal-preview-title">核对新旧曲线</h2></div>
+            <p class="panel-copy">只替换下列分组的曲线，保留分组成员、接线、频率、探头校准和保护设置。</p>
+            <div class="thermal-gap" id="thermal-preview-groups"></div>
+            <div class="thermal-actions"><button class="button button-quiet" id="thermal-preview-cancel" type="button">取消预览</button><button class="button button-primary" id="thermal-confirm" type="button" disabled>确认写入曲线</button></div>
+          </section>
+        </div>
+      </section>
     </section>
 
     <section class="view" id="view-control" role="tabpanel" aria-labelledby="tab-control" tabindex="-1" hidden>
@@ -80,9 +184,6 @@
               </div>
             </section>
             <div class="detail-links">
-              <button class="detail-link" type="button" data-open-detail="outputs" aria-controls="detail-outputs">
-                <span class="port-copy"><strong>输出设置</strong><small>接口模式、PWM 频率与测速参数</small></span><span class="port-arrow" aria-hidden="true"></span>
-              </button>
               <button class="detail-link" type="button" data-open-detail="curves" aria-controls="detail-curves">
                 <span class="port-copy"><strong>调速曲线</strong><small>输出分组与温度曲线</small></span><span class="port-arrow" aria-hidden="true"></span>
               </button>
@@ -96,9 +197,9 @@
         <header class="intro detail-heading">
           <p class="eyebrow">CONTROL / OUTPUTS</p>
           <h1 id="outputs-title">输出设置</h1>
-          <p>同组输出共用曲线，PWM 频率必须一致。保存时会同时写入物理输出和调速曲线。</p>
+          <p>选择接线方式并保存后，该接口会出现在调速曲线中。</p>
         </header>
-        <div id="outputs-editor" class="output-grid"></div>
+        <div id="outputs-editor"></div>
         <div class="panel-actions panel-actions-end"><button class="button button-primary" id="save-config-button-bottom" type="button" disabled>保存输出设置</button></div>
       </section>
 
@@ -107,12 +208,36 @@
         <header class="intro detail-heading">
           <p class="eyebrow">CONTROL / CURVES</p>
           <h1 id="curves-title">调速曲线</h1>
-          <p>每个输出必须且只能属于一个组；同组输出的 PWM 频率必须一致。两线负载只使用电源启停。保存时会同时写入物理输出和调速曲线。</p>
+          <p>同组接口共用曲线，PWM 频率需一致；两线/三线由固件对 EN 供电线斩波调速，同一路风扇电源上的输出只能同速。</p>
         </header>
         <div class="panel">
           <div class="panel-heading"><h2>输出分组</h2><button class="button button-secondary button-small" id="add-group-button" type="button">添加分组</button></div>
+          <p class="panel-copy fan-en-hint" id="fan-en-hint" role="status"></p>
+          <p class="muted" id="curves-empty" hidden></p>
           <div id="groups-editor" class="groups-list"></div>
-          <div class="panel-actions"><span class="muted" id="config-hint">保存将同时写入物理输出和调速曲线。</span><button class="button button-primary" id="save-curves-button" type="button" disabled>保存调速曲线</button></div>
+          <div class="panel-actions"><span class="muted" id="config-hint">每个已设置的接口须归入一个分组。</span><button class="button button-primary" id="save-curves-button" type="button" disabled>保存调速曲线</button></div>
+        </div>
+        <div class="detail-links" data-thermal-entry hidden>
+          <button class="detail-link" type="button" data-open-view="device" data-open-detail="thermal" aria-controls="detail-thermal">
+            <span><strong>导入曲线与本机方案</strong><small>前往运行统计 · 核对设备已保存的曲线</small></span><span class="port-arrow" aria-hidden="true"></span>
+          </button>
+        </div>
+      </section>
+
+      <section class="detail-page" id="temperature-settings" data-detail="ntc" aria-labelledby="config-title" tabindex="-1" hidden>
+        <button class="button button-quiet detail-back" type="button" data-detail-back><span class="port-arrow" aria-hidden="true"></span>返回调速</button>
+        <header class="intro detail-heading">
+          <p class="eyebrow">CONTROL / J4</p>
+          <h1 id="config-title">温度探头</h1>
+          <p>温度达到门限时，蜂鸣器报警，含风扇的输出组切到全速。最高可设 90 °C。</p>
+        </header>
+        <div class="panel">
+          <div class="panel-heading"><h2>探头参数</h2><button class="button button-primary" id="save-config-button" type="button" disabled>保存到设备</button></div>
+          <div class="form-grid config-general">
+            <label>超温门限（°C）<input id="over-temp" type="number" min="0" max="90" step="0.5" value="90"></label>
+            <label>NTC 供电参考（mV）<input id="ntc-supply" type="number" min="2500" max="3600" step="1" value="3300"></label>
+          </div>
+          <p class="panel-copy config-note">填写温度探头的供电参考电压，用于温度换算。</p>
         </div>
       </section>
     </section>
@@ -122,7 +247,7 @@
         <section class="intro">
           <p class="eyebrow">SETTINGS · 设备与网络</p>
           <h1>设置</h1>
-          <p>管理蓝牙连接、温度探头、Wi-Fi 与固件升级。</p>
+          <p>管理蓝牙连接、设备热点、应用更新与固件升级。</p>
         </section>
 
         <section class="panel device-panel detail-target" id="device-panel" aria-labelledby="device-title" tabindex="-1">
@@ -139,88 +264,128 @@
             <span class="status-dot"></span><span id="connected-device-name">—</span>
             <button class="text-button" id="read-config-button" type="button">读取配置</button>
           </div>
+          <div class="form-field device-name-field"><label for="device-name">设备名称</label><div class="inline-field"><input id="device-name" maxlength="48" autocomplete="off" value="温控器"><button class="button button-secondary button-small" id="rename-button" type="button" disabled>更新名称</button></div></div>
+        </section>
+
+        <!-- 设备热点：原二级页内容内联为设置页卡片，常驻可见。 -->
+        <section class="panel detail-target" id="wifi-panel" aria-labelledby="wifi-title">
+          <div class="panel-heading">
+            <div><p class="eyebrow">SETTINGS / NETWORK</p><h2 id="wifi-title">设备热点</h2></div>
+            <span class="network-state" id="wifi-state" role="status">未连接设备</span>
+          </div>
+          <p class="panel-copy">通过蓝牙控制主板的独立 Wi-Fi 热点，热点本身不提供外网。</p>
+          <label class="wifi-switch"><input id="wifi-toggle" type="checkbox" role="switch" aria-controls="wifi-hotspot" aria-describedby="wifi-state wifi-guide" disabled>启用设备热点</label>
+          <p class="panel-copy" id="wifi-guide">开启后请在手机的 Wi-Fi 设置中连接该热点。</p>
+          <p class="panel-copy" id="ota-idle-note">设备热点空闲 10 分钟会自动关闭，传输与刷写期间除外；被关闭后可在设置页重新开启。</p>
+          <section class="network-block" id="wifi-hotspot" aria-labelledby="wifi-hotspot-title" hidden>
+            <h3 id="wifi-hotspot-title">主板热点</h3>
+            <p class="panel-copy">请在手机 Wi-Fi 设置中使用以下信息连接主板。</p>
+            <dl class="wifi-credentials">
+              <div><dt>热点名称</dt><dd><span id="wifi-ap-ssid">—</span><button class="button button-quiet button-small wifi-copy" id="wifi-copy-ssid" type="button" data-copy-target="wifi-ap-ssid" aria-label="复制热点名称" disabled>复制</button></dd></div>
+              <div><dt>热点密码</dt><dd><span id="wifi-ap-password">—</span><button class="button button-quiet button-small wifi-copy" id="wifi-copy-password" type="button" data-copy-target="wifi-ap-password" aria-label="复制热点密码" disabled>复制</button></dd></div>
+            </dl>
+          </section>
+        </section>
+
+        <!-- 更新中心：原二级页内容内联为设置页卡片；APK 与 HTML 始终是两套独立状态。 -->
+        <section class="panel detail-target" id="updates-panel" aria-labelledby="updates-title">
+          <div class="panel-heading">
+            <div><p class="eyebrow">SETTINGS / UPDATES</p><h2 id="updates-title">更新中心</h2></div>
+          </div>
+          <p class="panel-copy" id="updates-status" role="status">正在初始化更新中心…</p>
+          <p class="panel-copy update-note">安装 APK 时会一并带上该版本内置的最新 HTML；不安装 APK 也可以单独更新控制台页面。</p>
+          <div class="update-versions" id="update-versions" hidden>
+            <section class="update-entry" aria-labelledby="apk-update-title">
+              <div class="update-row-head">
+                <h3 id="apk-update-title">APK · Android 应用</h3>
+                <button class="button button-secondary button-small" id="apk-check" type="button" hidden disabled>检查 APK 更新</button>
+              </div>
+              <p class="panel-copy" id="apk-current-version">当前版本 —</p>
+              <p class="panel-copy" id="apk-update-summary"></p>
+              <div class="update-actions">
+                <button class="button button-primary" id="apk-download" type="button" hidden disabled>下载 APK</button>
+                <button class="button button-primary" id="apk-install" type="button" hidden disabled>安装 APK</button>
+              </div>
+              <p class="panel-copy update-message" id="apk-update-message" role="status" hidden></p>
+            </section>
+            <section class="update-entry" aria-labelledby="html-update-title">
+              <div class="update-row-head">
+                <h3 id="html-update-title">HTML · 控制台页面</h3>
+                <button class="button button-secondary button-small" id="html-check" type="button" hidden disabled>检查页面更新</button>
+              </div>
+              <p class="panel-copy" id="html-current-version">当前版本 —</p>
+              <p class="panel-copy" id="html-update-summary"></p>
+              <div class="update-actions" id="html-update-actions" hidden>
+                <button class="button button-primary" id="html-update-apply" type="button" disabled>立即刷新</button>
+                <button class="button button-secondary" id="html-update-defer" type="button" disabled>下次打开</button>
+              </div>
+              <p class="panel-copy update-message" id="html-update-message" role="status" hidden></p>
+            </section>
+          </div>
+          <div class="progress-wrap" id="app-update-progress-wrap" hidden>
+            <div class="progress-label"><span id="app-update-progress-label">正在下载</span><span id="app-update-progress-value">0%</span></div>
+            <progress id="app-update-progress" aria-labelledby="app-update-progress-label" max="100" value="0"></progress>
+          </div>
         </section>
 
         <div class="detail-links">
-          <button class="detail-link" type="button" data-open-detail="ntc" aria-controls="temperature-settings">
-            <span class="port-copy"><strong>温度探头</strong><small>超温保护与 NTC 供电参考</small></span><span class="port-arrow" aria-hidden="true"></span>
-          </button>
-          <button class="detail-link" type="button" data-open-detail="wifi" aria-controls="detail-wifi">
-            <span class="port-copy"><strong>Wi-Fi</strong><small>设备热点与家庭网络配网</small></span><span class="port-arrow" aria-hidden="true"></span>
-          </button>
           <button class="detail-link" type="button" data-open-detail="ota" aria-controls="detail-ota">
-            <span class="port-copy"><strong>固件升级</strong><small>选择蓝牙或 Wi-Fi 上传固件</small></span><span class="port-arrow" aria-hidden="true"></span>
+            <span class="port-copy"><strong>固件升级</strong><small>下载在线固件或通过设备热点上传本地文件</small></span><span class="port-arrow" aria-hidden="true"></span>
+          </button>
+          <button class="detail-link" type="button" data-open-detail="logs" aria-controls="detail-logs">
+            <span class="port-copy"><strong>诊断日志</strong><small>查看和导出应用日志</small></span><span class="port-arrow" aria-hidden="true"></span>
           </button>
         </div>
       </div>
-
-      <section class="detail-page" id="temperature-settings" data-detail="ntc" aria-labelledby="config-title" tabindex="-1" hidden>
-        <button class="button button-quiet detail-back" type="button" data-detail-back><span class="port-arrow" aria-hidden="true"></span>返回</button>
-        <header class="intro detail-heading">
-          <p class="eyebrow">SETTINGS / NTC</p>
-          <h1 id="config-title">温度探头</h1>
-          <p>温度达到门限时，蜂鸣器报警，含风扇的输出组切到全速。最高可设 90 °C。</p>
-        </header>
-        <div class="panel">
-          <div class="panel-heading"><h2>设备与探头参数</h2><button class="button button-primary" id="save-config-button" type="button" disabled>保存到设备</button></div>
-          <div class="form-grid config-general">
-            <div class="form-field"><label for="device-name">设备名称</label><div class="inline-field"><input id="device-name" maxlength="48" autocomplete="off" value="温控器"><button class="button button-secondary button-small" id="rename-button" type="button" disabled>更新名称</button></div></div>
-            <label>超温门限（°C）<input id="over-temp" type="number" min="0" max="90" step="0.5" value="90"></label>
-            <label>NTC 供电参考（mV）<input id="ntc-supply" type="number" min="2500" max="3600" step="1" value="3300"></label>
-          </div>
-          <p class="panel-copy config-note">NTC 供电参考用于温度校准，不是实时电压。此页独立保存设备与探头设置，不会保存调速页的修改。</p>
-        </div>
-      </section>
-
-      <section class="detail-page" id="detail-wifi" data-detail="wifi" aria-labelledby="wifi-title" tabindex="-1" hidden>
-        <button class="button button-quiet detail-back" type="button" data-detail-back><span class="port-arrow" aria-hidden="true"></span>返回设置</button>
-        <header class="intro detail-heading">
-          <p class="eyebrow">SETTINGS / NETWORK</p>
-          <h1 id="wifi-title">Wi-Fi</h1>
-          <p>开启主板的独立热点，也可为主板配置家庭网络。</p>
-        </header>
-        <div class="panel">
-          <div class="panel-heading"><h2>Wi-Fi 配网</h2><span class="network-state" id="wifi-state" role="status">未连接设备</span></div>
-          <label class="wifi-switch"><input id="wifi-toggle" type="checkbox" role="switch" aria-controls="wifi-hotspot wifi-form" disabled>启用设备热点</label>
-          <section class="network-block" id="wifi-hotspot" aria-labelledby="wifi-hotspot-title" hidden>
-            <h3 id="wifi-hotspot-title">主板热点</h3>
-            <p class="panel-copy">在手机 Wi-Fi 设置中使用以下信息连接主板，不需要家庭路由器。</p>
-            <dl class="wifi-credentials">
-              <div><dt>热点名称</dt><dd id="wifi-ap-ssid">—</dd></div>
-              <div><dt>热点密码</dt><dd id="wifi-ap-password">—</dd></div>
-            </dl>
-          </section>
-          <form class="network-block" id="wifi-form" aria-labelledby="wifi-home-title" autocomplete="off" hidden>
-            <h3 id="wifi-home-title">家庭网络（可选）</h3>
-            <p class="network-state" id="wifi-router-state" role="status">主板未接入路由器</p>
-            <p class="panel-copy">让主板加入自己的路由器；这里填写路由器凭据，不是上方的主板热点凭据。</p>
-            <div class="form-grid wifi-grid">
-              <label>路由器 Wi-Fi 名称<input id="wifi-ssid" name="ssid" maxlength="32" autocomplete="off" required></label>
-              <label>路由器 Wi-Fi 密码<input id="wifi-password" name="password" type="password" maxlength="63" autocomplete="new-password"></label>
-            </div>
-            <div class="panel-actions"><span class="muted">手机端提交后清空密码，主板保存凭据以便重连。</span><button class="button button-primary" id="wifi-submit" type="submit" disabled>发送配网信息</button></div>
-          </form>
-        </div>
-      </section>
 
       <section class="detail-page" id="detail-ota" data-detail="ota" aria-labelledby="ota-title" tabindex="-1" hidden>
         <button class="button button-quiet detail-back" type="button" data-detail-back><span class="port-arrow" aria-hidden="true"></span>返回设置</button>
         <header class="intro detail-heading">
           <p class="eyebrow">SETTINGS / FIRMWARE</p>
           <h1 id="ota-title">固件升级</h1>
-          <p>选择 ESP-IDF 固件镜像（.bin，最大 1,966,080 字节）。</p>
+          <p>保持蓝牙连接，通过设备热点上传固件。</p>
         </header>
         <div class="panel">
-          <div class="panel-heading"><h2>上传固件</h2><span class="network-state" id="ota-address">设备地址 —</span></div>
-          <fieldset class="ota-transport">
-            <legend>升级方式</legend>
-            <label><input type="radio" name="ota-transport" value="ble">蓝牙</label>
-            <label><input type="radio" name="ota-transport" value="wifi" checked>Wi-Fi</label>
-          </fieldset>
-          <label class="file-picker" for="firmware-file"><span class="file-icon" aria-hidden="true">↑</span><span><strong id="firmware-name">选择固件文件</strong><small id="firmware-size">仅支持 .bin 文件，不会上传到公网</small></span><input id="firmware-file" type="file" accept=".bin,application/octet-stream"></label>
-          <div class="progress-wrap" id="ota-progress-wrap" hidden><div class="progress-label"><span id="ota-progress-label">准备中</span><span id="ota-progress-value">0%</span></div><progress id="ota-progress" max="100" value="0"></progress></div>
-          <div class="panel-actions"><span class="muted" id="ota-hint">需蓝牙已连接，且手机与设备位于同一 Wi-Fi 网段。</span><button class="button button-primary" id="ota-button" type="button" disabled>上传固件</button></div>
+          <div class="panel-heading"><h2>上传固件</h2><span class="network-state" id="ota-address">热点地址 —</span></div>
+          <p class="panel-copy" id="ota-hint">通过设备热点升级时，请保持蓝牙连接。</p>
+          <section class="update-entry firmware-source" id="online-firmware" aria-labelledby="online-firmware-title" hidden>
+            <h3 id="online-firmware-title">在线固件</h3>
+            <p class="panel-copy">先让手机联网查询并下载，再连接设备热点上传。下载后上传不需要外网。</p>
+            <p class="panel-copy" id="online-firmware-current">当前设备版本 —</p>
+            <p class="panel-copy" id="online-firmware-summary" role="status"></p>
+            <div class="update-actions">
+              <button class="button button-secondary" id="firmware-check" type="button" disabled>查询固件</button>
+              <button class="button button-primary" id="firmware-download" type="button" hidden disabled>下载固件</button>
+              <button class="button button-primary" id="firmware-upload" type="button" hidden disabled>上传已下载固件</button>
+            </div>
+            <p class="panel-copy update-message" id="firmware-update-message" role="status" hidden></p>
+            <div class="progress-wrap" id="firmware-update-progress-wrap" hidden>
+              <div class="progress-label"><span id="firmware-update-progress-label">正在下载固件</span><span id="firmware-update-progress-value">0%</span></div>
+              <progress id="firmware-update-progress" aria-labelledby="firmware-update-progress-label" max="100" value="0"></progress>
+            </div>
+          </section>
+          <section class="update-entry firmware-source" aria-labelledby="local-firmware-title">
+            <h3 id="local-firmware-title">本地固件</h3>
+            <label class="file-picker" for="firmware-file"><span class="file-icon" aria-hidden="true">↑</span><span><strong id="firmware-name">选择固件文件</strong><small id="firmware-size">仅支持 .bin 文件，不会上传到公网</small></span><input id="firmware-file" type="file" accept=".bin,application/octet-stream"></label>
+            <div class="update-actions"><button class="button button-primary" id="ota-button" type="button" disabled>上传本地固件</button></div>
+          </section>
+          <div class="progress-wrap" id="ota-progress-wrap" hidden><div class="progress-label"><span id="ota-progress-label">准备中</span><span id="ota-progress-value">0%</span></div><progress id="ota-progress" aria-labelledby="ota-progress-label" max="100" value="0"></progress></div>
+          <div class="update-actions" id="ota-cancel-actions" hidden><button class="button button-secondary" id="ota-cancel-button" type="button">停止传输</button></div>
+          <p class="panel-copy update-message" id="ota-cancel-note" role="status" hidden>正在刷写，不能中断。</p>
           <div class="ota-result" id="ota-result" role="status" hidden></div>
+        </div>
+      </section>
+
+      <section class="detail-page" id="detail-logs" data-detail="logs" aria-labelledby="logs-title" tabindex="-1" hidden>
+        <button class="button button-quiet detail-back" type="button" data-detail-back><span class="port-arrow" aria-hidden="true"></span>返回设置</button>
+        <header class="intro detail-heading"><h1 id="logs-title">诊断日志</h1></header>
+        <div class="panel">
+          <div class="panel-actions">
+            <button class="button button-secondary" id="refresh-logs" type="button">刷新</button>
+            <button class="button button-primary" id="export-logs" type="button" disabled>导出日志</button>
+          </div>
+          <p class="muted" id="logs-status" role="status">等待读取日志</p>
+          <pre class="logs-text" id="logs-text" aria-label="日志内容" tabindex="0" hidden></pre>
         </div>
       </section>
     </section>

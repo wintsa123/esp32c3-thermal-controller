@@ -7,7 +7,7 @@ firmware/
   Cargo.toml            工作区与共享依赖
   rust-toolchain.toml   固定 stable 工具链与 riscv32imc-unknown-none-elf 目标
   .cargo/config.toml    链接脚本、主机构建链接器与烧录 runner
-  partitions.csv        4 MB Flash：NVS + OTA 元数据 + 双 1.875 MiB 应用槽 + 配置分区
+  partitions.csv        4 MB Flash：NVS + OTA 元数据 + 双 1.875 MiB 应用槽 + storage 分区
   INTERFACES.md         固件内部接口与模块边界（冻结契约）
   thermal-core/         纯逻辑库：NTC 换算、曲线、配置、协议分帧、OTA 校验（可主机测试）
   thermal-controller/   ESP32-C3 二进制：驱动、任务、持久化、OTA 与无线接口
@@ -16,7 +16,7 @@ firmware/
 ## 工具链
 
 ```powershell
-rustup toolchain install stable      # 需 >= 1.100（esp-hal 1.3 的 MSRV）
+rustup toolchain install stable      # 本项目要求 >= 1.100
 rustup target add riscv32imc-unknown-none-elf
 ```
 
@@ -47,22 +47,20 @@ cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf
 ELF：`C:\Users\77077\thermal-fw-target\riscv32imc-unknown-none-elf\release\thermal-controller`
 （即 `.cargo/config.toml` 中 `target-dir` 下同名的目标目录）。
 
-带无线（BLE 直传 OTA + Wi-Fi 热点 / STA OTA）：
+带无线（BLE 配置 / 状态 / OTA + 设备热点 HTTP / OTA）：
 
 ```powershell
 cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf --features radio
 ```
 
-两种构建产物路径相同（`target/.../release/thermal-controller`），**后构建的会覆盖前一个**。
-切换 feature 后请重新构建；需要同时保留两份时请自行复制。1.0.0 留档构建数据（不代表新版镜像大小）：
+`radio` 构建默认不编译详细 BLE 日志。需要诊断时额外启用 `ble-trace`：
 
-| 构建 | ELF（含 debug=2） | 镜像 `.bin` | 占 OTA 槽 | 镜像 SHA-256 |
-| --- | ---: | ---: | ---: | --- |
-| 默认（本地温控 + 串口） | 2,580,968 B | 139,696 B | 7.11% | `3dbe378bc32c4ee0faecabc6bd4ddbd0a2a17632b28989f3e5c957e7693aa259` |
-| `--features radio` | 14,143,144 B | 849,952 B | 43.23% | `a1d2a9dd4cc8c6520899411e97536f69dffa7b7f9834c1f0e7c5614bf8033762` |
+```powershell
+cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf --features radio,ble-trace
+```
 
-OTA 槽容量 1,966,080 B，两种镜像都在上限内。构建是确定性的（同一源码两次构建镜像哈希一致）；
-构建产物 `.bin` 不纳入版本库。供 Android OTA 使用的 1.1.0 镜像须以 `--features radio` 构建，使用 `save-image` 时不要传 `--merge`。
+各构建产物路径相同，**后构建的会覆盖前一个**。供手机 OTA 使用的镜像须以 `--features radio`
+构建，应用镜像上限为 1,966,080 字节。使用 `save-image` 时不要传 `--merge`；OTA 不接受整片 Flash 合并镜像。
 
 ## 生成可烧录镜像
 
@@ -72,7 +70,7 @@ espflash save-image --chip esp32c3 --partition-table partitions.csv `
   thermal-controller.bin
 ```
 
-或使用脚本：`..\scripts\build-firmware.ps1 -Image`。
+仅生成不含无线的镜像时，也可使用 `../scripts/build-firmware.ps1 -Image`。
 
 ## Flash 布局
 
@@ -92,21 +90,39 @@ espflash save-image --chip esp32c3 --partition-table partitions.csv `
 
 应用镜像上限 1,966,080 字节，与 `ota_0`/`ota_1` 槽容量一致。
 
+`storage` 保存设备配置、BLE 配对信息与热点开关，使用双槽与 CRC。1.1.4 为热点开关使用独立双槽，
+不改变原分区表或已有记录的布局。旧路由器凭据不读取、不删除；升级不等于擦除旧凭据。
+
 ## 烧录与恢复
+
+下列命令用于需要整片擦除的首次烧录或分区表迁移。`erase-flash` 会清除配置、配对等所有记录；
+沿用现有分区表的 OTA 升级不需要整片擦除。
 
 ```powershell
 espflash erase-flash --chip esp32c3
 espflash flash --chip esp32c3 --partition-table partitions.csv thermal-controller.bin
 ```
 
-UART0（115200 8N1）接受 ASCII 行命令：`DOWNLOAD` 会把 GPIO9 拉低后软件复位，使芯片进入
-ROM 下载模式；应答 `OK DOWNLOAD GPIO9=LOW RESET`，之后由连接 J5 RX/TX 的 3.3 V TTL 工具
-烧录，无需手动短接 BOOT。非法命令回 `ERR COMMAND`。
+UART0（115200、8N1）接受 ASCII 行命令。`DOWNLOAD` 尝试拉低 GPIO9 并触发软件复位；
+`OK DOWNLOAD GPIO9=LOW RESET` 仅为复位前应答，不证明已进入 ROM 下载模式。
+须用连接 J5 RX/TX 的 3.3 V TTL 工具确认 ROM 握手后才可烧录；J5 VCC 保持空置。
+语法或字符错误返回 `ERR COMMAND`，合法命令执行失败返回 `ERR EXECUTION`。
+
+## 设备热点
+
+- 热点启动时尝试将发射功率上限从驱动默认的 5 dBm 调到 11 dBm，采用 20 MHz 带宽；参数调用失败会保留可用热点并记诊断日志。实际信号与功耗需在 Rev I 板上测量。
+- 1.1.4 无线固件仅运行设备热点，不运行 STA。旧 `a34f0002` 特征保留原 GATT 布局以兼容 Android 缓存，但拒绝写入；新版 App 不再提交路由器凭据。
+- 配对后用 BLE `wifi.setEnabled` 保存布尔设定，成功落盘才返回 ACK。首次无有效记录默认关闭，重启恢复已保存的设定。`wifi.apActive` 表示热点实际运行，`wifi.error` 表示启动失败；关闭热点释放 `WifiController`，不影响 BLE 和本地温控。
+- 每次启动热点随机生成 WPA2 8 位数字密码，SSID 加独立随机会话后缀，避免手机复用旧密码。凭据不落盘，仅经加密 BLE 状态提供。
+- 手机加入热点后通过 DHCP 取址，设备为 `192.168.4.1`，仅服务单台手机，不提供外网。HTTP `/log`、`/status` 和 Wi-Fi OTA 仅在热点内可用。
 
 ## OTA
 
-Wi-Fi OTA 经加密 BLE 取得一次性令牌后，在路由器网络或 ESP 热点内向设备明文 HTTP `POST /api/v1/ota` 上传原始应用镜像；BLE OTA 通过已配对加密的 GATT 直接分帧传输，不需要 Wi-Fi 或令牌。两个通道共用一套 OTA 分区写入逻辑，同一时刻仅允许一个 OTA 会话。固件**边收边流式校验**（`thermal_core::ota::ImageValidator`，1.875 MiB
-上限远大于 SRAM，无法整包缓冲），写入非活动槽；只有校验通过才切槽并把新槽标记为 `New`，
+Wi-Fi OTA 经加密 BLE 取得一次性令牌后，只通过设备热点向 `192.168.4.1` 的明文 HTTP `POST /api/v1/ota`
+上传原始应用镜像。1.1.5 会把热点归属校验、上传、镜像校验和切槽阶段同时记录到 UART 与 `/log`。固件仍支持旧客户端通过已加密的 GATT 分帧传输。
+两个通道共用一套 OTA 分区写入逻辑，同一时刻仅允许一个 OTA 会话。固件**边收边流式校验**
+（`thermal_core::ota::ImageValidator`），写入非活动槽。1.875 MiB 的镜像无法在 SRAM 中整包缓冲；
+只有校验通过才切槽并把新槽标记为 `New`，
 失败路径一律放弃，不留可启动的半写入槽。令牌只在切槽成功后核销，失败的上传可在剩余有效期
 （5 分钟）内直接重试。响应码约定见 `protocol/README.md`。
 
@@ -120,10 +136,19 @@ Wi-Fi OTA 经加密 BLE 取得一次性令牌后，在路由器网络或 ESP 热
 - 温控在本地运行，断网或 BLE 断开不影响；手机只做配置与监视。
 - 探头短路、断线、ADC 失败或达到 `overTempC`（默认及上限 90 °C）时蜂鸣并请求风扇全速；水泵保持
   自身曲线与保护。
-- 三路 PWM 为反相开漏语义：协议 `dutyPercent` 是接口第 4 脚的释放时间比例，LEDC 的 GPIO
-  高电平比例取 `100 - dutyPercent`。`two_wire` 负载只用 GPIO5/GPIO6 启停。
-- 配置与路由器凭据保存在 `storage` 分区（双槽 + CRC，A/B 轮换）；路由器凭据不进入状态或日志，但**明文存于 flash**，需要保密须启用 flash encryption。ESP 热点密码每次重新打开时随机生成，仅在内存中保存并经加密 BLE 状态读取。
+- 4 线/独立 PWM 走反相开漏语义：协议 `dutyPercent` 是接口第 4 脚的释放时间比例，LEDC 的
+  GPIO 高电平比例取 `100 - dutyPercent`。`two_wire` / `three_wire` 没有控制脚，LEDC 通道改挂
+  EN 脚（风扇 GPIO6、泵 GPIO5）做**非反相斩波**：`dutyPercent` 即导通占空比，0 = 断电、
+  100 = 恒高。通道挂载在开机时按 `mode` 决定，改 `mode` 会触发重启。
 - 测速用 GPIO 边沿中断计数（ESP32-C3 无 PCNT 外设），窗口 1000 ms，每脉冲只计一个边沿。
-- 无线（`--features radio`）包含 BLE 配置/状态/OTA、路由器配网、ESP 热点和 HTTP OTA；关闭该 feature 时本地温控与串口功能不受影响。
+- 关闭 `radio` feature 时，仅保留本地温控与串口功能。
+
+## 待实机验证
+
+- 旧固件升级后 Android 能否复用原 GATT 缓存、旧 `WIFI` 特征是否拒写，以及热点开关断电恢复、关闭后控制器释放是否符合预期。
+- 手机能否连接新会话 SSID、通过 DHCP 取址并访问 HTTP；热点 Wi-Fi OTA 与 BLE OTA 均需验证整包上传、重启及版本回读。
+- UART0 `DOWNLOAD` 后须验证实机 ROM 握手，不能只看软件 ACK。
+
+主机测试和编译结果不能替代实机验证；这里不提供实测速率或功耗结论。
 
 [esp-hal]: https://github.com/esp-rs/esp-hal

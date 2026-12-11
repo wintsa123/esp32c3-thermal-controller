@@ -4,10 +4,8 @@
   const UUIDS = {
     service: 'a34f0000-7b8c-4d1a-9e22-6f83e0d10000',
     config: 'a34f0001-7b8c-4d1a-9e22-6f83e0d10000',
-    wifi: 'a34f0002-7b8c-4d1a-9e22-6f83e0d10000',
     status: 'a34f0003-7b8c-4d1a-9e22-6f83e0d10000',
-    control: 'a34f0004-7b8c-4d1a-9e22-6f83e0d10000',
-    ota: 'a34f0005-7b8c-4d1a-9e22-6f83e0d10000'
+    control: 'a34f0004-7b8c-4d1a-9e22-6f83e0d10000'
   };
   const OUTPUTS = [
     { id: 'fan_a', label: '风扇 A', mode: 'four_wire', frequencyHz: 25000, minStartPercent: 25, ppr: 2 },
@@ -18,19 +16,77 @@
   // Rev I / 10 kΩ B3950：配置使用交接规范中的预期工作范围，不是探头的绝对量程。
   const NTC = Object.freeze({ minTemp: 0, maxTemp: 90, minSupply: 2500, maxSupply: 3600 });
   const MAX_CURVE_POINTS = 16;
+  // 输出设置的字段帮助文本与接线模式说明。
+  // 两线/三线由固件对 EN 供电线斩波调速（占空比 = 导通比例）：斩波频率用 100–1000 Hz，
+  // 最小启动占空比在所有模式下都生效；四线仍按 Intel 规范用 25 kHz 驱动第 4 脚。
+  const PWM_FREQUENCY_HINT = '四线风扇为第 4 脚控制频率，按 Intel 规范用 25 kHz（25000）。两线/三线是对供电（EN）斩波调速，用 100–1000 Hz；默认 25 kHz 会因供电大电容平滑而基本没有调速效果。同一组内所有输出频率必须一致，改动后设备会重启。';
+  const MIN_START_HINT = '低于此占空比负载可能起转不了；两线/三线斩波模式同样有效。';
+  const PPR_HINT = '转一圈发出几个测速脉冲：标准四线风扇为 2，部分风扇/水泵为 1。填错只影响显示的 RPM，温控用占空比曲线，不影响安全。两线/三线斩波时 FG 信号可能读数异常，属正常现象。';
+  const EN_CHOPPING_MODES = Object.freeze(['two_wire', 'three_wire']);
+  const MODE_LABELS = Object.freeze({
+    two_wire: '两根线，通过 EN 斩波调速（无测速）',
+    three_wire: '三根线，EN 斩波调速 + FG 测速',
+    four_wire: '四根线，第 4 脚 PWM 调速 + FG 测速',
+    independent_pwm: '独立 PWM'
+  });
+  const MODE_NOTES = Object.freeze({
+    two_wire: '两线：由 EN 供电线斩波调速（无 FG 测速）。占空比即导通比例，0% 断电、100% 全速。',
+    three_wire: '三线：EN 供电线斩波调速 + FG 测速。风扇 A/B 共用同一路风扇电源，任一路使用两线或三线时必须归入同一个组（只能同速）。',
+    four_wire: '四线：第 4 脚 PWM 调速 + FG 测速，频率按 Intel 规范取 25000 Hz。',
+    independent_pwm: '独立 PWM：只输出 PWM 信号，不经过风扇电源。'
+  });
+  // 4 线 <-> 两线/三线互相切换时的默认频率；其它切换不动用户输入。
+  const CHOPPING_DEFAULT_HZ = 250;
+  const FOUR_WIRE_DEFAULT_HZ = 25000;
+  // 固件错误码 -> 可读文案（配置被拒时统一翻译）。
+  const FAN_EN_GROUP_ERROR = '风扇 A/B 中有一个使用两线或三线模式，两者共用同一路风扇电源，必须归入同一个组。';
+  const DEVICE_ERROR_MESSAGES = Object.freeze({ fan_en_group: FAN_EN_GROUP_ERROR });
+  const FAN_EN_HINT_IDLE = '两线/三线由 EN 供电线斩波调速；风扇 A/B 任一路改成两线或三线后，两者共用同一路风扇电源，必须归入同一个组。';
+  const FAN_EN_HINT_SHARED = '风扇 A/B 当前共用同一路风扇电源（同组、同速），两线/三线斩波调速对两者同时生效。';
+  const FAN_EN_GROUP_HINT = '两线/三线由固件对 EN 供电线斩波调速；同一路风扇电源上的输出只能同速，必须放在同一个组。';
   const OTA_LABELS = {
     authorized: '等待上传', receiving: '正在上传', uploading: '正在上传', verifying: '正在校验',
     uploaded: '上传完成', applying: '正在重启', failed: '升级未完成'
   };
+  // 字节已全部发出时的固件阶段：设备正在校验并切换启动分区，中止会打断切槽，必须拒绝。
+  const OTA_FLUSHING_STATES = ['verifying', 'uploaded', 'applying'];
   const state = {
-    devices: new Map(), connected: null, config: defaultConfig(), status: null,
+    devices: new Map(), connected: null, connecting: false, disconnecting: false, config: defaultConfig(), status: null,
     pending: new Map(), listeners: new Map(), nextId: 0, scanStarted: false,
-    file: null, authPending: false, wifiBusy: false, wifiDesired: null, configBusy: false, savedConfig: null,
-    bridgeAvailable: false, toastTimer: null, statusPollTimer: null, statusRequestPending: false,
-    view: 'device', detail: null, detailOrigin: null
+    file: null, authPending: false, wifiBusy: false, configBusy: false, savedConfig: null,
+    bridgeAvailable: false, updateApiAvailable: false, updateState: null,
+    updateCheckPromise: null, updateReadyPromise: null, updateOperations: new Set(),
+    updateBusy: false, htmlChoicePending: false, htmlPromptKey: null, htmlDeferredKey: null,
+    uploadedFirmwareKey: null,
+    lastFirmwareVersion: null, lastCheckedFirmwareVersion: null,
+    toastTimer: null, statusPollTimer: null, statusRequestPending: false,
+    view: 'device', detail: null, detailOrigin: null, outputId: null,
+    // 视图过渡：token 让过期计时器失效，避免连续切换时把新视图误隐藏。
+    viewTransitionTimer: null, viewTransitionToken: 0, copyTimers: new Map(),
+    outputSetup: {}, curveGroups: [], logsText: '', logsBusy: false, otaAppLogs: [],
+    // 传输阶段：idle（无传输）/ transfer（正在发送字节，可中止）/ flushing（字节已发完，设备校验并切槽，不可中止）。
+    uploadPhase: 'idle', uploadCancelled: false
   };
+  let thermal = null;
   const HOME_VIEW = 'device';
   const VIEWS = [HOME_VIEW, 'control', 'settings'];
+  // 视图切换动画时长，必须与 styles.css 中 .view-enter-*/view-leave-* 的 .22s 保持一致。
+  const VIEW_SWITCH_MS = 220;
+  const VIEW_ANIMATION_CLASSES = ['view-enter-next', 'view-enter-prev', 'view-leave-next', 'view-leave-prev'];
+  // 滑动翻页：横向位移需超过阈值且明显大于纵向位移，避免与页面纵向滚动抢手势。
+  const SWIPE_MIN_DISTANCE = 60;
+  const SWIPE_AXIS_LOCK = 12;
+  const SWIPE_DIRECTION_RATIO = 1.5;
+  // 这些元素上的拖动属于交互本身（输入、滑块、曲线编辑、3D 看板、可滚动区域、导航栏），不参与翻页。
+  const SWIPE_IGNORE_SELECTOR = [
+    'input', 'select', 'textarea', 'button', 'a', 'label', '[contenteditable="true"]',
+    '.thermo-curve', '.curve-editor', 'svg', 'canvas', '.pcb-stage', '.logs-text', '.thermal-table-wrap',
+    '.select-trigger', '.select-list', 'dialog', '.tabbar', '.topbar'
+  ].join(',');
+  const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
+  const COPY_TEXT = '复制';
+  const COPY_DONE_TEXT = '已复制';
+  const COPY_FEEDBACK_MS = 2000;
 
   function defaultConfig() {
     return {
@@ -46,12 +102,17 @@
   function nativeRequest(action, payload = {}) {
     if (!state.bridgeAvailable) return Promise.reject(new Error('此功能需要在 Android 或 iOS 应用中使用。'));
     const id = `r${++state.nextId}`;
+    // Android 先等系统配对（60 秒），再等 GATT 初始化（45 秒）；以原生返回的阶段错误为准。
+    const androidConnect = action === 'connect' && typeof window.AndroidBridge?.invoke === 'function';
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      // 导出可能等待用户选择保存位置，原生在写入或取消后回执。
+      const timer = ['exportAppLogs', 'saveThermalJson'].includes(action) ? null : setTimeout(() => {
         state.pending.delete(id);
         reject(new Error('设备响应超时，请检查连接后重试。'));
-      }, action === 'uploadFirmwareBle' ? 3600000 : action === 'uploadFirmware' ? 240000
-        : ['readConfig', 'saveConfig'].includes(action) ? 120000 : 20000);
+      }, ['uploadFirmware', 'uploadDownloadedFirmware'].includes(action) ? 360000
+        : action === 'downloadUpdate' ? 210000
+          : ['checkUpdates', 'updatePageReady'].includes(action) ? 30000
+            : androidConnect || ['readConfig', 'saveConfig', 'replaceThermalCurves'].includes(action) ? 120000 : 20000);
       state.pending.set(id, { resolve, reject, timer });
       try {
         if (window.AndroidBridge && typeof window.AndroidBridge.invoke === 'function') {
@@ -71,6 +132,353 @@
     });
   }
 
+  function updatePageId() {
+    const query = window.location?.search || '';
+    for (const pair of query.replace(/^\?/, '').split('&')) {
+      if (!pair) continue;
+      const [rawKey, ...rawValue] = pair.split('=');
+      try {
+        if (decodeURIComponent(rawKey.replace(/\+/g, ' ')) === 'pageId') {
+          return decodeURIComponent(rawValue.join('=').replace(/\+/g, ' '));
+        }
+      } catch (_) { return ''; }
+    }
+    return '';
+  }
+
+  function updateRequest(action, payload = {}) {
+    return nativeRequest(action, { ...payload, pageId: updatePageId() });
+  }
+
+  function currentFirmwareVersion() {
+    const version = state.status?.firmwareVersion;
+    return typeof version === 'string' && version ? version : null;
+  }
+
+  function updatePayload(kind, artifact) {
+    return {
+      kind,
+      revision: kind === 'firmware' ? 0 : artifact.revision,
+      version: artifact.version,
+      firmwareVersion: currentFirmwareVersion()
+    };
+  }
+
+  function updateMessage(id, text, visible = true) {
+    const node = document.getElementById(id);
+    node.textContent = text;
+    node.hidden = !visible;
+  }
+
+  function renderUpdateState(updateState) {
+    state.updateState = updateState && typeof updateState === 'object' ? updateState : null;
+    const supported = state.updateApiAvailable;
+    const ready = supported && !!state.updateState;
+    const versions = document.getElementById('update-versions');
+    // APK 与 HTML 各自一枚"检查更新"按钮：外观与状态分开，底层共用同一个 checkUpdates 回执。
+    for (const id of ['apk-check', 'html-check']) {
+      const button = document.getElementById(id);
+      button.hidden = !supported;
+      button.disabled = !supported || state.updateBusy;
+    }
+    // 支持在线更新时两行始终可见：快照尚未到达或读取失败时，用户仍能手动重试检查。
+    versions.hidden = !supported;
+
+    if (!supported) {
+      updateMessage('updates-status', state.bridgeAvailable
+        ? '当前应用不支持在线更新，请升级 Android 应用后重试。'
+        : '在线更新仅在支持更新桥接的 Android 应用中可用。');
+      document.getElementById('online-firmware').hidden = true;
+      renderOnlineFirmware();
+      return;
+    }
+    if (!ready) {
+      updateMessage('updates-status', '正在读取更新状态…');
+      document.getElementById('apk-current-version').textContent = '当前版本 —';
+      document.getElementById('html-current-version').textContent = '当前页面 —';
+      for (const id of ['apk-update-summary', 'html-update-summary']) {
+        document.getElementById(id).textContent = '正在读取更新状态…';
+      }
+      document.getElementById('apk-download').hidden = true;
+      document.getElementById('apk-install').hidden = true;
+      document.getElementById('html-update-actions').hidden = true;
+      renderOnlineFirmware();
+      return;
+    }
+
+    const snapshot = state.updateState;
+    document.getElementById('apk-current-version').textContent =
+      `当前版本 ${snapshot.apkVersion || '—'}（${snapshot.apkCode ?? '—'}）`;
+    document.getElementById('html-current-version').textContent =
+      `当前页面 ${snapshot.htmlVersion || '—'}（修订 ${snapshot.htmlRevision ?? '—'}）`;
+    updateMessage('updates-status', snapshot.configured === false
+      ? '此版本尚未配置在线更新源。' : '已读取应用和页面版本。');
+    renderUpdateArtifact('apk', snapshot.apk, snapshot);
+    renderUpdateArtifact('html', snapshot.html, snapshot);
+    renderHtmlUpdatePrompt();
+    renderOnlineFirmware();
+  }
+
+  function renderUpdateArtifact(kind, artifact, snapshot) {
+    const label = kind;
+    const current = kind === 'apk'
+      ? `${snapshot.apkVersion || '—'}（${snapshot.apkCode ?? '—'}）`
+      : `${snapshot.htmlVersion || '—'}（修订 ${snapshot.htmlRevision ?? '—'}）`;
+    const summary = document.getElementById(`${label}-update-summary`);
+    const message = document.getElementById(`${label}-update-message`);
+    const download = kind === 'apk' ? document.getElementById('apk-download') : null;
+    const install = kind === 'apk' ? document.getElementById('apk-install') : null;
+    document.getElementById(`${label}-current-version`).textContent =
+      `${kind === 'apk' ? '当前版本' : '当前页面'} ${current}`;
+    const busy = state.updateOperations.has(kind);
+    // 检查进行中：本行只显示"正在检查更新…"，按钮保持禁用，回执到达后再整体重绘。
+    if (state.updateBusy) {
+      summary.textContent = '正在检查更新…';
+      if (download) download.disabled = true;
+      if (install) install.disabled = true;
+      return;
+    }
+    if (!artifact) {
+      summary.textContent = '当前没有可用更新。';
+      if (download) download.hidden = true;
+      if (install) install.hidden = true;
+      message.hidden = true;
+      return;
+    }
+
+    const compatible = artifact.compatible === true;
+    const downloaded = artifact.downloaded === true;
+    const size = Number.isFinite(Number(artifact.size)) ? ` · ${(artifact.size / 1024).toFixed(1)} KiB` : '';
+    summary.textContent = !compatible
+      ? `发现 ${artifact.version}，与当前版本或设备不兼容。`
+      : downloaded ? `版本 ${artifact.version}${size} · 已下载`
+        : `发现版本 ${artifact.version}${size} · 可更新`;
+    if (download) {
+      download.hidden = downloaded || !compatible;
+      download.disabled = busy || state.updateBusy;
+    }
+    if (install) {
+      install.hidden = !downloaded || !compatible;
+      install.disabled = busy || state.updateBusy;
+    }
+  }
+
+  function pendingHtmlUpdateKey() {
+    const html = state.updateState?.html;
+    return html?.compatible === true && html.downloaded === true ? `${html.version}:${html.revision}` : null;
+  }
+
+  function renderHtmlUpdatePrompt() {
+    const key = pendingHtmlUpdateKey();
+    const pending = key !== null && key !== state.htmlDeferredKey;
+    const busy = state.updateBusy || state.updateOperations.size > 0 || state.htmlChoicePending || state.authPending;
+    const dialog = document.getElementById('html-update-dialog');
+    document.getElementById('html-update-actions').hidden = !pending;
+    for (const source of ['update', 'banner', 'dialog']) {
+      document.getElementById(`html-${source}-apply`).disabled = busy;
+      document.getElementById(`html-${source}-defer`).disabled = busy;
+    }
+    if (!pending && dialog.open) dialog.close();
+    if (pending && !busy && key !== state.htmlPromptKey) {
+      state.htmlPromptKey = key;
+      setHtmlUpdateMessage('');
+      // 较旧的 WebView，或用户用返回键关闭弹窗时，仍保留可操作的提示。
+      try { dialog.showModal?.(); } catch (_) { /* 使用页面提示。 */ }
+    }
+    document.getElementById('html-update-banner').hidden = !pending || !!dialog.open;
+  }
+
+  function setHtmlUpdateMessage(text) {
+    for (const source of ['update', 'banner', 'dialog']) {
+      updateMessage(`html-${source}-message`, text, !!text);
+    }
+  }
+
+  function renderOnlineFirmware() {
+    const section = document.getElementById('online-firmware');
+    const supported = state.updateApiAvailable;
+    section.hidden = !supported;
+    const connectedVersion = currentFirmwareVersion();
+    const artifact = state.updateState?.firmware;
+    const checking = state.updateBusy;
+    const downloading = state.updateOperations.has('firmware');
+    document.getElementById('online-firmware-current').textContent =
+      `当前设备版本 ${connectedVersion || '等待蓝牙状态'}`;
+    const check = document.getElementById('firmware-check');
+    check.disabled = !supported || !state.connected || !connectedVersion || checking || downloading || state.authPending;
+    const download = document.getElementById('firmware-download');
+    const upload = document.getElementById('firmware-upload');
+    const message = document.getElementById('firmware-update-message');
+    if (!artifact) {
+      document.getElementById('online-firmware-summary').textContent = connectedVersion
+        ? '尚未查询在线固件。' : '连接设备并读取 BLE 状态后，才能按设备版本检查兼容固件。';
+      download.hidden = true;
+      upload.hidden = true;
+      message.hidden = true;
+    } else {
+      const compatible = artifact.compatible === true;
+      const downloaded = artifact.downloaded === true;
+      const key = `${artifact.version}:0`;
+      const uploaded = state.uploadedFirmwareKey === key;
+      const size = Number.isFinite(Number(artifact.size)) ? ` · ${(artifact.size / 1024).toFixed(1)} KiB` : '';
+      document.getElementById('online-firmware-summary').textContent = !compatible
+        ? `固件 ${artifact.version} 不适用于当前设备版本。`
+        : downloaded ? `固件 ${artifact.version}${size} · 已下载`
+          : `发现固件 ${artifact.version}${size} · 修订 0`;
+      download.hidden = downloaded || !compatible;
+      download.disabled = checking || downloading || state.authPending || !compatible;
+      upload.hidden = !downloaded || !compatible || uploaded;
+      upload.disabled = !state.connected || !connectedVersion || !wifiEndpoint() ||
+        state.authPending || state.wifiBusy || state.configBusy || state.disconnecting ||
+        thermal?.hasTemporaryControl() || checking || downloading;
+      if (uploaded) updateMessage('firmware-update-message', '此版本已上传，请重新连接设备并核对固件版本。');
+    }
+    if (!connectedVersion && !artifact) check.disabled = true;
+  }
+
+  function renderUpdateProgress(kind, value) {
+    if (!state.updateOperations.has(kind)) return;
+    const percent = Math.max(0, Math.min(100, Number(value?.percent) || 0));
+    const firmware = kind === 'firmware';
+    const prefix = firmware ? 'firmware-update' : 'app-update';
+    document.getElementById(`${prefix}-progress-wrap`).hidden = false;
+    document.getElementById(`${prefix}-progress`).value = percent;
+    document.getElementById(`${prefix}-progress-value`).textContent = `${Math.round(percent)}%`;
+    document.getElementById(`${prefix}-progress-label`).textContent = firmware
+      ? '正在下载固件' : kind === 'apk' ? '正在下载 APK' : '正在下载 HTML';
+  }
+
+  async function startOnlineUpdates() {
+    if (!state.updateApiAvailable) return;
+    state.updateReadyPromise = updateRequest('updatePageReady');
+    try {
+      const result = await state.updateReadyPromise;
+      state.lastCheckedFirmwareVersion = currentFirmwareVersion();
+      renderUpdateState(result);
+      await downloadAvailableUpdates(result);
+    } catch (error) {
+      updateMessage('updates-status', `更新检查失败：${error.message}`);
+    }
+  }
+
+  async function checkOnlineUpdates() {
+    if (!state.updateApiAvailable) return null;
+    if (state.updateCheckPromise) return state.updateCheckPromise;
+    state.updateBusy = true;
+    renderUpdateState(state.updateState);
+    state.updateCheckPromise = (async () => {
+      try {
+        const firmwareVersion = currentFirmwareVersion();
+        const result = await updateRequest('checkUpdates', { firmwareVersion });
+        state.lastCheckedFirmwareVersion = firmwareVersion;
+        renderUpdateState(result);
+        void downloadAvailableUpdates(result);
+        return result;
+      } catch (error) {
+        updateMessage('updates-status', `更新检查失败：${error.message}`);
+        throw error;
+      } finally {
+        state.updateBusy = false;
+        state.updateCheckPromise = null;
+        renderUpdateState(state.updateState);
+        updateNetworkAvailability();
+      }
+    })();
+    return state.updateCheckPromise;
+  }
+
+  async function downloadAvailableUpdates(snapshot) {
+    // APK 自带页面资源；独立 HTML 仍单独下载，用户不安装 APK 时也能更新页面。
+    for (const kind of ['apk', 'html']) {
+      const artifact = state.updateState?.[kind] || snapshot?.[kind];
+      if (artifact?.compatible === true && artifact.downloaded !== true) {
+        await downloadOnlineUpdate(kind, artifact);
+      }
+    }
+    const firmwareVersion = currentFirmwareVersion();
+    if (firmwareVersion && firmwareVersion !== state.lastCheckedFirmwareVersion && !state.updateBusy) {
+      try { await checkOnlineUpdates(); } catch (_) { /* 页面可由用户或下次前台事件重试。 */ }
+    }
+  }
+
+  async function refreshUpdateState() {
+    if (!state.updateApiAvailable) return;
+    try {
+      await state.updateReadyPromise;
+      const result = await updateRequest('getUpdateState', { firmwareVersion: currentFirmwareVersion() });
+      renderUpdateState(result);
+    } catch (_) { /* 在线检查会报告具体错误。 */ }
+  }
+
+  async function downloadOnlineUpdate(kind, artifact) {
+    if (!state.updateApiAvailable || state.updateOperations.has(kind) || !artifact?.compatible) return;
+    if (kind === 'firmware' && !currentFirmwareVersion()) {
+      updateMessage('firmware-update-message', '请先连接设备并读取 BLE 固件版本。');
+      return;
+    }
+    state.updateOperations.add(kind);
+    const messageId = kind === 'firmware' ? 'firmware-update-message' : `${kind}-update-message`;
+    updateMessage(messageId, '', false);
+    renderUpdateState(state.updateState);
+    renderUpdateProgress(kind, { percent: 0 });
+    try {
+      const result = await updateRequest('downloadUpdate', updatePayload(kind, artifact));
+      renderUpdateState(result);
+      const downloaded = result?.[kind]?.downloaded === true;
+      if (downloaded && kind === 'firmware') {
+        updateMessage('firmware-update-message', '固件已安全下载到手机。连接设备热点后可上传；无需保持外网。');
+      }
+      const prefix = kind === 'firmware' ? 'firmware-update' : 'app-update';
+      document.getElementById(`${prefix}-progress`).value = 100;
+      document.getElementById(`${prefix}-progress-value`).textContent = '100%';
+      showToast(kind === 'html' ? '页面更新已下载' : kind === 'apk' ? 'APK 已下载，请到更新中心安装' : '固件已下载');
+    } catch (error) {
+      updateMessage(messageId, `下载失败：${error.message}`);
+    } finally {
+      state.updateOperations.delete(kind);
+      renderUpdateState(state.updateState);
+      updateNetworkAvailability();
+    }
+  }
+
+  async function installDownloadedApk() {
+    if (!state.updateApiAvailable || state.updateOperations.has('apk')) return;
+    try {
+      const result = await updateRequest('installDownloadedApk');
+      updateMessage('apk-update-message', result?.permissionRequired
+        ? '请在系统设置中允许此应用安装未知来源应用，返回后再次点击“安装 APK”。'
+        : '已打开系统安装程序，请按提示完成安装。');
+    } catch (error) { updateMessage('apk-update-message', `无法启动安装：${error.message}`); }
+  }
+
+  async function chooseHtmlUpdate(action) {
+    const key = pendingHtmlUpdateKey();
+    if (!key || key === state.htmlDeferredKey || state.htmlChoicePending || state.authPending ||
+        state.updateBusy || state.updateOperations.size) return;
+    const defer = action === 'deferHtmlUpdate';
+    state.htmlChoicePending = true;
+    renderHtmlUpdatePrompt();
+    setHtmlUpdateMessage('');
+    try {
+      const result = await updateRequest(action);
+      if (defer) {
+        if (result?.pending === false) throw new Error('没有可应用的 HTML 更新。');
+        state.htmlDeferredKey = key;
+        state.htmlChoicePending = false;
+        renderHtmlUpdatePrompt();
+        setHtmlUpdateMessage('已安排在下次打开时应用页面更新。');
+        showToast('将在下次打开时更新页面');
+      } else {
+        // 原生切换页面；等待切换期间防止重复提交。
+        setHtmlUpdateMessage('正在刷新页面…');
+      }
+    } catch (error) {
+      state.htmlChoicePending = false;
+      renderHtmlUpdatePrompt();
+      setHtmlUpdateMessage(`无法${defer ? '安排' : '应用'}页面更新：${error.message}`);
+    }
+  }
+
   function showToast(message) {
     const node = document.getElementById('toast');
     node.textContent = message;
@@ -88,19 +496,117 @@
 
   function clearError() { document.getElementById('error-notice').hidden = true; }
 
-  // 二级页面不触发写入；返回时恢复入口焦点（J4 也能从调速页跨到设置页）。
+  // 复制热点凭据：优先走原生桥接动作 copyToClipboard。
+  // WebView 在 file:// 或非安全上下文里 navigator.clipboard 常常不可用，因此它只作为回退
+  // （旧版 Android 壳没有该动作、或 iOS 壳未实现时会落到这里）；两者都不可用时按钮保持禁用。
+  function nativeClipboardAvailable() { return typeof window.AndroidBridge?.invoke === 'function'; }
+
+  function webClipboardAvailable() {
+    return typeof navigator !== 'undefined' && !!navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function';
+  }
+
+  function copyAvailable() { return nativeClipboardAvailable() || webClipboardAvailable(); }
+
+  async function copyText(text) {
+    if (nativeClipboardAvailable()) {
+      try { await nativeRequest('copyToClipboard', { text }); return; }
+      catch (error) { if (!webClipboardAvailable()) throw error; }
+    }
+    if (webClipboardAvailable()) { await navigator.clipboard.writeText(text); return; }
+    throw new Error('当前环境不支持自动复制，请长按选择文本手动复制。');
+  }
+
+  // 按钮短暂显示"已复制"，2 秒后复原；状态回读（轮询）不会打断这段反馈。
+  function markCopyFeedback(button) {
+    const previous = state.copyTimers.get(button.id);
+    if (previous) clearTimeout(previous);
+    button.textContent = COPY_DONE_TEXT;
+    button.dataset.copied = 'true';
+    state.copyTimers.set(button.id, setTimeout(() => {
+      state.copyTimers.delete(button.id);
+      button.textContent = COPY_TEXT;
+      delete button.dataset.copied;
+    }, COPY_FEEDBACK_MS));
+  }
+
+  function resetCopyFeedback(button) {
+    const timer = state.copyTimers.get(button.id);
+    if (timer) clearTimeout(timer);
+    state.copyTimers.delete(button.id);
+    button.textContent = COPY_TEXT;
+    delete button.dataset.copied;
+  }
+
+  async function copyCredential(button) {
+    const source = document.getElementById(button.dataset.copyTarget);
+    const text = source?.textContent?.trim() || '';
+    if (!text || text === '—' || button.disabled) return;
+    // 先给即时反馈：原生回执通常很快，但旧壳回退 navigator.clipboard 时可能略慢。
+    markCopyFeedback(button);
+    try {
+      await copyText(text);
+    } catch (error) {
+      resetCopyFeedback(button);
+      showError(error.message);
+    }
+  }
+
+  // 尊重系统"减少动态效果"设置：为真时视图直接切换，不播放过渡。
+  function prefersReducedMotion() {
+    try { return typeof window.matchMedia === 'function' && window.matchMedia(REDUCED_MOTION_QUERY).matches; }
+    catch (_) { return false; }
+  }
+
+  // 过渡收尾：清掉动画类，并让离场视图恢复 hidden。可重复调用（幂等）。
+  function settleViewTransition() {
+    if (state.viewTransitionTimer != null) clearTimeout(state.viewTransitionTimer);
+    state.viewTransitionTimer = null;
+    for (const view of VIEWS) {
+      const panel = document.getElementById(`view-${view}`);
+      for (const className of VIEW_ANIMATION_CLASSES) panel.classList.remove(className);
+      panel.hidden = view !== state.view;
+    }
+  }
+
+  function scheduleViewSettle() {
+    const token = ++state.viewTransitionToken;
+    if (state.viewTransitionTimer != null) clearTimeout(state.viewTransitionTimer);
+    state.viewTransitionTimer = setTimeout(() => {
+      // 连续切换时上一次的计时器已过期，只有最新一次负责收尾。
+      if (token !== state.viewTransitionToken) return;
+      state.viewTransitionTimer = null;
+      settleViewTransition();
+    }, VIEW_SWITCH_MS);
+  }
+
+  // 返回二级页面的入口时恢复原来的焦点和滚动位置。
+  // options.direction：滑动方向 1=向左滑（下一个视图从右侧进入）/ -1=向右滑；缺省时按导航顺序推导。
   function showView(name, options = {}) {
     const target = VIEWS.includes(name) ? name : HOME_VIEW;
+    const previous = state.view;
     clearError();
     const detail = options.detail && document.querySelector(`#view-${target} [data-detail="${options.detail}"]`);
+    const leavingThermal = state.detail === 'thermal';
+    const step = Number.isFinite(options.direction) ? options.direction
+      : VIEWS.indexOf(target) - VIEWS.indexOf(previous);
+    // 只有根视图之间切换才播放过渡；同一视图内的二级页沿用原有的淡入动画。
+    const animate = step !== 0 && !prefersReducedMotion();
     state.view = target;
     state.detail = detail?.dataset.detail || null;
+    if (leavingThermal && state.detail !== 'thermal') thermal?.leave();
     state.detailOrigin = detail ? options.origin || null : null;
     for (const view of VIEWS) {
       const panel = document.getElementById(`view-${view}`);
       const tab = document.getElementById(`tab-${view}`);
       const selected = view === target;
-      panel.hidden = !selected;
+      // 离场视图先留在屏幕上播放淡出，由收尾计时器统一 hidden；其余视图立即切换。
+      const leaving = animate && view === previous;
+      if (!leaving) panel.hidden = !selected;
+      panel.classList.toggle('view-enter-next', animate && selected && step > 0);
+      panel.classList.toggle('view-enter-prev', animate && selected && step < 0);
+      panel.classList.toggle('view-leave-next', leaving && step > 0);
+      panel.classList.toggle('view-leave-prev', leaving && step < 0);
       tab.setAttribute('aria-selected', String(selected));
       tab.tabIndex = selected ? 0 : -1;
       for (const root of panel.querySelectorAll('[data-view-root]')) root.hidden = selected && !!detail;
@@ -108,28 +614,38 @@
       if (selected && options.focus) tab.focus({ preventScroll: true });
     }
     document.body.dataset.view = target;
-    const previous = document.querySelector('.detail-target.is-targeted');
-    if (previous) previous.classList.remove('is-targeted');
-    const output = options.output && document.getElementById(`output-${options.output}`);
-    if (detail && output && detail.contains(output)) {
-      output.classList.add('is-targeted');
-      output.focus({ preventScroll: true });
-      output.scrollIntoView({ block: 'start' });
-    } else {
-      detail?.focus({ preventScroll: true });
-      window.scrollTo({ top: 0, behavior: 'auto' });
+    state.outputId = state.detail === 'outputs' ? options.output : null;
+    if (state.detail === 'outputs') renderOutputs();
+    if (state.detail === 'logs') void loadLogs();
+    // 更新卡片常驻设置页：进入设置页或打开固件升级时都刷新一次版本快照。
+    if (state.updateApiAvailable && !state.updateBusy && (target === 'settings' || state.detail === 'ota')) {
+      void refreshUpdateState();
     }
+    // 自定义下拉的显示只在需要时同步（原生 select 可能被其他模块改写）；换页时收起未关闭的浮层。
+    if (step !== 0) closeAllCustomSelects();
+    syncRegisteredSelects();
+    detail?.focus({ preventScroll: true });
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    updateConfigAvailability();
     updateNetworkAvailability();
+    if (state.detail === 'thermal') thermal?.enter();
+    // 过渡期间不隐藏离场视图；结束后（或未播放动画时）立即收尾，避免残留动画类。
+    if (animate) scheduleViewSettle();
+    else settleViewTransition();
   }
 
   function openDetail(button, view, detail, output) {
-    showView(view, { detail, output, origin: { view: state.view, button, scrollY: window.scrollY } });
+    const origin = {
+      view: state.view, detail: state.detail, output: state.outputId, previousOrigin: state.detailOrigin,
+      button, scrollY: window.scrollY
+    };
+    showView(view, { detail, output, origin });
   }
 
   function back() {
     if (state.detail) {
       const origin = state.detailOrigin;
-      showView(origin?.view || state.view);
+      showView(origin?.view || state.view, { detail: origin?.detail, output: origin?.output, origin: origin?.previousOrigin });
       window.scrollTo({ top: origin?.scrollY || 0, behavior: 'auto' });
       origin?.button.focus({ preventScroll: true });
     } else if (state.view !== HOME_VIEW) showView(HOME_VIEW, { focus: true });
@@ -156,62 +672,90 @@
   }
 
   function updateConfigAvailability() {
-    const ready = !!(state.connected && state.savedConfig && !state.configBusy && !state.authPending);
-    for (const id of ['save-config-button', 'save-config-button-bottom', 'save-curves-button', 'rename-button']) {
-      document.getElementById(id).disabled = !ready;
-    }
-    document.getElementById('read-config-button').disabled = state.configBusy || state.authPending;
-    document.getElementById('config-hint').textContent = state.connected && !state.savedConfig
-      ? '尚未读取设备配置，请在蓝牙连接处重新读取。' : '保存将同时写入物理输出和调速曲线。';
+    const ready = !!(state.connected && state.savedConfig && !state.configBusy && !state.authPending &&
+      !state.disconnecting && !thermal?.hasTemporaryControl());
+    const outputCount = configuredOutputs().length;
+    const hasOutputs = outputCount > 0;
+    for (const id of ['save-config-button', 'rename-button']) document.getElementById(id).disabled = !ready;
+    document.getElementById('save-config-button-bottom').disabled = !ready || !state.outputId;
+    document.getElementById('save-curves-button').disabled = !ready || !hasOutputs;
+    document.getElementById('add-group-button').disabled = !ready || !hasOutputs || state.curveGroups.length >= outputCount;
+    document.getElementById('read-config-button').disabled = state.configBusy || state.authPending || state.disconnecting;
+    const empty = document.getElementById('curves-empty');
+    empty.hidden = hasOutputs;
+    empty.textContent = !state.connected ? '请先连接设备。'
+      : !state.savedConfig ? '正在等待读取设备配置。' : '请返回调速，选择一个接口并保存接线设置。';
+    document.getElementById('config-hint').hidden = !hasOutputs;
+    // 共用 FAN_EN 的分组约束提示随草稿（接线模式 + 当前分组）实时更新。
+    updateFanEnHint();
+    thermal?.render();
   }
 
-  function otaTransport() {
-    return document.querySelector('[name="ota-transport"]:checked')?.value || 'wifi';
+  function hotspotState() {
+    const wifi = state.status?.wifi;
+    return state.connected && typeof wifi?.enabled === 'boolean' && typeof wifi.apActive === 'boolean' ? wifi : null;
   }
 
   function wifiEndpoint() {
-    const wifi = state.status?.wifi;
-    if (window.AndroidBridge && wifi?.apActive && validIPv4(wifi.apIpv4)) return wifi.apIpv4;
-    if (wifi?.connected && validIPv4(wifi.ipv4)) return wifi.ipv4;
-    return null;
+    const wifi = hotspotState();
+    return typeof window.AndroidBridge?.invoke === 'function' && wifi?.enabled && wifi.apActive &&
+      !wifi.error && validIPv4(wifi.apIpv4) ? wifi.apIpv4 : null;
+  }
+
+  function hotspotError(enabled) {
+    return enabled ? '设备热点启动失败，可关闭后重试。' : '设备热点关闭失败，请检查设备状态。';
   }
 
   function updateNetworkAvailability() {
-    const wifi = state.status?.wifi;
+    const wifi = hotspotState();
     const connected = !!state.connected;
-    const switchSupported = connected && !!window.AndroidBridge && typeof wifi?.enabled === 'boolean';
-    const on = switchSupported && wifi.enabled;
-    const hasCredentials = on && state.wifiDesired !== false && wifi.apActive && typeof wifi.ssid === 'string' && !!wifi.ssid && /^\d{8}$/.test(wifi.password);
+    const hasCredentials = wifi?.enabled && wifi.apActive && !wifi.error &&
+      typeof wifi.ssid === 'string' && !!wifi.ssid && typeof wifi.password === 'string' && /^\d{8}$/.test(wifi.password);
     const wifiSwitch = document.getElementById('wifi-toggle');
-    wifiSwitch.checked = connected && (state.wifiDesired ?? !!on);
-    wifiSwitch.disabled = !switchSupported || state.wifiBusy || state.authPending;
+    // 开关回显 ESP 的设定；实际启停以 apActive 为准，不能用点击结果代替回读。
+    wifiSwitch.checked = wifi?.enabled === true;
+    wifiSwitch.disabled = !wifi || state.wifiBusy || state.authPending || state.disconnecting ||
+      !!thermal?.hasTemporaryControl();
     document.getElementById('wifi-hotspot').hidden = !hasCredentials;
     document.getElementById('wifi-ap-ssid').textContent = hasCredentials ? wifi.ssid : '—';
     document.getElementById('wifi-ap-password').textContent = hasCredentials ? wifi.password : '—';
-    // 尚未提供热点能力的设备仍可经路由器完成首次固件更新。
-    const canSetRouter = hasCredentials || (connected && !!state.status && !switchSupported);
-    document.getElementById('wifi-form').hidden = !canSetRouter;
-    document.getElementById('wifi-submit').disabled = !canSetRouter || state.wifiBusy || state.authPending;
-    document.getElementById('wifi-state').textContent = state.wifiBusy ? '正在处理…'
-      : !connected ? '未连接设备' : !state.status ? '等待设备状态'
-      : !switchSupported ? '当前仅支持路由器配网'
-      : wifi.error ? '热点启动失败，可关闭后重试'
-      : hasCredentials ? '热点已开启' : on ? '热点启动中' : '热点已关闭';
-    document.getElementById('wifi-router-state').textContent = wifi?.connected && validIPv4(wifi.ipv4)
-      ? `主板已接入路由器 · ${wifi.ipv4}` : '主板未接入路由器';
+    // 复制按钮：凭据未下发（或浏览器/旧壳不支持复制）时禁用；复制反馈进行中时保留"已复制"文案。
+    for (const button of document.querySelectorAll('[data-copy-target]')) {
+      const source = document.getElementById(button.dataset.copyTarget);
+      const text = hasCredentials ? source?.textContent?.trim() || '' : '';
+      const usable = copyAvailable() && !!text && text !== '—';
+      button.disabled = !usable;
+      if (!usable && state.copyTimers.has(button.id)) resetCopyFeedback(button);
+    }
+    document.getElementById('wifi-state').textContent = !connected ? '未连接设备'
+      : state.wifiBusy ? '正在等待设备确认…' : !state.status ? '等待设备状态'
+      : !wifi ? '当前固件不支持设备热点'
+      : wifi.error ? hotspotError(wifi.enabled)
+      : wifi.apActive ? (wifi.enabled ? '热点已开启' : '热点关闭中')
+      : wifi.enabled ? '热点启动中' : '热点已关闭';
+    // 引导文案随热点状态变化：热点在设置页内联后，用户不必再进二级页看说明。
+    document.getElementById('wifi-guide').textContent = !connected ? '请先在上方通过蓝牙连接设备。'
+      : !wifi ? '当前固件不支持设备热点，升级固件后可用。'
+      : wifi.error ? hotspotError(wifi.enabled)
+      : hasCredentials ? `请在手机的 Wi-Fi 设置中连接 ${wifi.ssid}，并输入下方密码。`
+      : wifi.enabled ? '热点正在启动；启动后请在手机的 Wi-Fi 设置中连接它。'
+      : '打开上方开关后热点才会开启，热点关闭不影响蓝牙连接。';
 
-    const useBle = otaTransport() === 'ble';
+    const android = typeof window.AndroidBridge?.invoke === 'function';
     const ipv4 = wifiEndpoint();
-    const ready = useBle ? state.connected?.bleOta === true : !!ipv4;
-    document.getElementById('ota-button').disabled = !(connected && state.file && ready && !state.authPending && !state.wifiBusy && !state.configBusy);
-    document.getElementById('ota-address').textContent = useBle ? '蓝牙传输' : (ipv4 ? `Wi-Fi · ${ipv4}` : '设备地址 —');
-    document.getElementById('ota-hint').textContent = !connected ? '请先在设置页连接设备蓝牙。'
-      : useBle ? (ready ? '通过蓝牙传输，不需要 Wi-Fi；升级期间请保持应用在前台。' : '当前设备固件或应用不支持蓝牙传输。')
-      : ipv4 === wifi?.apIpv4 && hasCredentials ? `请先在手机系统设置连接热点 ${wifi.ssid}；如需用路由器上传，请先关闭设备热点。`
-      : ipv4 ? '手机需和设备连接同一路由器，蓝牙仅用于申请上传授权。'
-      : '请先让设备接入路由器，或开启设备热点。';
-    for (const input of document.querySelectorAll('[name="ota-transport"], #firmware-file')) input.disabled = state.authPending;
-    document.getElementById('disconnect-button').disabled = !connected || state.authPending;
+    const ready = android && !!ipv4;
+    document.getElementById('ota-button').disabled = !(connected && state.file && ready && !state.authPending &&
+      !state.wifiBusy && !state.configBusy && !state.disconnecting && !thermal?.hasTemporaryControl());
+    document.getElementById('ota-address').textContent = !android && state.bridgeAvailable ? '当前应用不支持升级'
+      : ipv4 ? `设备热点 · ${ipv4}` : '热点地址 —';
+    document.getElementById('ota-hint').textContent = !android && state.bridgeAvailable ? '当前 iOS 应用不支持固件升级，请使用 Android 或串口升级。'
+      : !connected ? '请先在设置页连接设备蓝牙。'
+      : ipv4 ? (hasCredentials ? `请先在手机系统设置连接热点 ${wifi.ssid}，并保持设备蓝牙连接。` : '请先在手机系统设置连接设备热点，并保持设备蓝牙连接。')
+      : '请在设置页开启设备热点，并在手机的 Wi-Fi 设置中连接。';
+    document.getElementById('firmware-file').disabled = !android || state.authPending;
+    document.getElementById('disconnect-button').disabled = !connected || state.authPending || state.disconnecting;
+    updateOtaCancelAvailability();
+    renderOnlineFirmware();
   }
 
   function validIPv4(value) {
@@ -243,7 +787,16 @@
   }
 
   function onNativeEvent(name, value) {
-    if (name === 'deviceFound' && value?.id) {
+    if (name === 'updateProgress') {
+      if (['apk', 'html', 'firmware'].includes(value?.kind)) renderUpdateProgress(value.kind, value);
+    } else if (name === 'updateForeground') {
+      if (state.updateApiAvailable && !state.updateBusy && state.updateOperations.size === 0) {
+        void (async () => {
+          try { await state.updateReadyPromise; await checkOnlineUpdates(); }
+          catch (_) { /* 页面启动检查会显示错误，前台重复事件保持安静。 */ }
+        })();
+      }
+    } else if (name === 'deviceFound' && value?.id) {
       state.devices.set(value.id, value);
       renderDevices();
     } else if (name === 'scanState') {
@@ -254,6 +807,7 @@
       if (value?.error) showError(value.error);
     } else if (name === 'connected') {
       state.connected = value || {};
+      thermal?.onConnectionChange();
       document.getElementById('connected-device').hidden = false;
       document.getElementById('connected-device-name').textContent = state.connected.name || '温控器';
       document.getElementById('device-list').hidden = true;
@@ -267,9 +821,10 @@
       state.statusRequestPending = false;
       state.connected = null;
       state.status = null;
+      thermal?.onConnectionChange();
+      state.lastFirmwareVersion = null;
       state.savedConfig = null;
-      document.getElementById('wifi-ssid').value = '';
-      document.getElementById('wifi-password').value = '';
+      state.outputSetup = {};
       applyDraft(defaultConfig());
       document.getElementById('connected-device').hidden = true;
       document.getElementById('device-list').hidden = false;
@@ -278,9 +833,11 @@
     } else if (name === 'status') {
       applyStatus(value);
     } else if (name === 'otaProgress') {
+      // 只有本机发起的上传才参与"可中止/不可中止"判定。
+      if (state.authPending) setUploadPhase(uploadPhaseFor(value?.state, Number(value?.progressPercent) || 0));
       renderOtaProgress(value);
     } else if (name === 'error') {
-      showError(value?.message || '设备通信出现问题，请重试。');
+      showError(value?.message ? describeDeviceError(value.message) : '设备通信出现问题，请重试。');
     }
     emit(name, value);
   }
@@ -288,34 +845,57 @@
   function startStatusPolling() {
     clearInterval(state.statusPollTimer);
     const poll = async () => {
-      if (!state.connected || state.statusRequestPending || state.authPending || state.wifiBusy) return;
+      if (!state.connected || state.disconnecting || state.statusRequestPending || state.authPending || state.wifiBusy) return;
+      const connection = state.connected;
       state.statusRequestPending = true;
       try { await nativeRequest('readStatus'); }
       catch (_) { /* 轮询失败不连续弹窗，后续周期会自动重试。 */ }
-      finally { state.statusRequestPending = false; }
+      finally { if (state.connected === connection) state.statusRequestPending = false; }
     };
     void poll();
     state.statusPollTimer = setInterval(poll, 1500);
   }
 
   function applyStatus(status) {
-    if (!status || status.schemaVersion !== 1) return;
+    if (!state.connected || !status || status.schemaVersion !== 1) return;
     state.status = status;
     renderStatus(status);
+    if (thermal) updateConfigAvailability();
     updateNetworkAvailability();
+    const firmwareVersion = currentFirmwareVersion();
+    if (firmwareVersion && firmwareVersion !== state.lastFirmwareVersion) {
+      state.lastFirmwareVersion = firmwareVersion;
+      if (state.updateApiAvailable && firmwareVersion !== state.lastCheckedFirmwareVersion) {
+        void (async () => {
+          if (state.updateCheckPromise) await state.updateCheckPromise.catch(() => {});
+          if (currentFirmwareVersion() !== state.lastCheckedFirmwareVersion) {
+            try { await checkOnlineUpdates(); } catch (_) { /* 版本检查可由用户或前台事件重试。 */ }
+          }
+        })();
+      }
+    }
+  }
+
+  function renderLiveMetrics(status, prefix = '') {
+    const temperature = status?.temperatureC;
+    const reading = Number.isFinite(temperature) ? temperature.toFixed(1) : '—';
+    document.getElementById(`${prefix}temperature-value`).textContent = reading;
+    document.getElementById(`${prefix}temperature-foot`).textContent = status ? (temperature == null ? '温度不可用' : '设备本地实时采样') : '等待设备状态';
+    for (const { id } of OUTPUTS) {
+      const row = status?.outputs?.[id] || {};
+      const port = `${prefix}${id.replace('_', '-')}`;
+      const rpm = document.getElementById(`${port}-rpm`);
+      const available = Number.isFinite(row.rpm);
+      rpm.textContent = available ? String(row.rpm) : prefix && status ? '无测速' : '—';
+      rpm.classList.toggle('thermal-no-rpm', !!prefix && !!status && !available);
+      document.getElementById(`${port}-duty`).textContent = Number.isFinite(row.dutyPercent) ? `${row.dutyPercent}%` : '—';
+    }
   }
 
   function renderStatus(status) {
-    const temperature = status?.temperatureC;
-    const reading = Number.isFinite(temperature) ? temperature.toFixed(1) : '—';
-    document.getElementById('temperature-value').textContent = reading;
-    document.getElementById('temperature-foot').textContent = status ? (temperature == null ? '温度不可用' : '设备本地实时采样') : '等待设备状态';
+    renderLiveMetrics(status);
+    if (thermal) renderLiveMetrics(status, 'thermal-');
     document.getElementById('firmware-label').textContent = `固件 ${status?.firmwareVersion || '—'}`;
-    for (const id of ['fan_a', 'fan_b', 'pump']) {
-      const row = status?.outputs?.[id] || {};
-      document.getElementById(`${id.replace('_', '-')}-rpm`).textContent = Number.isFinite(row.rpm) ? String(row.rpm) : '—';
-      document.getElementById(`${id.replace('_', '-')}-duty`).textContent = Number.isFinite(row.dutyPercent) ? `${row.dutyPercent}%` : '—';
-    }
     const faults = Array.isArray(status?.faults) ? status.faults : [];
     const panel = document.getElementById('fault-panel');
     panel.classList.toggle('has-fault', faults.length > 0);
@@ -343,6 +923,47 @@
     document.getElementById('ota-progress-label').textContent = label;
   }
 
+  function setUploadPhase(phase) {
+    if (state.uploadPhase === phase) return;
+    state.uploadPhase = phase;
+    updateOtaCancelAvailability();
+  }
+
+  // 进度 100% 或固件回报校验/切槽/重启，都说明字节已发完：只提示，不允许中止。
+  function uploadPhaseFor(otaState, progressPercent) {
+    if (progressPercent >= 100 || OTA_FLUSHING_STATES.includes(otaState)) return 'flushing';
+    return otaState === 'failed' ? 'idle' : 'transfer';
+  }
+
+  // 停止传输按钮只在"正在发送字节"时出现；刷写阶段隐藏按钮并显示不可中断提示。
+  function updateOtaCancelAvailability() {
+    const button = document.getElementById('ota-cancel-button');
+    const transferring = state.uploadPhase === 'transfer';
+    document.getElementById('ota-cancel-actions').hidden = !transferring;
+    button.disabled = !transferring || state.uploadCancelled;
+    button.textContent = state.uploadCancelled ? '正在停止…' : '停止传输';
+    document.getElementById('ota-cancel-note').hidden = state.uploadPhase !== 'flushing';
+  }
+
+  // 中止由原生执行：固件在传输期间接受中止，进入刷写（校验并切换启动分区）后一律拒绝。
+  async function requestCancelUpload() {
+    if (state.uploadPhase !== 'transfer' || state.uploadCancelled) return;
+    state.uploadCancelled = true;
+    updateOtaCancelAvailability();
+    logOtaStage('已请求停止传输');
+    try {
+      const result = await nativeRequest('cancelUpload');
+      document.getElementById('ota-progress-label').textContent = '已请求停止传输';
+      showOtaResult(result?.message || '已请求停止传输，可重新选择固件再次升级。');
+    } catch (error) {
+      // 原生拒绝（例如已进入刷写阶段）时恢复按钮状态，并按原生提示解释原因。
+      state.uploadCancelled = false;
+      if (String(error.message).includes('刷写')) setUploadPhase('flushing');
+      else updateOtaCancelAvailability();
+      showOtaResult(error.message, true);
+    }
+  }
+
   function renderDevices() {
     const list = document.getElementById('device-list');
     if (!state.devices.size) {
@@ -365,51 +986,186 @@
   }
 
   async function connectDevice(device) {
+    if (state.connecting || state.connected || state.disconnecting) return;
+    state.connecting = true;
     clearError();
+    setConnection(false, '连接中…');
     try {
       await nativeRequest('connect', { id: device.id });
-    } catch (error) { showError(error.message); }
+    } catch (error) {
+      if (!state.connected) setConnection(false, '未连接');
+      showError(error.message);
+    } finally { state.connecting = false; }
+  }
+
+  function outputSignature(output) {
+    return JSON.stringify([output.mode, output.frequencyHz, Math.fround(output.minStartPercent), output.ppr]);
+  }
+
+  function configuredOutputs() {
+    if (!state.savedConfig) return [];
+    return OUTPUTS.filter(defaultOutput => {
+      const output = state.savedConfig.outputs.find(item => item.id === defaultOutput.id);
+      if (!output) return false;
+      const signature = outputSignature(output);
+      // 旧版本没有确认标记，保留已经改动过的接线参数。
+      return state.outputSetup[output.id] === signature || signature !== outputSignature(defaultOutput);
+    });
+  }
+
+  function groupWithOutputs(group, outputs) {
+    return { ...group, outputs, tachOutput: outputs.includes(group.tachOutput) ? group.tachOutput : null };
+  }
+
+  function nextGroupId(groups, prefix) {
+    let id = prefix;
+    for (let number = 2; groups.some(group => group.id === id); number++) id = `${prefix}_${number}`;
+    return id;
+  }
+
+  function savedVisibleGroups() {
+    const visible = new Set(configuredOutputs().map(output => output.id));
+    return (state.savedConfig?.groups || []).map(group => ({
+      ...groupWithOutputs(group, group.outputs.filter(id => visible.has(id))),
+      curve: group.curve.map(point => [...point])
+    })).filter(group => group.outputs.length);
+  }
+
+  function resetCurveEditor() {
+    state.curveGroups = savedVisibleGroups();
+    renderGroups();
+  }
+
+  function collectCurveGroups() {
+    const visible = new Set(configuredOutputs().map(output => output.id));
+    const groups = [...state.curveGroups];
+    for (const saved of state.savedConfig.groups) {
+      const hidden = saved.outputs.filter(id => !visible.has(id));
+      if (!hidden.length) continue;
+      const index = groups.findIndex(group => group.id === saved.id);
+      const displayed = groups[index];
+      const original = groupWithOutputs(saved, saved.outputs.filter(id => visible.has(id)));
+      if (displayed && displayed.tachOutput === original.tachOutput &&
+          JSON.stringify(displayed.outputs) === JSON.stringify(original.outputs) &&
+          JSON.stringify(displayed.curve) === JSON.stringify(original.curve)) {
+        groups[index] = saved;
+      } else {
+        // 未确认的接口保留原有曲线和测速输入。
+        const id = index < 0 ? saved.id : nextGroupId([...state.savedConfig.groups, ...groups], `${hidden[0]}_group`);
+        groups.push({ ...groupWithOutputs(saved, hidden), id });
+      }
+    }
+    return groups;
   }
 
   function renderConfig() {
     document.getElementById('device-name').value = state.config.deviceName || '';
     document.getElementById('over-temp').value = state.config.overTempC;
     document.getElementById('ntc-supply').value = state.config.ntcSupplyMv;
-    renderOutputs(); renderGroups();
+    renderOutputs();
+    resetCurveEditor();
+  }
+
+  // 4 线 <-> 两线/三线互相切换时的频率联动：只识别这两种切换，其余情况不改用户输入。
+  function applyModeFrequencyDefault(output, previousMode, nextMode, frequencyField) {
+    if (nextMode === previousMode) return null;
+    const toChopping = EN_CHOPPING_MODES.includes(nextMode) && previousMode === 'four_wire';
+    const toFourWire = nextMode === 'four_wire' && EN_CHOPPING_MODES.includes(previousMode);
+    let adjusted = null;
+    if (toChopping && Number(output.frequencyHz) === FOUR_WIRE_DEFAULT_HZ) adjusted = CHOPPING_DEFAULT_HZ;
+    else if (toFourWire && Number(output.frequencyHz) <= 1000) adjusted = FOUR_WIRE_DEFAULT_HZ;
+    if (adjusted === null) return null;
+    output.frequencyHz = adjusted;
+    const input = frequencyField?.children?.[0];
+    if (input) input.value = adjusted;
+    return adjusted;
+  }
+
+  // 共用 FAN_EN：任一风扇为两线/三线时，风扇 A/B 必须同组，否则设备按 fan_en_group 拒绝配置。
+  function fanEnGroupStatus() {
+    const shared = (state.config?.outputs || []).filter(output =>
+      ['fan_a', 'fan_b'].includes(output.id) && EN_CHOPPING_MODES.includes(output.mode));
+    if (shared.length === 0) return 'none';
+    const groups = state.curveGroups?.length ? state.curveGroups : (state.savedConfig?.groups || []);
+    const owners = shared.map(output => groups.find(group => group.outputs.includes(output.id))?.id || null);
+    if (owners.some(owner => owner === null)) return 'none';
+    return new Set(owners).size > 1 ? 'split' : 'shared';
+  }
+
+  function updateFanEnHint() {
+    const node = document.getElementById('fan-en-hint');
+    const status = fanEnGroupStatus();
+    node.textContent = status === 'split' ? FAN_EN_GROUP_ERROR
+      : status === 'shared' ? FAN_EN_HINT_SHARED : FAN_EN_HINT_IDLE;
+    node.classList.toggle('fan-en-warn', status === 'split');
+  }
+
+  // 固件错误码（如 fan_en_group）统一翻译成可读文案，本地校验抛出的中文原样透传。
+  function describeDeviceError(message) {
+    const text = String(message ?? '');
+    for (const [code, readable] of Object.entries(DEVICE_ERROR_MESSAGES)) {
+      if (text === code || text.includes(code)) return readable;
+    }
+    return text || '操作失败，请重试。';
   }
 
   function renderOutputs() {
     const root = document.getElementById('outputs-editor');
-    root.replaceChildren(...state.config.outputs.map(output => {
-      const card = document.createElement('article'); card.className = 'output-card detail-target';
-      card.id = `output-${output.id}`;
-      card.tabIndex = -1;
-      const heading = document.createElement('h4');
-      heading.id = `${card.id}-title`;
-      heading.textContent = OUTPUTS.find(item => item.id === output.id)?.label || output.id;
-      card.setAttribute('aria-labelledby', heading.id);
-      const grid = document.createElement('div'); grid.className = 'form-grid';
-      const mode = selectField('负载接线', output.mode, [['two_wire','两线供电'],['four_wire','四线风扇'],['independent_pwm','独立 PWM']], value => { output.mode = value; });
-      const frequency = numberField('PWM 频率（Hz）', output.frequencyHz, 1, 40000, value => { output.frequencyHz = value; });
-      const start = numberField('最小启动（%）', output.minStartPercent, 0, 100, value => { output.minStartPercent = value; });
-      const ppr = numberField('测速 PPR', output.ppr, 1, 16, value => { output.ppr = value; });
-      grid.append(mode, frequency, start, ppr); card.append(heading, grid); return card;
-    }));
+    const port = OUTPUTS.find(item => item.id === state.outputId);
+    const output = state.config.outputs.find(item => item.id === state.outputId);
+    document.getElementById('outputs-title').textContent = port ? `${port.label} 设置` : '输出设置';
+    if (!port || !output) { root.replaceChildren(); return; }
+    const card = document.createElement('article'); card.className = 'output-card';
+    card.setAttribute('aria-labelledby', 'outputs-title');
+    const grid = document.createElement('div'); grid.className = 'form-grid';
+    const modes = [
+      ['two_wire', MODE_LABELS.two_wire],
+      ['four_wire', MODE_LABELS.four_wire],
+      ['independent_pwm', MODE_LABELS.independent_pwm]
+    ];
+    const savedMode = state.savedConfig?.outputs.find(item => item.id === output.id)?.mode;
+    // 旧壳不开放新模式，但必须能显示并保留其他手机已设置的三线模式。
+    if (output.id !== 'pump' && (thermal?.supportsThreeWire() || savedMode === 'three_wire' || output.mode === 'three_wire')) {
+      modes.splice(1, 0, ['three_wire', MODE_LABELS.three_wire]);
+    }
+    const note = document.createElement('p');
+    note.className = 'panel-copy thermal-mode-note';
+    const frequency = numberField('PWM 频率', output.frequencyHz, 1, 40000, value => { output.frequencyHz = value; }, PWM_FREQUENCY_HINT);
+    const start = numberField('最小启动占空比（%）', output.minStartPercent, 0, 100, value => { output.minStartPercent = value; }, MIN_START_HINT);
+    const ppr = numberField('测速 PPR（每转脉冲数）', output.ppr, 1, 16, value => { output.ppr = value; }, PPR_HINT);
+    // 三种接线模式都显示频率、最小启动占空比与 PPR：两线/三线只是把调速对象从第 4 脚换成 EN 供电线。
+    const renderModeFields = () => {
+      note.textContent = MODE_NOTES[output.mode] || '';
+      note.hidden = !note.textContent;
+    };
+    const mode = selectField('负载接线', output.mode, modes, value => {
+      const previous = output.mode;
+      const adjusted = applyModeFrequencyDefault(output, previous, value, frequency);
+      output.mode = value;
+      renderModeFields();
+      updateFanEnHint();
+      if (adjusted) showToast(`已按接线模式把 PWM 频率调整为 ${adjusted} Hz。`);
+    });
+    renderModeFields();
+    grid.append(mode, frequency, start, ppr);
+    card.append(grid, note);
+    root.replaceChildren(card);
   }
 
   function renderGroups() {
     const root = document.getElementById('groups-editor');
-    root.replaceChildren(...state.config.groups.map((group, index) => {
+    const outputs = configuredOutputs();
+    root.replaceChildren(...state.curveGroups.map((group, index) => {
       const card = document.createElement('article'); card.className = 'group-card';
       const top = document.createElement('div'); top.className = 'group-top';
       const groupId = textField('分组 ID', group.id, 'group-id', value => { group.id = value.trim(); });
       const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'remove-group'; remove.textContent = '删除分组';
-      remove.disabled = state.config.groups.length <= 1;
-      remove.addEventListener('click', () => { state.config.groups.splice(index, 1); renderGroups(); });
+      remove.disabled = state.curveGroups.length <= 1;
+      remove.addEventListener('click', () => { state.curveGroups.splice(index, 1); renderGroups(); });
       top.append(groupId, remove); card.append(top);
       const checkTitle = document.createElement('div'); checkTitle.className = 'curve-title'; checkTitle.textContent = '该组同步输出'; card.append(checkTitle);
       const checks = document.createElement('div'); checks.className = 'group-controls';
-      for (const output of OUTPUTS) {
+      for (const output of outputs) {
         const label = document.createElement('label'); label.className = 'check-row';
         const input = document.createElement('input'); input.type = 'checkbox'; input.checked = group.outputs.includes(output.id);
         input.addEventListener('change', () => {
@@ -427,6 +1183,7 @@
       card.append(window.thermoCurveEditor.create(group, { ...NTC, maxPoints: MAX_CURVE_POINTS }));
       return card;
     }));
+    updateConfigAvailability();
   }
 
   function textField(labelText, value, className, onChange) {
@@ -435,26 +1192,264 @@
     input.addEventListener('input', () => onChange(input.value)); label.append(input); return label;
   }
 
-  function numberField(labelText, value, min, max, onChange) {
+  // 帮助文本统一由 numberField 的可选 hint 参数承载，其他调用点不传就保持原样。
+  function numberField(labelText, value, min, max, onChange, hint) {
     const label = document.createElement('label'); label.textContent = labelText;
     const input = document.createElement('input'); input.type = 'number'; input.value = value; input.min = min; input.max = max; input.step = 'any';
-    input.addEventListener('input', () => onChange(input.valueAsNumber)); label.append(input); return label;
+    input.addEventListener('input', () => onChange(input.valueAsNumber));
+    label.append(input);
+    if (hint) {
+      const note = document.createElement('small'); note.className = 'field-hint'; note.textContent = hint;
+      label.append(note);
+    }
+    return label;
+  }
+
+  // ---------- 自定义下拉 ----------
+  // 原生 <select> 仍是唯一数据源：这里只把它视觉隐藏，由浮层设置选中项并派发 change，
+  // 因此既有的 .value 读取、change 监听、selectField(labelText, value, options, onChange) 调用点都不用改。
+  let selectSeq = 0;
+  let selectDismissersReady = false;
+  const customSelects = new Map();
+
+  function selectOptionList(select) {
+    const options = select.options;
+    if (options && typeof options.length === 'number') {
+      return Array.from({ length: options.length }, (_, index) => options[index])
+        .map(option => ({ value: option.value, label: option.textContent }));
+    }
+    // 极旧内核或模拟环境没有 options 集合时退回 DOM 子节点。
+    return Array.from(select.children || [], child => ({ value: child.value, label: child.textContent }));
+  }
+
+  function selectOptionIndex(select) {
+    const options = selectOptionList(select);
+    const index = Number(select.selectedIndex);
+    if (Number.isInteger(index) && index >= 0 && index < options.length) return index;
+    const found = options.findIndex(option => option.value === select.value);
+    if (found >= 0) return found;
+    return options.length ? 0 : -1;
+  }
+
+  function dispatchSelectChange(select) {
+    // 没有 Event 构造器的模拟环境直接跳过；真实 WebView 都有。
+    if (typeof Event !== 'function') return;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function paintCustomActive(entry) {
+    for (const item of entry.items || []) item.node.classList.toggle('is-active', item.index === entry.active);
+  }
+
+  function syncCustomSelect(entry) {
+    const options = selectOptionList(entry.select);
+    const index = selectOptionIndex(entry.select);
+    entry.value.textContent = index >= 0 ? options[index].label : (entry.select.value || '—');
+    const disabled = !!entry.select.disabled;
+    entry.trigger.disabled = disabled;
+    if (disabled && entry.open) closeCustomSelect(entry);
+  }
+
+  // 统一同步入口：原生 select 被其他模块改写（方案列表、禁用态）后调用。
+  function syncRegisteredSelects() {
+    for (const entry of customSelects.values()) syncCustomSelect(entry);
+  }
+
+  function renderCustomOptions(entry) {
+    const options = selectOptionList(entry.select);
+    const index = selectOptionIndex(entry.select);
+    entry.items = options.map((option, position) => {
+      const node = document.createElement('li');
+      node.className = 'select-option';
+      node.setAttribute('role', 'option');
+      node.setAttribute('aria-selected', String(position === index));
+      node.textContent = option.label;
+      if (position === index) node.classList.add('is-selected');
+      node.addEventListener('click', event => { event?.stopPropagation?.(); chooseCustomOption(entry, position); });
+      node.addEventListener('mousemove', () => { entry.active = position; paintCustomActive(entry); });
+      return { node, index: position };
+    });
+    entry.list.replaceChildren(...entry.items.map(item => item.node));
+    entry.active = index >= 0 ? index : 0;
+    entry.value.textContent = index >= 0 ? options[index].label : (entry.select.value || '—');
+    entry.trigger.disabled = !!entry.select.disabled;
+    paintCustomActive(entry);
+  }
+
+  function closeCustomSelect(entry) {
+    if (!entry.open) return;
+    entry.open = false;
+    entry.list.hidden = true;
+    entry.trigger.setAttribute('aria-expanded', 'false');
+    entry.trigger.classList.remove('is-open');
+  }
+
+  function closeAllCustomSelects(except = null) {
+    for (const entry of customSelects.values()) if (entry !== except) closeCustomSelect(entry);
+  }
+
+  function openCustomSelect(entry) {
+    if (entry.open || entry.select.disabled) return;
+    closeAllCustomSelects(entry);
+    // 每次展开都按原生 option 重建列表：动态选项（方案列表、分组成员）不会显示成旧值。
+    renderCustomOptions(entry);
+    entry.list.hidden = false;
+    entry.open = true;
+    entry.trigger.setAttribute('aria-expanded', 'true');
+    entry.trigger.classList.add('is-open');
+    ensureSelectDismissers();
+    const item = entry.items?.[entry.active];
+    if (item?.node?.scrollIntoView) item.node.scrollIntoView({ block: 'nearest' });
+  }
+
+  function toggleCustomSelect(entry) {
+    if (entry.open) closeCustomSelect(entry);
+    else openCustomSelect(entry);
+  }
+
+  // 选中：只驱动原生 select，随后派发 change，既有监听器照常工作。
+  function chooseCustomOption(entry, position) {
+    const select = entry.select;
+    const options = selectOptionList(select);
+    if (!options[position]) { closeCustomSelect(entry); return; }
+    if (select.options && select.options[position]) select.selectedIndex = position;
+    else {
+      Array.from(select.children || []).forEach((child, index) => { child.selected = index === position; });
+      select.value = options[position].value;
+    }
+    syncCustomSelect(entry);
+    closeCustomSelect(entry);
+    dispatchSelectChange(select);
+    if (typeof entry.trigger.focus === 'function') entry.trigger.focus();
+  }
+
+  function onCustomSelectKeydown(entry, event) {
+    const key = event?.key;
+    if (!key) return;
+    if (key === 'Tab') { closeCustomSelect(entry); return; }
+    if (key === 'Escape') {
+      if (!entry.open) return;
+      event.preventDefault?.();
+      closeCustomSelect(entry);
+      return;
+    }
+    if (key === 'Enter' || key === ' ' || key === 'Spacebar') {
+      event.preventDefault?.();
+      if (entry.open) chooseCustomOption(entry, entry.active);
+      else openCustomSelect(entry);
+      return;
+    }
+    if (key === 'ArrowDown' || key === 'ArrowUp') {
+      event.preventDefault?.();
+      if (!entry.open) { openCustomSelect(entry); return; }
+      const count = entry.items?.length || 0;
+      if (!count) return;
+      entry.active = (entry.active + (key === 'ArrowDown' ? 1 : -1) + count) % count;
+      paintCustomActive(entry);
+      const item = entry.items[entry.active];
+      if (item?.node?.scrollIntoView) item.node.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if ((key === 'Home' || key === 'End') && entry.open) {
+      const count = entry.items?.length || 0;
+      if (!count) return;
+      event.preventDefault?.();
+      entry.active = key === 'Home' ? 0 : count - 1;
+      paintCustomActive(entry);
+    }
+  }
+
+  // "点击外部关闭"只在第一次展开时注册一次全局监听；没有 document.addEventListener 的环境
+  // （模拟/预览）直接跳过，那里仍可用 Esc 或再次点击触发器关闭。
+  function ensureSelectDismissers() {
+    if (selectDismissersReady || typeof document.addEventListener !== 'function') return;
+    selectDismissersReady = true;
+    document.addEventListener('pointerdown', event => {
+      for (const entry of customSelects.values()) {
+        if (!entry.open) continue;
+        if (entry.wrapper.contains?.(event.target)) continue;
+        closeCustomSelect(entry);
+      }
+    }, true);
+  }
+
+  function enhanceCustomSelect(select, options = {}) {
+    if (!select || !options.wrapper || customSelects.has(select)) return customSelects.get(select) || null;
+    let labelledBy = options.ariaLabelledBy || '';
+    if (options.caption) {
+      const caption = document.createElement('span');
+      caption.className = 'select-caption';
+      caption.id = `select-caption-${++selectSeq}`;
+      caption.textContent = options.caption;
+      options.wrapper.append(caption);
+      labelledBy = caption.id;
+    }
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'select-trigger';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    const value = document.createElement('span');
+    value.className = 'select-value';
+    value.id = `select-value-${++selectSeq}`;
+    const caret = document.createElement('span');
+    caret.className = 'select-caret';
+    caret.setAttribute('aria-hidden', 'true');
+    trigger.append(value, caret);
+    if (labelledBy) trigger.setAttribute('aria-labelledby', `${labelledBy} ${value.id}`);
+    const list = document.createElement('ul');
+    list.className = 'select-list';
+    list.setAttribute('role', 'listbox');
+    list.tabIndex = -1;
+    list.hidden = true;
+    if (labelledBy) list.setAttribute('aria-labelledby', labelledBy);
+    options.wrapper.append(trigger, list);
+    const entry = { select, wrapper: options.wrapper, trigger, value, list, items: [], open: false, active: 0, observer: null };
+    trigger.addEventListener('click', event => { event?.stopPropagation?.(); toggleCustomSelect(entry); });
+    trigger.addEventListener('keydown', event => onCustomSelectKeydown(entry, event));
+    customSelects.set(select, entry);
+    syncCustomSelect(entry);
+    if (typeof MutationObserver === 'function') {
+      // 选项被重建或 disabled 变化时自动刷新显示。
+      entry.observer = new MutationObserver(() => { if (entry.open) renderCustomOptions(entry); else syncCustomSelect(entry); });
+      entry.observer.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'selected'] });
+    }
+    return entry;
   }
 
   function selectField(labelText, value, options, onChange) {
-    const label = document.createElement('label'); label.textContent = labelText;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'form-field select-field';
     const select = document.createElement('select');
+    select.className = 'select-native';
     options.forEach(([key, text]) => { const option = document.createElement('option'); option.value = key; option.textContent = text; option.selected = key === value; select.append(option); });
-    select.addEventListener('change', () => onChange(select.value)); label.append(select); return label;
+    select.addEventListener('change', () => onChange(select.value));
+    // 原生 select 必须是第一个子节点：既有模拟测试依赖 children[0] 就是它。
+    wrapper.append(select);
+    enhanceCustomSelect(select, { wrapper, caption: labelText });
+    return wrapper;
   }
 
-  function collectConfig(section) {
-    const editingProbe = section === 'ntc';
-    const config = { ...state.savedConfig, ...(editingProbe ? {
-      deviceName: document.getElementById('device-name').value.trim(),
-      overTempC: document.getElementById('over-temp').valueAsNumber,
-      ntcSupplyMv: document.getElementById('ntc-supply').valueAsNumber
-    } : { outputs: state.config.outputs, groups: state.config.groups }) };
+  function collectConfig(section, outputId) {
+    const config = { ...state.savedConfig };
+    let regrouped = false;
+    if (section === 'ntc') {
+      config.overTempC = document.getElementById('over-temp').valueAsNumber;
+      config.ntcSupplyMv = document.getElementById('ntc-supply').valueAsNumber;
+    } else if (section === 'outputs') {
+      const draft = state.config.outputs.find(output => output.id === outputId);
+      if (!draft) throw new Error('请先选择要设置的输出接口。');
+      config.outputs = config.outputs.map(output => output.id === outputId ? draft : output);
+      const group = config.groups.find(item => item.outputs.includes(outputId));
+      if (group.outputs.some(id => id !== outputId && config.outputs.find(output => output.id === id).frequencyHz !== draft.frequencyHz)) {
+        const id = nextGroupId(config.groups, `${outputId}_group`);
+        config.groups = config.groups.map(item => item === group ? groupWithOutputs(group, group.outputs.filter(id => id !== outputId)) : item);
+        config.groups.push({ ...groupWithOutputs(group, [outputId]), id });
+        regrouped = true;
+      }
+    } else if (section === 'curves') {
+      config.groups = collectCurveGroups();
+    }
     const { deviceName: name, overTempC, ntcSupplyMv } = config;
     const nameError = deviceNameError(name);
     if (nameError) throw new Error(nameError);
@@ -482,7 +1477,10 @@
     }
     for (const output of config.outputs) {
       if (!owners.has(output.id)) throw new Error(`${output.id} 尚未分配到分组。`);
-      if (!['two_wire','four_wire','independent_pwm'].includes(output.mode)) throw new Error(`${output.id} 的接线模式无效。`);
+      const threeWireFan = output.mode === 'three_wire' && ['fan_a', 'fan_b'].includes(output.id);
+      if (!threeWireFan && !['two_wire', 'four_wire', 'independent_pwm'].includes(output.mode)) {
+        throw new Error(`${output.id} 的接线模式无效。`);
+      }
       if (!Number.isInteger(output.frequencyHz) || output.frequencyHz < 1 || output.frequencyHz > 40000) throw new Error(`${output.id} 的频率需为 1–40000 Hz。`);
       if (!Number.isFinite(output.minStartPercent) || output.minStartPercent < 0 || output.minStartPercent > 100) throw new Error(`${output.id} 的启动占空比需为 0–100%。`);
       if (!Number.isInteger(output.ppr) || output.ppr < 1 || output.ppr > 16) throw new Error(`${output.id} 的 PPR 需为 1–16。`);
@@ -496,27 +1494,35 @@
       groups: config.groups.map(group => ({ id: group.id, outputs: [...group.outputs], tachOutput: group.tachOutput, curve: group.curve.map(point => [...point]) })) };
     const byteLength = new TextEncoder().encode(JSON.stringify(snapshot)).length;
     if (byteLength > 4096) throw new Error('配置 JSON 超过 CONFIG 特征的 4096 字节上限。');
-    return snapshot;
+    return { config: snapshot, regrouped };
   }
 
-  async function updateConfig(task, report = true) {
-    if (!state.connected || state.configBusy || state.authPending) return;
+  async function updateConfig(task, report = true, propagate = false) {
+    if (!state.connected || state.configBusy || state.authPending || state.disconnecting) {
+      if (propagate) throw new Error('设备未连接或正忙，请稍后再试。');
+      return;
+    }
     const connection = state.connected;
-    const active = () => state.connected === connection;
+    const active = () => state.connected === connection && !state.disconnecting;
     state.configBusy = true;
     updateConfigAvailability();
     updateNetworkAvailability();
     try { await task(active); }
-    catch (error) { if (report && active()) showError(error.message); }
-    finally {
+    catch (error) {
+      if (propagate) throw error;
+      // 设备拒绝配置时把错误码（如 fan_en_group）翻译成可读文案。
+      if (report && active()) showError(describeDeviceError(error.message));
+    } finally {
       state.configBusy = false;
       updateConfigAvailability();
       updateNetworkAvailability();
-      if (state.connected && !active()) void readConfig(false);
+      if (state.connected && state.connected !== connection) void readConfig(false);
+      else thermal?.onConfigAvailable();
     }
   }
 
   function renameDevice() {
+    if (thermal?.hasTemporaryControl()) return;
     clearError();
     return updateConfig(async active => {
       const name = document.getElementById('device-name').value.trim();
@@ -531,16 +1537,55 @@
     });
   }
 
+  async function confirmOutputSettings(active, output) {
+    const expected = outputSignature(output);
+    for (let attempt = 0; attempt < 3 && active(); attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 150));
+      if (!active()) return;
+      const applied = await nativeRequest('readConfig');
+      if (!active()) return;
+      const actual = applied?.outputs?.find(item => item.id === output.id);
+      if (actual && outputSignature(actual) === expected) return;
+    }
+    if (active()) throw new Error('设备尚未确认接口设置，请重新读取配置后重试。');
+  }
+
   function saveConfig(section) {
+    if (thermal?.hasTemporaryControl()) return;
     clearError();
+    const outputId = state.outputId;
     return updateConfig(async active => {
       if (!state.savedConfig) throw new Error('请先读取设备配置，再保存修改。');
-      const config = collectConfig(section);
+      const { config, regrouped } = collectConfig(section, outputId);
+      const frequencyChanged = section === 'outputs' && config.outputs.some((output, index) =>
+        output.frequencyHz !== state.savedConfig.outputs[index].frequencyHz);
       await nativeRequest('saveConfig', { config });
       if (!active()) return;
-      state.savedConfig = config;
-      document.getElementById('connected-device-name').textContent = config.deviceName;
-      showToast('设备已接受配置，正在保存。');
+      thermal?.invalidateHistory();
+      let setupRecordSaved = true;
+      if (section === 'outputs') {
+        const output = config.outputs.find(item => item.id === outputId);
+        const setup = { ...state.outputSetup, [outputId]: outputSignature(output) };
+        // 修改频率后固件会自动重启。提前记录已获 GATT 回执的设置，重连后仍需匹配实际配置。
+        const setupStored = nativeRequest('saveOutputSetup', { deviceId: state.connected.id, outputs: setup })
+          .then(() => true, () => false);
+        await confirmOutputSettings(active, output);
+        if (!active()) return;
+        const wasConfigured = configuredOutputs().some(item => item.id === outputId);
+        state.savedConfig = config;
+        state.outputSetup = setup;
+        if (regrouped || !wasConfigured) resetCurveEditor();
+        setupRecordSaved = await setupStored;
+        if (!active()) return;
+      } else {
+        state.savedConfig = config;
+        if (section === 'curves') resetCurveEditor();
+      }
+      const messages = [section === 'outputs' ? '设备已确认接口设置。' : '设备已接受配置，正在保存。'];
+      if (regrouped) messages.push('该接口已按频率单独分组。');
+      if (frequencyChanged) messages.push('设备会重启以应用新频率。');
+      const message = messages.join('');
+      showToast(setupRecordSaved ? message : `${message} 手机未能保存接口确认记录。`);
     });
   }
 
@@ -550,18 +1595,22 @@
       const config = await nativeRequest('readConfig');
       if (!active()) return;
       if (!config || config.schemaVersion !== 1 || !Array.isArray(config.outputs) || !Array.isArray(config.groups)) throw new Error('设备返回的配置格式或版本无效。');
-      applyDraft(config);
+      let setup;
+      try { setup = await nativeRequest('loadOutputSetup', { deviceId: state.connected.id }); }
+      catch (_) { /* 仍可显示接线参数已经改动的旧配置。 */ }
+      if (!active()) return;
+      state.outputSetup = setup?.outputs || state.outputSetup;
       state.savedConfig = config;
+      applyDraft(config);
       if (manual) showToast('已读取设备配置');
     }, manual);
   }
 
   function applyDraft(config) {
-    state.config = { ...config, outputs: config.outputs.map(output => ({ ...output })), groups: config.groups.map(group => ({ ...group, outputs: [...group.outputs], curve: group.curve.map(point => [...point]) })) };
+    state.config = { ...config, outputs: config.outputs.map(output => ({ ...output })) };
     renderConfig();
   }
 
-  // ACTION 写入确认只表示设备已收命令；以之后的 STATUS 读取确认真正启停。
   async function waitForStatus(connection, accept) {
     const deadline = Date.now() + 12000;
     do {
@@ -576,48 +1625,27 @@
   }
 
   async function setWifiHotspot(enabled) {
-    if (!state.connected || state.wifiBusy || state.authPending) return;
+    const wifi = hotspotState();
+    if (!wifi || wifi.enabled === enabled || state.wifiBusy || state.authPending || state.disconnecting ||
+        thermal?.hasTemporaryControl()) {
+      updateNetworkAvailability();
+      return;
+    }
     clearError();
     const connection = state.connected;
     state.wifiBusy = true;
-    state.wifiDesired = enabled;
     updateNetworkAvailability();
     try {
       await nativeRequest('setWifiHotspot', { enabled });
-      await waitForStatus(connection, ({ wifi } = {}) => {
-        if (wifi?.error && enabled) throw new Error('设备热点未能启动，请关闭后重试。');
-        return wifi?.enabled === enabled && wifi.apActive === enabled &&
-          (!enabled || (wifi.ssid && /^\d{8}$/.test(wifi.password)));
+      await waitForStatus(connection, status => {
+        const wifi = status?.wifi;
+        if (wifi?.enabled !== enabled) return false;
+        if (wifi.error) throw new Error(hotspotError(enabled));
+        return wifi.apActive === enabled;
       });
       showToast(enabled ? '设备热点已开启' : '设备热点已关闭');
     } catch (error) { showError(error.message); }
-    finally { state.wifiBusy = false; state.wifiDesired = null; updateNetworkAvailability(); }
-  }
-
-  async function sendWifi(event) {
-    event.preventDefault();
-    if (document.getElementById('wifi-submit').disabled) return;
-    clearError();
-    const ssidInput = document.getElementById('wifi-ssid');
-    const passwordInput = document.getElementById('wifi-password');
-    state.wifiBusy = true;
-    updateNetworkAvailability();
-    try {
-      await requestWifi(ssidInput.value, passwordInput.value);
-      showToast('路由器信息已发送，等待设备接入 Wi-Fi');
-    } catch (error) { showError(error.message); }
-    finally { passwordInput.value = ''; state.wifiBusy = false; updateNetworkAvailability(); }
-  }
-
-  async function requestWifi(ssid, password) {
-    const encoder = new TextEncoder();
-    if (!ssid.trim()) throw new Error('Wi-Fi 名称不能为空。');
-    if (encoder.encode(ssid).length > 32) throw new Error('Wi-Fi 名称最多 32 个 UTF-8 字节。');
-    const payload = { ssid, password };
-    try {
-      if (encoder.encode(JSON.stringify(payload)).length > 256) throw new Error('Wi-Fi 凭据 JSON 不能超过 256 字节。');
-      await nativeRequest('sendWifi', payload);
-    } finally { payload.password = ''; }
+    finally { state.wifiBusy = false; updateNetworkAvailability(); }
   }
 
   function setSelectedFile(file) {
@@ -648,17 +1676,22 @@
     return btoa(binary);
   }
 
-  async function authorizeAndUpload() {
-    if (state.authPending || state.wifiBusy || state.configBusy) return;
+  async function authorizeAndUpload(source = 'local') {
+    if (state.authPending || state.wifiBusy || state.configBusy || state.disconnecting || thermal?.hasTemporaryControl()) return;
     clearError();
-    const file = state.file;
+    const online = source === 'online';
+    const artifact = state.updateState?.firmware;
+    const file = online ? null : state.file;
     const connection = state.connected;
-    const useBle = otaTransport() === 'ble';
     const ipv4 = wifiEndpoint();
-    if (!file || file.size <= 0 || file.size > 1966080 || !file.name.toLowerCase().endsWith('.bin')) return showOtaResult('请先选择有效的 .bin 固件文件（最大 1,966,080 字节）。', true);
+    if (online && (!artifact || artifact.revision !== 0 || artifact.compatible !== true || artifact.downloaded !== true)) {
+      return updateMessage('firmware-update-message', '请先下载适用于当前设备的在线固件。');
+    }
+    if (!online && (!file || file.size <= 0 || file.size > 1966080 || !file.name.toLowerCase().endsWith('.bin'))) {
+      return showOtaResult('请先选择有效的 .bin 固件文件（最大 1,966,080 字节）。', true);
+    }
     if (!connection) return showOtaResult('请先通过蓝牙配对并连接设备。', true);
-    if (useBle && connection.bleOta !== true) return showOtaResult('当前不支持蓝牙传输，请改用 Wi-Fi 或先升级设备。', true);
-    if (!useBle && !ipv4) return showOtaResult('设备尚未提供 Wi-Fi 上传地址。', true);
+    if (!ipv4) return showOtaResult('请先开启设备热点，并在手机的 Wi-Fi 设置中连接。', true);
     state.authPending = true;
     updateConfigAvailability();
     updateNetworkAvailability();
@@ -666,45 +1699,116 @@
     document.getElementById('ota-progress-wrap').hidden = false;
     document.getElementById('ota-progress').value = 0;
     document.getElementById('ota-progress-value').textContent = '0%';
-    document.getElementById('ota-progress-label').textContent = useBle ? '准备通过蓝牙传输' : '准备申请上传授权';
+    document.getElementById('ota-progress-label').textContent = '准备申请上传授权';
+    let stage = online ? '检查已下载固件' : '读取固件文件';
+    logOtaStage('开始升级');
     try {
-      const base64 = toBase64(await file.arrayBuffer());
+      const base64 = online ? null : toBase64(await file.arrayBuffer());
       if (state.connected !== connection) throw new Error('蓝牙已断开，请重新连接。');
-      let result;
-      if (useBle) {
-        result = await nativeRequest('uploadFirmwareBle', { fileName: file.name, base64 });
+      stage = '申请设备授权';
+      if (wifiEndpoint() !== ipv4) throw new Error('设备热点状态已变化，请检查连接后重试。');
+      const previousToken = state.status?.ota?.uploadToken;
+      await nativeRequest('authorizeOTA');
+      logOtaStage('设备已接受授权请求');
+      stage = '读取授权状态';
+      if (state.connected !== connection) throw new Error('蓝牙已断开，请重新连接。');
+      const freshToken = status => {
+        if (wifiEndpoint() !== ipv4) throw new Error('设备热点状态已变化，请检查连接后重试。');
+        const candidate = status?.ota?.uploadToken;
+        return typeof candidate === 'string' && candidate && candidate !== previousToken && candidate;
+      };
+      const token = freshToken(state.status) || await waitForStatus(connection, freshToken);
+      logOtaStage('取得本次授权，开始热点上传');
+      stage = '热点上传';
+      state.uploadCancelled = false;
+      document.getElementById('ota-progress-label').textContent = '正在通过 Wi-Fi 上传';
+      // 从这里开始字节在发送：允许中止，直到进度到达 100%（进入设备刷写阶段）。
+      setUploadPhase('transfer');
+      const result = online
+        ? await updateRequest('uploadDownloadedFirmware', { ipv4, token, version: artifact.version, revision: 0 })
+        : await nativeRequest('uploadFirmware', { ipv4, fileName: file.name, base64, token });
+      logOtaStage('收到上传成功回执');
+      if (online) {
+        state.uploadedFirmwareKey = `${artifact.version}:0`;
+        updateMessage('firmware-update-message', result?.message || '设备已接收在线固件并将重启。请重新连接，核对固件版本。');
       } else {
-        const previousToken = state.status?.ota?.uploadToken;
-        await nativeRequest('authorizeOTA');
-        const token = await waitForStatus(connection, status => {
-          const candidate = status?.ota?.uploadToken;
-          return typeof candidate === 'string' && candidate && candidate !== previousToken && candidate;
-        });
-        if (wifiEndpoint() !== ipv4) throw new Error('设备地址已变化，请重新申请授权。');
-        document.getElementById('ota-progress-label').textContent = '正在通过 Wi-Fi 上传';
-        result = await nativeRequest('uploadFirmware', { ipv4, fileName: file.name, base64, token });
+        state.file = null;
+        document.getElementById('firmware-file').value = '';
+        document.getElementById('firmware-name').textContent = '选择固件文件';
+        document.getElementById('firmware-size').textContent = '仅支持 .bin 文件，不会上传到公网';
       }
-      state.file = null;
-      document.getElementById('firmware-file').value = '';
-      document.getElementById('firmware-name').textContent = '选择固件文件';
-      document.getElementById('firmware-size').textContent = '仅支持 .bin 文件，不会上传到公网';
       showOtaResult(result?.message || '设备已接收固件并将重启。请重新连接，核对固件版本。');
       document.getElementById('ota-progress').value = 100;
       document.getElementById('ota-progress-value').textContent = '100%';
       document.getElementById('ota-progress-label').textContent = '上传完成';
+      setUploadPhase('flushing');
     } catch (error) {
-      document.getElementById('ota-progress-label').textContent = '升级未完成';
-      showOtaResult(error.message === 'OTA_AUTH_REQUIRED' ? 'OTA 授权已失效，请重新申请后上传。' : error.message, true);
+      logOtaStage(`${stage}${state.uploadCancelled ? '已取消' : '失败'}`);
+      if (state.uploadCancelled) {
+        document.getElementById('ota-progress-label').textContent = '已停止传输';
+        showOtaResult('已停止传输，可重新选择固件再次升级。');
+      } else {
+        document.getElementById('ota-progress-label').textContent = '升级未完成';
+        const message = error.message === 'OTA_AUTH_REQUIRED' ? 'OTA 授权已失效，请重新申请后上传。' : error.message;
+        showOtaResult(`${message} 可在设置 → 诊断日志中查看和导出记录。`, true);
+      }
     } finally {
       state.authPending = false;
+      state.uploadCancelled = false;
+      setUploadPhase('idle');
       updateConfigAvailability();
       updateNetworkAvailability();
     }
   }
 
+  function logOtaStage(message) {
+    state.otaAppLogs.push(`${new Date().toISOString()} OTA ${message}`);
+    if (state.otaAppLogs.length > 50) state.otaAppLogs.shift();
+  }
+
+  async function loadLogs() {
+    if (state.logsBusy) return;
+    const status = document.getElementById('logs-status');
+    const output = document.getElementById('logs-text');
+    const refresh = document.getElementById('refresh-logs');
+    const exportButton = document.getElementById('export-logs');
+    state.logsBusy = refresh.disabled = exportButton.disabled = true;
+    status.textContent = '正在读取日志…';
+    let nativeText = '';
+    let errorMessage = '';
+    try {
+      const result = await nativeRequest('loadAppLogs');
+      if (typeof result?.text === 'string') nativeText = result.text;
+    } catch (error) { errorMessage = error.message; }
+    state.logsText = [nativeText.trim(), state.otaAppLogs.join('\n')].filter(Boolean).join('\n\n');
+    output.textContent = state.logsText;
+    output.hidden = !state.logsText;
+    status.textContent = errorMessage || (state.logsText ? '' : '暂无日志');
+    state.logsBusy = refresh.disabled = false;
+    exportButton.disabled = !state.logsText;
+  }
+
+  async function exportLogs() {
+    if (!state.logsText || state.logsBusy) return;
+    const button = document.getElementById('export-logs');
+    button.disabled = true;
+    try { await nativeRequest('exportAppLogs', { text: state.logsText }); }
+    catch (error) { showError(error.message); }
+    finally { button.disabled = !state.logsText; }
+  }
+
   async function disconnect() {
+    if (state.disconnecting) return;
+    state.disconnecting = true;
+    updateConfigAvailability();
+    updateNetworkAvailability();
     try { await nativeRequest('disconnect'); }
     catch (error) { showError(error.message); }
+    finally {
+      state.disconnecting = false;
+      updateConfigAvailability();
+      updateNetworkAvailability();
+    }
   }
 
   document.getElementById('scan-button').addEventListener('click', async () => {
@@ -718,32 +1822,51 @@
   document.getElementById('read-config-button').addEventListener('click', () => readConfig(true));
   document.getElementById('save-config-button').addEventListener('click', () => saveConfig('ntc'));
   document.getElementById('rename-button').addEventListener('click', renameDevice);
-  document.getElementById('save-config-button-bottom').addEventListener('click', () => saveConfig('control'));
-  document.getElementById('save-curves-button').addEventListener('click', () => saveConfig('control'));
+  document.getElementById('save-config-button-bottom').addEventListener('click', () => saveConfig('outputs'));
+  document.getElementById('save-curves-button').addEventListener('click', () => saveConfig('curves'));
   document.getElementById('add-group-button').addEventListener('click', () => {
-    let n = state.config.groups.length + 1;
-    while (state.config.groups.some(group => group.id === `group_${n}`)) n++;
-    state.config.groups.push({ id: `group_${n}`, outputs: [], tachOutput: null, curve: [[25, 0], [60, 100]] }); renderGroups();
+    const id = nextGroupId([...state.savedConfig.groups, ...state.curveGroups], 'group');
+    state.curveGroups.push({ id, outputs: [], tachOutput: null, curve: [[25, 0], [60, 100]] });
+    renderGroups();
   });
-  document.getElementById('wifi-form').addEventListener('submit', sendWifi);
   document.getElementById('wifi-toggle').addEventListener('change', event => setWifiHotspot(event.currentTarget.checked));
-  for (const choice of document.querySelectorAll('[name="ota-transport"]')) choice.addEventListener('change', updateNetworkAvailability);
+  document.getElementById('refresh-logs').addEventListener('click', loadLogs);
+  document.getElementById('export-logs').addEventListener('click', exportLogs);
   document.getElementById('firmware-file').addEventListener('change', event => setSelectedFile(event.target.files?.[0] || null));
   document.getElementById('ota-button').addEventListener('click', authorizeAndUpload);
+  document.getElementById('ota-cancel-button').addEventListener('click', () => { void requestCancelUpload(); });
+  // APK 与 HTML 两行各自一枚"检查更新"，都走同一个原生 checkUpdates，只是各自渲染状态。
+  for (const id of ['apk-check', 'html-check']) {
+    document.getElementById(id).addEventListener('click', () => { void checkOnlineUpdates().catch(() => {}); });
+  }
+  document.getElementById('apk-download').addEventListener('click', () => {
+    void downloadOnlineUpdate('apk', state.updateState?.apk);
+  });
+  document.getElementById('apk-install').addEventListener('click', installDownloadedApk);
+  for (const source of ['update', 'banner', 'dialog']) {
+    document.getElementById(`html-${source}-apply`).addEventListener('click', () => chooseHtmlUpdate('applyHtmlUpdate'));
+    document.getElementById(`html-${source}-defer`).addEventListener('click', () => chooseHtmlUpdate('deferHtmlUpdate'));
+  }
+  document.getElementById('html-update-dialog').addEventListener('close', renderHtmlUpdatePrompt);
+  document.getElementById('firmware-check').addEventListener('click', () => { void checkOnlineUpdates().catch(() => {}); });
+  document.getElementById('firmware-download').addEventListener('click', () => {
+    void downloadOnlineUpdate('firmware', state.updateState?.firmware);
+  });
+  document.getElementById('firmware-upload').addEventListener('click', () => authorizeAndUpload('online'));
 
   document.getElementById('home-link').addEventListener('click', event => {
     event.preventDefault();
     showView(HOME_VIEW, { focus: true });
   });
   for (const button of document.querySelectorAll('[data-open-detail]')) {
-    const parentView = button.closest('.view').id.slice('view-'.length);
+    const parentView = button.dataset.openView || button.closest('.view').id.slice('view-'.length);
     button.addEventListener('click', () => openDetail(button, parentView, button.dataset.openDetail));
   }
   for (const button of document.querySelectorAll('[data-detail-back]')) button.addEventListener('click', back);
   for (const button of document.querySelectorAll('[data-port-target]')) {
     button.addEventListener('click', () => {
       const port = button.dataset.portTarget;
-      if (port === 'ntc') openDetail(button, 'settings', 'ntc');
+      if (port === 'ntc') openDetail(button, 'control', 'ntc');
       else if (OUTPUTS.some(output => output.id === port)) openDetail(button, 'control', 'outputs', port);
     });
   }
@@ -758,9 +1881,99 @@
     });
   }
 
+  for (const button of document.querySelectorAll('[data-copy-target]')) {
+    button.addEventListener('click', () => { void copyCredential(button); });
+  }
+
+  // 左右滑动切换相邻视图：与导航按钮、showView 复用同一套状态，不额外维护视图状态。
+  // 全程不调用 preventDefault，纵向滚动照常交给浏览器；轴锁定为纵向后整段手势都不再参与翻页。
+  let swipeGesture = null;
+
+  function swipeIgnored(target) {
+    // 只认带 closest 的元素；没有 closest 的目标（如模拟环境）按可翻页处理。
+    return !!target?.closest?.(SWIPE_IGNORE_SELECTOR);
+  }
+
+  // 返回 1=向左滑（下一个视图）/ -1=向右滑（上一个视图）/ 0=不构成翻页。
+  function swipeStep(dx, dy) {
+    if (Math.abs(dx) < SWIPE_MIN_DISTANCE) return 0;
+    if (Math.abs(dx) < Math.abs(dy) * SWIPE_DIRECTION_RATIO) return 0;
+    return dx < 0 ? 1 : -1;
+  }
+
+  function onSwipeStart(event) {
+    const touch = event.touches.length === 1 ? event.touches[0] : null;
+    swipeGesture = touch
+      ? { x: touch.clientX, y: touch.clientY, axis: null, ignored: swipeIgnored(event.target) }
+      : null;
+  }
+
+  function onSwipeMove(event) {
+    const gesture = swipeGesture;
+    if (!gesture || gesture.ignored || gesture.axis || event.touches.length !== 1) return;
+    const dx = event.touches[0].clientX - gesture.x;
+    const dy = event.touches[0].clientY - gesture.y;
+    if (Math.abs(dx) < SWIPE_AXIS_LOCK && Math.abs(dy) < SWIPE_AXIS_LOCK) return;
+    // 先锁轴：横向位移明显大于纵向才算翻页手势，否则这一段交给页面纵向滚动。
+    gesture.axis = Math.abs(dx) > Math.abs(dy) * SWIPE_DIRECTION_RATIO ? 'x' : 'y';
+  }
+
+  function onSwipeEnd(event) {
+    const gesture = swipeGesture;
+    swipeGesture = null;
+    if (!gesture || gesture.ignored || gesture.axis !== 'x') return;
+    const touch = event.changedTouches?.[0];
+    if (!touch) return;
+    const step = swipeStep(touch.clientX - gesture.x, touch.clientY - gesture.y);
+    if (!step) return;
+    const next = VIEWS[VIEWS.indexOf(state.view) + step];
+    if (!next) return;   // 首尾视图不回弹、不循环
+    showView(next, { direction: step });
+  }
+
+  // 监听挂在内容区（main#top）上：顶栏、底部导航栏上的拖动不参与翻页。
+  const swipeSurface = document.getElementById('top');
+  swipeSurface.addEventListener('touchstart', onSwipeStart, { passive: true });
+  swipeSurface.addEventListener('touchmove', onSwipeMove, { passive: true });
+  swipeSurface.addEventListener('touchend', onSwipeEnd, { passive: true });
+  swipeSurface.addEventListener('touchcancel', () => { swipeGesture = null; }, { passive: true });
+
+  // 静态 <select>（运行统计的输出选择、本机曲线方案）在 HTML 里保留原生控件，这里挂上自定义浮层。
+  for (const [selectId, hostId, captionId] of [
+    ['thermal-history-output', 'thermal-history-output-host', 'thermal-history-output-caption'],
+    ['thermal-scheme-select', 'thermal-scheme-select-host', 'thermal-scheme-select-caption']
+  ]) {
+    const select = document.getElementById(selectId);
+    const host = document.getElementById(hostId);
+    if (select && host) enhanceCustomSelect(select, { wrapper: host, ariaLabelledBy: captionId });
+  }
+
   state.bridgeAvailable = !!(window.AndroidBridge?.invoke || window.webkit?.messageHandlers?.thermo);
+  try {
+    state.updateApiAvailable = typeof window.AndroidBridge?.invoke === 'function' &&
+      window.AndroidBridge.updateApiVersion() === 1;
+  } catch (_) { state.updateApiAvailable = false; }
+  let thermalApiAvailable = false;
+  try {
+    thermalApiAvailable = typeof window.AndroidBridge?.invoke === 'function' && window.AndroidBridge.thermalApiVersion() === 1;
+  } catch (_) { /* 旧 Android 与 iOS 壳仍可使用原有功能。 */ }
+  thermal = window.thermoThermalTools?.createUi({
+    available: thermalApiAvailable, document, state, request: nativeRequest, updateConfig, showToast,
+    refresh() { updateConfigAvailability(); updateNetworkAvailability(); },
+    onCapability() { if (state.detail === 'outputs') renderOutputs(); },
+    isOutputConfigured: id => configuredOutputs().some(output => output.id === id),
+    hasCurveDraft: () => JSON.stringify(state.curveGroups) !== JSON.stringify(savedVisibleGroups()),
+    acceptCurves(config) {
+      // 曲线回读只刷新曲线编辑器，不覆盖其他页面中尚未保存的接线或温度草稿。
+      state.savedConfig = config;
+      state.config.groups = config.groups;
+      resetCurveEditor();
+    }
+  });
   window.thermoNativeResult = onNativeResult;
   window.thermoNativeEvent = onNativeEvent;
+  // 其它模块（如 thermal-tools.js）改写原生 select 后，用它同步自定义下拉的显示。
+  window.thermoSelects = Object.freeze({ sync: () => syncRegisteredSelects() });
   // 底部导航的页面内接口：返回 false 表示已经在“设备”首页，原生壳可以据此把返回键交还系统。
   window.thermoTabs = Object.freeze({
     show: name => showView(name),
@@ -778,21 +1991,21 @@
     disconnect: () => nativeRequest('disconnect'),
     readConfig: () => nativeRequest('readConfig'),
     saveConfig: config => nativeRequest('saveConfig', { config }),
-    sendWifi: requestWifi,
     setWifiHotspot: enabled => nativeRequest('setWifiHotspot', { enabled }),
     rename: name => nativeRequest('rename', { name }),
     authorizeOTA: () => nativeRequest('authorizeOTA'),
-    uploadFirmware: (ipv4, fileName, base64, token) => nativeRequest('uploadFirmware', { ipv4, fileName, base64, token }),
-    uploadFirmwareBle: (fileName, base64) => nativeRequest('uploadFirmwareBle', { fileName, base64 })
+    uploadFirmware: (ipv4, fileName, base64, token) => nativeRequest('uploadFirmware', { ipv4, fileName, base64, token })
   });
 
   if (!state.bridgeAvailable) {
     const notice = document.getElementById('bridge-notice');
-    notice.textContent = '浏览器预览：蓝牙连接、配置保存、配网与固件升级仅在手机应用中可用。';
+    notice.textContent = '浏览器预览：蓝牙连接、配置保存、热点控制与固件升级仅在手机应用中可用。';
     notice.hidden = false;
     document.getElementById('scan-button').disabled = true;
     document.getElementById('device-list').hidden = true;
   }
   renderConfig(); renderStatus(null); renderDevices(); setConnection(false, '未连接');
+  renderUpdateState(null);
   showView(state.view); applySafeAreaFallback();
+  if (state.updateApiAvailable) void startOnlineUpdates();
 })();

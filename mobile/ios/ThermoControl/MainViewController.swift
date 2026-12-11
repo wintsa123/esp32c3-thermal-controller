@@ -1,9 +1,7 @@
 import CoreBluetooth
 import Foundation
-import Network
 import UIKit
 import WebKit
-import Darwin
 
 private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     weak var delegate: WKScriptMessageHandler?
@@ -16,26 +14,67 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
         delegate?.userContentController(userContentController, didReceive: message)
     }
 }
-private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
 private enum ProtocolUUID {
     static let service = CBUUID(string: "a34f0000-7b8c-4d1a-9e22-6f83e0d10000")
     static let config = CBUUID(string: "a34f0001-7b8c-4d1a-9e22-6f83e0d10000")
-    static let wifi = CBUUID(string: "a34f0002-7b8c-4d1a-9e22-6f83e0d10000")
     static let status = CBUUID(string: "a34f0003-7b8c-4d1a-9e22-6f83e0d10000")
     static let control = CBUUID(string: "a34f0004-7b8c-4d1a-9e22-6f83e0d10000")
+}
+
+private struct AppDiagnostics {
+    private let entryLimit = 120
+    private var entries: [(time: Date, message: String)] = []
+    private var lastHotspotStatus: String?
+
+    mutating func record(_ message: String) {
+        let now = Date()
+        if let last = entries.last, last.message == message, now.timeIntervalSince(last.time) < 10 { return }
+        entries.append((now, message))
+        if entries.count > entryLimit { entries.removeFirst() }
+    }
+
+    mutating func resetHotspotStatus() {
+        lastHotspotStatus = nil
+    }
+
+    mutating func recordHotspotStatus(_ status: [String: Any]) {
+        guard status["schemaVersion"] as? Int == 1 else { return }
+        let message: String
+        if let wifi = status["wifi"] as? [String: Any],
+           let enabled = wifi["enabled"] as? Bool, let running = wifi["apActive"] as? Bool {
+            // 只记录状态和已知故障。原始 STATUS 含有热点密码及 OTA 令牌。
+            let setting = enabled ? "开启" : "关闭"
+            let state = running ? "运行中" : "未运行"
+            let error = wifi["error"] as? String
+            let failure: String
+            switch error {
+            case "wifi_start_failed": failure = "，固件报告启动失败（wifi_start_failed）"
+            case "wifi_ap_link_down": failure = "，固件报告热点掉线（wifi_ap_link_down）"
+            case nil: failure = ""
+            default: failure = "，固件报告未知热点错误"
+            }
+            message = "热点设定\(setting)，设备热点\(state)\(failure)。"
+        } else {
+            message = "设备未报告热点开关和运行状态。"
+        }
+        guard message != lastHotspotStatus else { return }
+        lastHotspotStatus = message
+        record(message)
+    }
+
+    var text: String {
+        let formatter = ISO8601DateFormatter()
+        return entries.map { "\(formatter.string(from: $0.time))  \($0.message)" }.joined(separator: "\n")
+    }
 }
 
 final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     private var webView: WKWebView!
     private var ble: BLEController!
     private let bridgeName = "thermo"
+    private static let outputSetupChannels: Set<String> = ["fan_a", "fan_b", "pump"]
     private var webRootURL: URL?
-    private var activeOTASession: URLSession?
+    private var appDiagnostics = AppDiagnostics()
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -64,7 +103,14 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
             webView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
-        ble = BLEController(event: { [weak self] name, value in self?.emit(name, value) })
+        appDiagnostics.record("iOS App 已启动。")
+        ble = BLEController(event: { [weak self] name, value in
+            guard let self else { return }
+            if name == "connected" { self.appDiagnostics.resetHotspotStatus() }
+            self.emit(name, value)
+        }, log: { [weak self] message in
+            self?.appDiagnostics.record(message)
+        })
         guard let indexURL = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "web") else {
             showLoadError("共享界面资源缺失，请检查 Xcode 工程中的 web 资源目录。")
             return
@@ -121,10 +167,16 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
         case "readStatus":
             ble.readJSON(for: ProtocolUUID.status) { [weak self] data, error in
                 guard let self else { return }
-                if let error { self.answer(id, false, error); return }
+                if let error {
+                    self.appDiagnostics.record("读取蓝牙状态失败。\(error)")
+                    self.answer(id, false, error)
+                    return
+                }
                 guard let data, let status = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                    self.appDiagnostics.record("读取蓝牙状态失败，设备状态格式无效。")
                     self.answer(id, false, "设备状态格式无效。"); return
                 }
+                self.appDiagnostics.recordHotspotStatus(status)
                 self.ble.publishStatus(status)
                 self.answer(id, true, [:])
             }
@@ -140,23 +192,39 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
             ble.writeJSON(data, characteristic: ProtocolUUID.config) { [weak self] error in
                 if let error { self?.answer(id, false, error) } else { self?.answer(id, true, [:]) }
             }
-        case "sendWifi":
-            let credentials: [String: Any] = ["ssid": payload["ssid"] as? String ?? "", "password": payload["password"] as? String ?? ""]
-            guard let data = try? JSONSerialization.data(withJSONObject: credentials), data.count <= 256 else {
-                answer(id, false, "Wi-Fi 凭据 JSON 超过 256 字节上限。"); return
-            }
-            ble.writeJSON(data, characteristic: ProtocolUUID.wifi) { [weak self] error in
-                if let error { self?.answer(id, false, "Wi-Fi 凭据发送失败，请确认系统配对已完成。") }
-                else { self?.answer(id, true, [:]) }
-            }
         case "rename":
             let name = (payload["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if let nameError = deviceNameError(name) { answer(id, false, nameError); return }
             sendControl(["schemaVersion": 1, "op": "rename", "name": name], id: id)
-        case "authorizeOTA":
-            sendControl(["schemaVersion": 1, "op": "ota.authorize"], id: id)
-        case "uploadFirmware":
-            uploadFirmware(payload, id: id)
+        case "setWifiHotspot":
+            guard let enabled = payload["enabled"] as? Bool else { answer(id, false, "热点开关必须是布尔值。"); return }
+            appDiagnostics.record(enabled ? "通过蓝牙请求开启热点。" : "通过蓝牙请求关闭热点。")
+            sendControl(["schemaVersion": 1, "op": "wifi.setEnabled", "enabled": enabled], id: id)
+        case "loadOutputSetup":
+            guard let key = outputSetupKey(payload) else {
+                answer(id, false, "设备标识无效。")
+                return
+            }
+            let stored = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+            var outputs: [String: String] = [:]
+            for channel in Self.outputSetupChannels { outputs[channel] = stored[channel] as? String }
+            answer(id, true, ["outputs": outputs])
+        case "saveOutputSetup":
+            guard let key = outputSetupKey(payload) else {
+                answer(id, false, "设备标识无效。")
+                return
+            }
+            guard let outputs = payload["outputs"] as? [String: String],
+                  outputs.keys.allSatisfy(Self.outputSetupChannels.contains) else {
+                answer(id, false, "输出接线配置格式无效。")
+                return
+            }
+            UserDefaults.standard.set(outputs, forKey: key)
+            answer(id, true, [:])
+        case "loadAppLogs":
+            answer(id, true, ["text": appDiagnostics.text])
+        case "exportAppLogs":
+            exportAppLogs(payload, id: id)
         default:
             answer(id, false, "不支持的原生操作。");
         }
@@ -164,8 +232,60 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
 
     private func sendControl(_ command: [String: Any], id: String) {
         guard let data = try? JSONSerialization.data(withJSONObject: command) else { answer(id, false, "控制命令格式无效。"); return }
+        let isHotspotCommand = command["op"] as? String == "wifi.setEnabled"
         ble.writeJSON(data, characteristic: ProtocolUUID.control) { [weak self] error in
-            if let error { self?.answer(id, false, error) } else { self?.answer(id, true, [:]) }
+            guard let self else { return }
+            if isHotspotCommand {
+                if let error { self.appDiagnostics.record("热点设置写入失败。\(error)") }
+                else { self.appDiagnostics.record("设备已确认保存热点设定。") }
+            }
+            if let error { self.answer(id, false, error) } else { self.answer(id, true, [:]) }
+        }
+    }
+
+    private func outputSetupKey(_ payload: [String: Any]) -> String? {
+        guard let deviceID = payload["deviceId"] as? String,
+              !deviceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return "thermo.outputSetup.v1.\(deviceID)"
+    }
+
+    private func exportAppLogs(_ payload: [String: Any], id: String) {
+        guard let text = payload["text"] as? String, text.utf8.count <= 128 * 1024,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            answer(id, false, "日志为空或超过 128 KiB，无法导出。")
+            return
+        }
+        guard viewIfLoaded?.window != nil, presentedViewController == nil else {
+            answer(id, false, "系统分享暂不可用，请稍后重试。")
+            return
+        }
+
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let url = directory.appendingPathComponent("thermocontrol-logs.txt")
+        do {
+            try files.createDirectory(at: directory, withIntermediateDirectories: false)
+            try Data(text.utf8).write(to: url, options: .atomic)
+        } catch {
+            try? files.removeItem(at: directory)
+            appDiagnostics.record("日志导出失败，无法写入临时文件。")
+            answer(id, false, "无法生成日志文件，请稍后重试。")
+            return
+        }
+
+        let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let popover = share.popoverPresentationController {
+            popover.sourceView = webView
+            popover.sourceRect = CGRect(x: webView.bounds.midX, y: webView.bounds.midY, width: 1, height: 1)
+        }
+        share.completionWithItemsHandler = { [weak self] _, completed, _, error in
+            try? files.removeItem(at: directory)
+            let message = error != nil ? "系统分享日志失败。" : (completed ? "日志已分享。" : "已取消分享日志。")
+            self?.appDiagnostics.record(message)
+        }
+        // 分享目的地由用户选择，打开分享面板后即回包，避免 Web 桥接等待超时。
+        present(share, animated: true) { [weak self] in
+            self?.answer(id, true, ["presented": true])
         }
     }
 
@@ -176,103 +296,6 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
         if name.utf8.count > 96 { return "设备名称编码后不能超过 96 个 UTF-8 字节。" }
         if name.unicodeScalars.contains(where: { $0.value < 0x20 || (0x7F...0x9F).contains($0.value) }) { return "设备名称不能包含控制字符。" }
         return nil
-    }
-
-    /// OTA 状态码提示见 protocol/README.md 的状态码表；401/403 由调用方转成重新授权。
-    private func otaErrorMessage(_ code: Int) -> String {
-        switch code {
-        case 400: return "设备拒绝固件：镜像为空、非 ESP-IDF app 镜像或校验失败（HTTP 400）。"
-        case 404: return "设备未提供 OTA 接口 /api/v1/ota（HTTP 404），请确认设备固件版本。"
-        case 405: return "设备拒绝 POST 方法（HTTP 405）。"
-        case 409: return "设备正在接收固件，请稍后重试（HTTP 409）。"
-        case 413: return "固件镜像超过 1,966,080 字节，设备拒绝接收（HTTP 413）。"
-        case 500: return "设备写入或切换启动分区失败，启动分区未改变（HTTP 500）。"
-        default: return "设备拒绝固件上传（HTTP \(code)）。"
-        }
-    }
-
-    private func uploadFirmware(_ payload: [String: Any], id: String) {
-        guard ble.isConnected,
-              ble.wifiConnected,
-              let ip = payload["ipv4"] as? String, isIPv4(ip), ip == ble.deviceIPv4,
-              let token = payload["token"] as? String, !token.isEmpty, token.utf8.count <= 2048,
-              token.utf8.allSatisfy({ byte in (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) || [45, 46, 95, 126, 43, 47, 61].contains(byte) }),
-              let fileName = payload["fileName"] as? String, fileName.lowercased().hasSuffix(".bin"),
-              let base64 = payload["base64"] as? String, base64.utf8.count <= 2621440,
-              let data = Data(base64Encoded: base64), !data.isEmpty, data.count <= 1_966_080 else {
-            answer(id, false, "请检查蓝牙连接、Wi-Fi 地址、固件文件和 OTA 授权后重试。")
-            return
-        }
-        guard isOnSameWiFiSubnet(ip) else { answer(id, false, "手机与设备不在同一 Wi-Fi 网段，请连接到设备所在网络。"); return }
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = ip
-        components.path = "/api/v1/ota"
-        guard let url = components.url else { answer(id, false, "设备局域网地址无效。"); return }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 70
-        emit("otaProgress", ["state": "uploading", "progressPercent": 0])
-        let session = URLSession(configuration: .ephemeral, delegate: NoRedirectDelegate(), delegateQueue: .main)
-        activeOTASession = session
-        let task = session.uploadTask(with: request, from: data) { [weak self] responseData, response, error in
-            guard let self else { return }
-            defer { self.activeOTASession?.finishTasksAndInvalidate(); self.activeOTASession = nil }
-            if error != nil { self.answer(id, false, "局域网 OTA 上传失败，请检查 Wi-Fi、设备地址与授权状态。"); return }
-            guard let http = response as? HTTPURLResponse else { self.answer(id, false, "设备未返回有效 OTA 响应。"); return }
-            if http.statusCode == 401 || http.statusCode == 403 { self.answer(id, false, "OTA_AUTH_REQUIRED"); return }
-            guard (200...299).contains(http.statusCode) else { self.answer(id, false, self.otaErrorMessage(http.statusCode)); return }
-            let responseJSON: [String: Any]
-            if let responseData, let parsed = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] { responseJSON = parsed }
-            else { responseJSON = [:] }
-            self.emit("otaProgress", ["state": responseJSON["state"] as? String ?? "uploaded", "progressPercent": responseJSON["progressPercent"] as? Double ?? 100])
-            self.answer(id, true, ["message": "固件已上传，设备正在校验并切换版本。"])
-        }
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self, weak task] timer in
-            guard let self, let task else { timer.invalidate(); return }
-            let expected = task.countOfBytesExpectedToSend
-            let sent = task.countOfBytesSent
-            let percent = expected > 0 ? min(99, Double(sent) * 100 / Double(expected)) : 0
-            self.emit("otaProgress", ["state": "uploading", "progressPercent": percent])
-            if task.state == .completed { timer.invalidate() }
-        }
-        _ = timer
-        task.resume()
-    }
-
-    private func isIPv4(_ address: String) -> Bool {
-        var parsed = in_addr()
-        return address.withCString { inet_pton(AF_INET, $0, &parsed) == 1 }
-    }
-
-    private func isOnSameWiFiSubnet(_ targetText: String) -> Bool {
-        var target = in_addr()
-        guard targetText.withCString({ inet_pton(AF_INET, $0, &target) }) == 1 else { return false }
-        let targetBytes = withUnsafeBytes(of: &target) { Array($0) }
-        var interfaces: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&interfaces) == 0, let first = interfaces else { return false }
-        defer { freeifaddrs(interfaces) }
-        var cursor: UnsafeMutablePointer<ifaddrs>? = first
-        while let item = cursor {
-            let interface = item.pointee
-            cursor = interface.ifa_next
-            guard let name = interface.ifa_name, String(cString: name) == "en0",
-                  (interface.ifa_flags & UInt32(IFF_UP)) != 0,
-                  let address = interface.ifa_addr, let mask = interface.ifa_netmask,
-                  address.pointee.sa_family == UInt8(AF_INET), mask.pointee.sa_family == UInt8(AF_INET) else { continue }
-            let localBytes = withUnsafePointer(to: address.pointee) { pointer in
-                pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { withUnsafeBytes(of: $0.pointee.sin_addr) { Array($0) } }
-            }
-            let maskBytes = withUnsafePointer(to: mask.pointee) { pointer in
-                pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { withUnsafeBytes(of: $0.pointee.sin_addr) { Array($0) } }
-            }
-            guard localBytes.count == 4, maskBytes.count == 4, targetBytes.count == 4 else { continue }
-            if zip(zip(localBytes, targetBytes), maskBytes).allSatisfy({ entry in (entry.0.0 & entry.1) == (entry.0.1 & entry.1) }) { return true }
-        }
-        return false
     }
 
     private func answer(_ id: String, _ ok: Bool, _ value: Any?) {
@@ -319,6 +342,7 @@ private final class BLEController: NSObject, CBCentralManagerDelegate, CBPeriphe
     }
 
     private let event: (String, Any) -> Void
+    private let log: (String) -> Void
     private var central: CBCentralManager!
     private var peripherals: [String: CBPeripheral] = [:]
     private var peripheral: CBPeripheral?
@@ -337,21 +361,23 @@ private final class BLEController: NSObject, CBCentralManagerDelegate, CBPeriphe
     private var activeTransactionCancel: ((String) -> Void)?
     private var transactionGeneration: UInt64 = 0
     private var secureReady = false
-    private var latestStatus: [String: Any]?
     private var isScanning = false
 
     var isConnected: Bool { secureReady && peripheral?.state == .connected }
-    var wifiConnected: Bool { (latestStatus?["wifi"] as? [String: Any])?["connected"] as? Bool == true }
-    var deviceIPv4: String? { (latestStatus?["wifi"] as? [String: Any])?["ipv4"] as? String }
 
-    init(event: @escaping (String, Any) -> Void) {
+    init(event: @escaping (String, Any) -> Void, log: @escaping (String) -> Void) {
         self.event = event
+        self.log = log
         super.init()
         central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: true])
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        if central.state == .poweredOn { return }
+        if central.state == .poweredOn {
+            log("系统蓝牙已就绪。")
+            return
+        }
+        log("系统蓝牙不可用（CoreBluetooth 状态 \(central.state.rawValue)）。")
         let wasReady = secureReady
         stopScan()
         disconnectCurrentOnly()
@@ -362,17 +388,24 @@ private final class BLEController: NSObject, CBCentralManagerDelegate, CBPeriphe
     }
 
     func startScan() -> String? {
-        guard central.state == .poweredOn else { return "请先打开系统蓝牙。" }
+        guard central.state == .poweredOn else {
+            log("无法扫描，系统蓝牙未就绪。")
+            return "请先打开系统蓝牙。"
+        }
         stopScan()
         peripherals.removeAll()
         isScanning = true
         central.scanForPeripherals(withServices: [ProtocolUUID.service], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        log("开始扫描蓝牙温控器。")
         event("scanState", ["scanning": true])
         return nil
     }
 
     func stopScan() {
-        if isScanning { central.stopScan() }
+        if isScanning {
+            central.stopScan()
+            log("停止蓝牙扫描，共发现 \(peripherals.count) 台设备。")
+        }
         isScanning = false
         event("scanState", ["scanning": false])
     }
@@ -389,6 +422,7 @@ private final class BLEController: NSObject, CBCentralManagerDelegate, CBPeriphe
         disconnectCurrentOnly(cancelConnection: true)
         peripheral = device
         pendingConnect = completion
+        log("开始连接蓝牙温控器。")
         central.connect(device, options: nil)
     }
 
@@ -399,16 +433,19 @@ private final class BLEController: NSObject, CBCentralManagerDelegate, CBPeriphe
     }
 
     private func disconnectCurrentOnly(cancelConnection: Bool = false,
-                                       message: String = "蓝牙连接已重置。") {
+                                       message: String = "蓝牙连接已重置。", systemError: Error? = nil) {
         transactionGeneration &+= 1
         let old = peripheral
+        if old != nil {
+            let code = systemError.map { " CoreBluetooth 错误码 \(($0 as NSError).code)。" } ?? ""
+            log(message + code)
+        }
         peripheral = nil
         old?.delegate = nil
         if cancelConnection, let old, old.state == .connected || old.state == .connecting {
             central.cancelPeripheralConnection(old)
         }
         secureReady = false
-        latestStatus = nil
         characteristics.removeAll()
 
         let connectCallback = pendingConnect
@@ -443,20 +480,21 @@ private final class BLEController: NSObject, CBCentralManagerDelegate, CBPeriphe
 
     func centralManager(_ central: CBCentralManager, didConnect device: CBPeripheral) {
         guard device === peripheral, pendingConnect != nil else { central.cancelPeripheralConnection(device); return }
+        log("蓝牙链路已建立，正在发现 GATT 服务。")
         device.delegate = self
         device.discoverServices([ProtocolUUID.service])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect device: CBPeripheral, error: Error?) {
         guard device === peripheral else { return }
-        disconnectCurrentOnly(message: "无法连接设备，请重新扫描。")
+        disconnectCurrentOnly(message: "无法连接设备，请重新扫描。", systemError: error)
         event("error", ["message": "无法连接设备，请确认系统蓝牙配对。"])
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral device: CBPeripheral, error: Error?) {
         guard device === peripheral, device.state == .disconnected else { return }
         let wasReady = secureReady
-        disconnectCurrentOnly()
+        disconnectCurrentOnly(message: "蓝牙连接已断开。", systemError: error)
         if wasReady { event("disconnected", [:]) }
     }
 
@@ -465,7 +503,7 @@ private final class BLEController: NSObject, CBCentralManagerDelegate, CBPeriphe
         guard error == nil, let service = peripheral.services?.first(where: { $0.uuid == ProtocolUUID.service }) else {
             failPairing("温控器协议服务不可用，请检查设备版本。"); return
         }
-        peripheral.discoverCharacteristics([ProtocolUUID.config, ProtocolUUID.wifi, ProtocolUUID.status, ProtocolUUID.control], for: service)
+        peripheral.discoverCharacteristics([ProtocolUUID.config, ProtocolUUID.status, ProtocolUUID.control], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
@@ -473,16 +511,15 @@ private final class BLEController: NSObject, CBCentralManagerDelegate, CBPeriphe
         guard error == nil, let found = service.characteristics else { failPairing("温控器 GATT 特征发现失败。"); return }
         characteristics = Dictionary(uniqueKeysWithValues: found.map { ($0.uuid, $0) })
         guard let config = characteristics[ProtocolUUID.config],
-              characteristics[ProtocolUUID.wifi] != nil,
               characteristics[ProtocolUUID.status] != nil,
               characteristics[ProtocolUUID.control] != nil else { failPairing("温控器 GATT 特征不完整。"); return }
         guard config.properties.contains(.read) && config.properties.contains(.write),
               let status = characteristics[ProtocolUUID.status], status.properties.contains(.read) && status.properties.contains(.write),
-              characteristics[ProtocolUUID.wifi]?.properties.contains(.write) == true,
               characteristics[ProtocolUUID.control]?.properties.contains(.write) == true else {
-            failPairing("CONFIG/STATUS 必须可读可写，WIFI/CONTROL 必须可写。"); return
+            failPairing("CONFIG/STATUS 必须可读可写，CONTROL 必须可写。"); return
         }
         // Read the protected CONFIG snapshot first to trigger system pairing.
+        log("GATT 服务已就绪，正在验证加密配对。")
         let generation = transactionGeneration
         readJSON(for: ProtocolUUID.config) { [weak self] data, error in
             guard let self, self.transactionGeneration == generation else { return }
@@ -493,6 +530,7 @@ private final class BLEController: NSObject, CBCentralManagerDelegate, CBPeriphe
                 return
             }
             self.secureReady = true
+            self.log("蓝牙加密链路已就绪，设备可读写。")
             self.pendingConnect?(nil); self.pendingConnect = nil
             self.event("connected", ["id": peripheral.identifier.uuidString, "name": peripheral.name ?? "温控器"])
         }
@@ -526,14 +564,12 @@ private final class BLEController: NSObject, CBCentralManagerDelegate, CBPeriphe
 
     func publishStatus(_ status: [String: Any]) {
         guard (status["schemaVersion"] as? Int) == 1 else { return }
-        latestStatus = status
         event("status", status)
     }
 
     /// 协议为每个特征规定的 JSON 上限，见 protocol/README.md。
     private func jsonLimit(for uuid: CBUUID) -> Int {
         if uuid == ProtocolUUID.config { return 4096 }
-        if uuid == ProtocolUUID.wifi { return 256 }
         if uuid == ProtocolUUID.control { return 256 }
         if uuid == ProtocolUUID.status { return 1024 }
         return 65535

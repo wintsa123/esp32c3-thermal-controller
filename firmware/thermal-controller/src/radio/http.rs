@@ -1,4 +1,4 @@
-//! Wi-Fi OTA 上传服务：明文 HTTP、无 TLS、无重定向；分别监听 STA 与 ESP 热点。
+//! Wi-Fi OTA 上传服务：明文 HTTP、无 TLS、无重定向；只监听 ESP 热点。
 //!
 //! 对外约定（`protocol/README.md`「Wi-Fi 配网与 OTA」）：
 //! - `GET /api/v1/ota/proof?nonce=...`，不发送令牌，验证热点目标后再上传。
@@ -28,6 +28,8 @@ use embassy_time::{Duration, Timer};
 use thermal_core::ota::{TokenError, UploadToken};
 use thermal_core::status::OtaState;
 use thermal_core::OTA_IMAGE_MAX_BYTES;
+
+use super::diag;
 
 /// OTA 上传路径（精确匹配，不接受查询串）。
 pub const OTA_PATH: &str = "/api/v1/ota";
@@ -169,14 +171,17 @@ impl<'a> OtaServer<'a> {
                 Timer::after(Duration::from_millis(50)).await;
                 continue;
             }
+            // 收到连接即算"有人在用热点"：刷新空闲计时，避免热点在使用中被自动关闭。
+            super::wifi::note_activity();
             // 单请求单连接；不做重定向、不做 TLS。
             //
             // **必须有整体期限**：`socket.set_timeout` 在 smoltcp 里是"收到最后一个包之后的
             // 空闲超时"，对端每 <30 秒发 1 个字节就能无限期占住这个唯一的连接槽，
             // 进而让 OTA 无法开始、Wi-Fi 重配置与延迟复位被无限期推迟。
+            let mut is_upload = false;
             match embassy_time::with_timeout(
                 Duration::from_secs(REQUEST_TIMEOUT_SECS),
-                self.handle(&mut socket),
+                self.handle(&mut socket, &mut is_upload),
             )
             .await
             {
@@ -184,6 +189,9 @@ impl<'a> OtaServer<'a> {
                     let _ = result;
                 }
                 Err(_) => {
+                    if is_upload {
+                        diag::push(format_args!("ota: Wi-Fi 上传超过请求总时限"));
+                    }
                     // 超时：中止可能进行中的 OTA 会话，避免留下忙态。
                     self.update.abort();
                     self.update
@@ -196,7 +204,7 @@ impl<'a> OtaServer<'a> {
     }
 
     /// 处理一个连接。
-    async fn handle(&mut self, socket: &mut TcpSocket<'_>) -> Result<(), ()> {
+    async fn handle(&mut self, socket: &mut TcpSocket<'_>, is_upload: &mut bool) -> Result<(), ()> {
         let mut buf = [0u8; BUFFER_MAX];
         let (head_end, buffered_body) = match read_head(socket, &mut buf).await {
             Ok(found) => found,
@@ -214,10 +222,12 @@ impl<'a> OtaServer<'a> {
         let (token, length) = match request {
             Request::Proof { nonce } => {
                 if buffered_body != 0 || content_length.is_some_and(|len| len != 0) {
+                    diag::push(format_args!("ota: Wi-Fi 热点校验请求含正文（HTTP 400）"));
                     return respond(socket, HTTP_BAD_REQUEST).await;
                 }
                 let now = embassy_time::Instant::now().as_secs();
                 let Some(proof) = self.token.hotspot_proof(&nonce, now) else {
+                    diag::push(format_args!("ota: Wi-Fi 热点校验未获授权（HTTP 401）"));
                     return respond(socket, HTTP_UNAUTHORIZED).await;
                 };
                 let mut header = heapless::String::<160>::new();
@@ -231,7 +241,13 @@ impl<'a> OtaServer<'a> {
                     write!(header, "{byte:02x}").map_err(|_| ())?;
                 }
                 header.push_str("\r\n\r\n").map_err(|_| ())?;
-                return send_response(socket, header.as_bytes()).await;
+                let result = send_response(socket, header.as_bytes()).await;
+                if result.is_ok() {
+                    diag::push(format_args!("ota: Wi-Fi 已发送热点校验应答"));
+                } else {
+                    diag::push(format_args!("ota: Wi-Fi 热点校验应答发送失败"));
+                }
+                return result;
             }
             Request::WrongMethod => return respond(socket, HTTP_METHOD_NOT_ALLOWED).await,
             Request::WrongPath => return respond(socket, HTTP_NOT_FOUND).await,
@@ -242,7 +258,7 @@ impl<'a> OtaServer<'a> {
                 }
                 // 只读：不触碰 OTA 状态，也不消耗令牌。
                 let mut body = String::new();
-                crate::radio::diag::snapshot_into(&mut body, LOG_BODY_MAX);
+                diag::snapshot_into(&mut body, LOG_BODY_MAX);
                 return send_body(
                     socket,
                     HTTP_OK,
@@ -262,22 +278,25 @@ impl<'a> OtaServer<'a> {
                 return send_body(socket, HTTP_OK, "OK", "application/json", json.as_bytes()).await;
             }
             Request::Ota { token } => {
+                *is_upload = true;
+                diag::push(format_args!("ota: Wi-Fi 收到上传请求"));
                 // 令牌缺失 → 401（不区分「缺失」与「无效」，避免信息泄漏）。
                 let Some(token) = token else {
+                    diag::push(format_args!("ota: Wi-Fi 上传认证失败（HTTP 401）"));
                     return respond(socket, HTTP_UNAUTHORIZED).await;
                 };
-                let Some(length) = content_length else {
+                let Some(length) = content_length.filter(|length| *length != 0) else {
+                    diag::push(format_args!("ota: Wi-Fi 上传长度无效（HTTP 400）"));
                     return respond(socket, HTTP_BAD_REQUEST).await;
                 };
                 if length > OTA_IMAGE_MAX_BYTES {
+                    diag::push(format_args!("ota: Wi-Fi 镜像长度超限（HTTP 413）"));
                     return respond(socket, HTTP_PAYLOAD_TOO_LARGE).await;
-                }
-                if length == 0 {
-                    return respond(socket, HTTP_BAD_REQUEST).await;
                 }
                 // 只校验，不核销：失败的上传不能烧掉令牌。
                 let now = embassy_time::Instant::now().as_secs();
                 if self.token.check(&token, now).is_err() {
+                    diag::push(format_args!("ota: Wi-Fi 上传认证失败（HTTP 401）"));
                     return respond(socket, HTTP_UNAUTHORIZED).await;
                 }
                 (token, length)
@@ -292,6 +311,9 @@ impl<'a> OtaServer<'a> {
         let result =
             embassy_time::with_timeout(Duration::from_secs(3), respond(socket, code)).await;
         if code == HTTP_OK {
+            if !matches!(result, Ok(Ok(()))) {
+                diag::push(format_args!("ota: Wi-Fi 镜像已切槽，成功应答发送失败"));
+            }
             self.update.schedule_reboot();
         }
         result.map_err(|_| ())?
@@ -310,9 +332,13 @@ impl<'a> OtaServer<'a> {
         buffered_body: usize,
     ) -> u16 {
         match self.update.begin(length) {
-            Ok(()) => {}
-            Err(OtaError::Busy) => return HTTP_CONFLICT,
+            Ok(()) => diag::push(format_args!("ota: Wi-Fi 开始接收镜像（{length} 字节）")),
+            Err(OtaError::Busy) => {
+                diag::push(format_args!("ota: Wi-Fi 已有更新会话（HTTP 409）"));
+                return HTTP_CONFLICT;
+            }
             Err(_) => {
+                diag::push(format_args!("ota: Wi-Fi 无法准备写入分区（HTTP 500）"));
                 self.update.set_state(OtaState::Failed, 0, Some("ota_slot"));
                 return HTTP_INTERNAL_ERROR;
             }
@@ -325,10 +351,12 @@ impl<'a> OtaServer<'a> {
             let initial = &buf[head_end..head_end + buffered_body];
             if initial[0] != IMAGE_MAGIC {
                 // 非 ESP-IDF app 镜像。
+                diag::push(format_args!("ota: Wi-Fi 镜像头无效（HTTP 400）"));
                 self.fail();
                 return HTTP_BAD_REQUEST;
             }
             if (buffered_body as u32) > length {
+                diag::push(format_args!("ota: Wi-Fi 正文超出声明长度（HTTP 400）"));
                 self.fail();
                 return HTTP_BAD_REQUEST;
             }
@@ -343,11 +371,17 @@ impl<'a> OtaServer<'a> {
             let read = match socket.read(&mut buf[..want]).await {
                 Ok(0) => {
                     // 对端提前关闭：镜像不完整。
+                    diag::push(format_args!(
+                        "ota: Wi-Fi 客户端提前断开，已收 {received}/{length} 字节"
+                    ));
                     self.fail();
                     return HTTP_BAD_REQUEST;
                 }
                 Ok(read) => read,
                 Err(_) => {
+                    diag::push(format_args!(
+                        "ota: Wi-Fi 读取上传正文失败，已收 {received}/{length} 字节"
+                    ));
                     self.fail();
                     return HTTP_INTERNAL_ERROR;
                 }
@@ -369,13 +403,16 @@ impl<'a> OtaServer<'a> {
                     .token
                     .consume(token, embassy_time::Instant::now().as_secs());
                 self.update.set_state(OtaState::Applying, 100, None);
+                diag::push(format_args!("ota: Wi-Fi 镜像已校验并切槽（{length} 字节）"));
                 HTTP_OK
             }
             Err(OtaError::NotImage) => {
+                diag::push(format_args!("ota: Wi-Fi 完整镜像校验失败（HTTP 400）"));
                 self.fail();
                 HTTP_BAD_REQUEST
             }
             Err(_) => {
+                diag::push(format_args!("ota: Wi-Fi 完成写入或切槽失败（HTTP 500）"));
                 self.update.abort();
                 self.update
                     .set_state(OtaState::Failed, 100, Some("ota_write"));
@@ -397,9 +434,13 @@ impl<'a> OtaServer<'a> {
             let take = (data.len() - cursor).min(PROGRESS_STEP as usize);
             self.update
                 .write(&data[cursor..cursor + take])
-                .map_err(|error| match error {
-                    OtaError::NotImage => HTTP_BAD_REQUEST,
-                    _ => HTTP_INTERNAL_ERROR,
+                .map_err(|error| {
+                    let (code, reason) = match error {
+                        OtaError::NotImage => (HTTP_BAD_REQUEST, "接收时镜像校验失败"),
+                        _ => (HTTP_INTERNAL_ERROR, "写入分区失败"),
+                    };
+                    diag::push(format_args!("ota: Wi-Fi {reason}（HTTP {code}）"));
+                    code
                 })?;
             *received += take as u32;
             cursor += take;
@@ -463,7 +504,8 @@ async fn send_body(
     send_response(socket, body).await
 }
 
-async fn send_response(socket: &mut TcpSocket<'_>, mut pending: &[u8]) -> Result<(), ()> {    while !pending.is_empty() {
+async fn send_response(socket: &mut TcpSocket<'_>, mut pending: &[u8]) -> Result<(), ()> {
+    while !pending.is_empty() {
         let written = socket.write(pending).await.map_err(|_| ())?;
         if written == 0 {
             return Err(());

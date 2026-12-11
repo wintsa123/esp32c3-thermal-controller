@@ -14,42 +14,44 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.provider.Settings
 import android.view.View
 import android.view.WindowInsets
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.ValueCallback
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.window.OnBackInvokedDispatcher
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.Inet4Address
-import java.net.Proxy
-import java.net.URL
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
-import java.security.SecureRandom
+import java.time.Instant
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -57,14 +59,40 @@ import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
     private lateinit var webView: WebView
+    private lateinit var webRoot: FrameLayout
     private lateinit var ble: BleClient
+    private val onlineUpdates by lazy { OnlineUpdates(applicationContext) }
+    private val updateExecutor = Executors.newSingleThreadExecutor()
+    private var updateBusy = false
+    private var webTrial: OnlineUpdates.Artifact? = null
+    private var webFallback: Runnable? = null
+    private var pageWasForegrounded = false
+    private var deferredWeb: OnlineUpdates.Artifact? = null
+    @Volatile private var webPage = LocalPage(UUID.randomUUID().toString(), null)
+
+    private data class LocalPage(val id: String, val artifact: OnlineUpdates.Artifact?) {
+        val prefix = "/page/$id/"
+        val url = "$WEB_ORIGIN${prefix}index.html?pageId=$id"
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val ioExecutor = Executors.newFixedThreadPool(2)
+    private val appLogs = ArrayDeque<String>()
+    private val outputSetupPreferences by lazy { getSharedPreferences("output_setup", MODE_PRIVATE) }
+    private val thermalSchemePreferences by lazy { getSharedPreferences("thermal_schemes", MODE_PRIVATE) }
+    private val thermalSchemeExecutor = Executors.newSingleThreadExecutor()
     private var permissionContinuation: (() -> Unit)? = null
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pageReady = false
-    // 仅主线程读写；Wi-Fi 与 BLE OTA 共用一个上传名额。
+    // 日志与温控 JSON 共用一个系统保存器，防止两个结果回调互相覆盖。
+    private var pendingDocumentExport: DocumentExport? = null
     private var firmwareUploadActive = false
+    // 中止标志与阶段标志由主线程（dispatch）写、上传线程读，用 @Volatile 保证可见性。
+    @Volatile private var uploadCancelRequested = false
+    // 字节已全部发完：设备正在校验并切换启动分区，此阶段不接受中止。
+    @Volatile private var uploadFlushPhase = false
+    @Volatile private var wifiUpload: WifiOtaClient? = null
+    // 蓝牙直传目前没有接线到 dispatch（见 cancelUpload 的说明），保留引用以便接入后复用同一中止动作。
+    @Volatile private var bleUpload: BleOtaTransfer? = null
     private var pendingInsets: Pair<Int, Int>? = null
 
     private val bondReceiver = object : BroadcastReceiver() {
@@ -82,23 +110,39 @@ class MainActivity : Activity() {
         configureEdgeToEdge()
         configureBackNavigation()
         ble = BleClient()
+        appendAppLog("App 诊断日志开始。")
         val bondFilter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(bondReceiver, bondFilter, Context.RECEIVER_NOT_EXPORTED)
+        // 配对状态是受保护的系统广播，但可能由独立 UID 的蓝牙进程发送。
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(bondReceiver, bondFilter, Context.RECEIVER_EXPORTED)
         else registerReceiver(bondReceiver, bondFilter)
 
-        webView = WebView(this)
+        webRoot = FrameLayout(this).apply { setBackgroundColor(WINDOW_BACKGROUND) }
+        attachWebView()
+        webRoot.setOnApplyWindowInsetsListener { _, insets ->
+            val (top, bottom) = systemBarInsets(insets)
+            pendingInsets = top to bottom
+            if (pageReady) injectSafeAreaInsets(top, bottom)
+            insets
+        }
+        setContentView(webRoot)
+        webRoot.requestApplyInsets()
+        openLocalPage(onlineUpdates.startWeb())
+    }
+
+    private fun attachWebView() {
+        val webView = WebView(this)
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = false
-            allowFileAccess = true
-            allowContentAccess = false
+            allowFileAccess = false
+            allowContentAccess = true // 文件选择器需要读取用户明确选取的 content:// 文件。
             allowFileAccessFromFileURLs = false
             allowUniversalAccessFromFileURLs = false
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
             mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
         }
-        webView.addJavascriptInterface(NativeBridge(), "AndroidBridge")
+        webView.addJavascriptInterface(NativeBridge(webView), "AndroidBridge")
         webView.setBackgroundColor(WINDOW_BACKGROUND)
         webView.webChromeClient = object : WebChromeClient() {
             override fun onShowFileChooser(
@@ -106,46 +150,124 @@ class MainActivity : Activity() {
                 filePathCallback: ValueCallback<Array<Uri>>?,
                 fileChooserParams: FileChooserParams?
             ): Boolean {
-                fileChooserCallback?.onReceiveValue(null)
-                fileChooserCallback = filePathCallback
-                return try {
-                    val params = fileChooserParams ?: run { fileChooserCallback = null; return false }
-                    val intent = params.createIntent()
-                    startActivityForResult(intent, REQUEST_FILE_PICKER)
-                    true
-                } catch (_: Exception) {
-                    fileChooserCallback?.onReceiveValue(null)
-                    fileChooserCallback = null
-                    false
+                if (filePathCallback == null || fileChooserParams == null) return false
+                if (fileChooserCallback != null || pendingDocumentExport != null) {
+                    filePathCallback.onReceiveValue(null)
+                    return true
                 }
+                fileChooserCallback = filePathCallback
+                try {
+                    // 本地固件改走系统文档界面：ACTION_OPEN_DOCUMENT 会把 OEM 的“文件管理”或系统
+                    // DocumentsUI 拉到前台；解析不到再回退 ACTION_GET_CONTENT，最后才用 Chromium
+                    // 依据 input accept 生成的默认 Intent。
+                    startActivityForResult(filePickerIntent(fileChooserParams), REQUEST_FILE_PICKER)
+                } catch (_: Exception) {
+                    fileChooserCallback = null
+                    filePathCallback.onReceiveValue(null)
+                }
+                return true
             }
         }
         webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val uri = request?.url ?: return true
-                return !(uri.scheme == "file" && uri.path?.startsWith("/android_asset/") == true)
-            }
+            // 页面不允许自行导航。只有原生代码能切换已校验的页面版本。
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
 
-            override fun onPageFinished(view: WebView?, url: String?) {
-                pageReady = true
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
+                localWebResource(request)
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (view !== this@MainActivity.webView || url != webPage.url) return
                 pendingInsets?.let { (top, bottom) -> injectSafeAreaInsets(top, bottom) }
             }
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                webRoot.removeView(view)
+                view.destroy()
+                if (view !== this@MainActivity.webView || isDestroyed) return true
+                fileChooserCallback?.onReceiveValue(null); fileChooserCallback = null
+                val wasTrial = webTrial != null
+                val failed = webTrial ?: webPage.artifact
+                if (wasTrial && failed != null) onlineUpdates.rejectTrial(failed)
+                ble.disconnect()
+                attachWebView()
+                if (failed != null) appendAppLog("[更新] HTML 渲染器退出，已回退页面。")
+                openLocalPage(if (wasTrial) onlineUpdates.activeWeb() else null)
+                return true
+            }
         }
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(WINDOW_BACKGROUND)
-            addView(webView, FrameLayout.LayoutParams(-1, -1))
+        this.webView = webView
+        webRoot.addView(webView, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    // 文件选择：优先系统文档界面（ACTION_OPEN_DOCUMENT + CATEGORY_OPENABLE），OPPO/华为/小米的
+    // 文件管理与系统 DocumentsUI 都注册了它；无法解析时回退 ACTION_GET_CONTENT，两者都不可用才用
+    // Chromium 依据 input accept 生成的默认 Intent。返回的 content:// Uri 由 WebView 通过
+    // contentResolver 读取（WebSettings.allowContentAccess = true），原生不需要打开文件流。
+    private fun filePickerIntent(params: WebChromeClient.FileChooserParams): Intent {
+        val mimeTypes = arrayOf("application/octet-stream", "application/zip", "*/*")
+        for (action in listOf(Intent.ACTION_OPEN_DOCUMENT, Intent.ACTION_GET_CONTENT)) {
+            val candidate = Intent(action).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+            }
+            if (candidate.resolveActivity(packageManager) != null) return candidate
         }
-        // 顶/底部安全区由页面自己绘制（CSS 变量 --safe-top / --safe-bottom），
-        // 这里只把系统栏内边距报给页面，避免用固定颜色的系统栏在顶部留下一条黑带。
-        root.setOnApplyWindowInsetsListener { _, insets ->
-            val (top, bottom) = systemBarInsets(insets)
-            pendingInsets = top to bottom
-            if (pageReady) injectSafeAreaInsets(top, bottom)
-            insets
+        return params.createIntent()
+    }
+
+    private fun localWebResource(request: WebResourceRequest): WebResourceResponse {
+        val page = webPage
+        val uri = request.url
+        val path = uri.encodedPath.orEmpty()
+        val name = path.removePrefix(page.prefix)
+        val mime = WEB_RESOURCES[name]
+        if (request.method == "GET" && uri.scheme == "https" && uri.encodedAuthority == WEB_HOST &&
+            path.startsWith(page.prefix) && mime != null && (!request.isForMainFrame || uri.toString() == page.url) &&
+            (if (name == "index.html") request.isForMainFrame else uri.query == null)) {
+            try {
+                val input = page.artifact?.let { File(onlineUpdates.webDir(it), name).inputStream() } ?: assets.open(name)
+                return WebResourceResponse(mime, "UTF-8", 200, "OK", WEB_HEADERS, input)
+            } catch (_: IOException) { /* 不允许把缺失资源转发到公网。 */ }
         }
-        setContentView(root)
-        root.requestApplyInsets()
-        webView.loadUrl("file:///android_asset/index.html")
+        return WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", WEB_HEADERS, ByteArrayInputStream(ByteArray(0)))
+    }
+
+    private fun openLocalPage(chosen: OnlineUpdates.Artifact?) {
+        webFallback?.let(mainHandler::removeCallbacks)
+        webFallback = null
+        val selected = if (chosen != null && !onlineUpdates.beginTrial(chosen)) null else chosen
+        webTrial = selected
+        pageReady = false
+        webPage = LocalPage(UUID.randomUUID().toString(), selected)
+        // 对下载页面做就绪握手；启动脚本损坏或重新启动时不会卡在空白页。
+        selected?.let { asset ->
+            webFallback = Runnable {
+                onlineUpdates.rejectTrial(asset)
+                appendAppLog("[更新] HTML 页面未就绪，已回退。")
+                openLocalPage(onlineUpdates.activeWeb())
+            }.also { mainHandler.postDelayed(it, WEB_READY_TIMEOUT_MS) }
+        }
+        webView.loadUrl(webPage.url)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (pageWasForegrounded && pageReady) {
+            val pending = onlineUpdates.pendingWeb(webPage.artifact)
+            if (pending != null && pending == deferredWeb && canRefreshPage()) refreshWeb(pending)
+            else emitEvent("updateForeground", JSONObject())
+        }
+        pageWasForegrounded = true
+    }
+
+    private fun canRefreshPage() = !updateBusy && !firmwareUploadActive &&
+        pendingDocumentExport == null && fileChooserCallback == null && permissionContinuation == null
+
+    private fun refreshWeb(asset: OnlineUpdates.Artifact) {
+        deferredWeb = null
+        ble.disconnect()
+        openLocalPage(asset)
     }
 
     /** 让 WebView 铺满整个窗口（含状态栏与手势条区域），页面再用 CSS 安全区让开系统栏。 */
@@ -215,6 +337,9 @@ class MainActivity : Activity() {
         try { unregisterReceiver(bondReceiver) } catch (_: IllegalArgumentException) { }
         ble.close()
         ioExecutor.shutdownNow()
+        updateExecutor.shutdownNow()
+        thermalSchemeExecutor.shutdown()
+        webFallback?.let(mainHandler::removeCallbacks)
         fileChooserCallback?.onReceiveValue(null); fileChooserCallback = null
         webView.removeJavascriptInterface("AndroidBridge")
         webView.destroy()
@@ -253,7 +378,7 @@ class MainActivity : Activity() {
         else emitEvent("error", JSONObject().put("message", "蓝牙权限未授予，无法扫描或连接设备。"))
     }
 
-    @Deprecated("Required by WebChromeClient file chooser on supported Android versions")
+    @Deprecated("Required for the WebView file chooser and document export")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQUEST_FILE_PICKER) {
             val callback = fileChooserCallback
@@ -261,14 +386,24 @@ class MainActivity : Activity() {
             callback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
             return
         }
+        if (requestCode == REQUEST_DOCUMENT_EXPORT) {
+            completeDocumentExport(resultCode, data?.data)
+            return
+        }
         super.onActivityResult(requestCode, resultCode, data)
     }
-    private inner class NativeBridge {
+    private inner class NativeBridge(private val source: WebView) {
+        @JavascriptInterface
+        fun updateApiVersion(): Int = 1
+
+        @JavascriptInterface
+        fun thermalApiVersion(): Int = 1
+
         @JavascriptInterface
         fun invoke(action: String, payloadJson: String, requestId: String) {
             // WebView JS 接口运行在线程池中；UI 与 GATT 状态统一回到主线程。
             mainHandler.post {
-                if (isDestroyed) return@post
+                if (isDestroyed || source !== webView || webView.url != webPage.url) return@post
                 val payload = try { JSONObject(payloadJson) } catch (_: Exception) { JSONObject() }
                 dispatch(action, payload, requestId)
             }
@@ -307,12 +442,6 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            "sendWifi" -> {
-                val credentials = JSONObject().put("ssid", payload.optString("ssid")).put("password", payload.optString("password"))
-                ble.writeJson(UUID_WIFI, credentials) { error ->
-                    if (error == null) result(requestId, true, JSONObject()) else result(requestId, false, "Wi-Fi \u51ed\u636e\u53d1\u9001\u5931\u8d25\uff0c\u8bf7\u786e\u8ba4\u8bbe\u5907\u914d\u5bf9\u5df2\u52a0\u5bc6\u3002")
-                }
-            }
             "rename" -> {
                 val name = payload.optString("name").trim()
                 val nameError = deviceNameError(name)
@@ -324,12 +453,7 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            "authorizeOTA" -> {
-                val command = JSONObject().put("schemaVersion", 1).put("op", "ota.authorize")
-                ble.writeJson(UUID_CONTROL, command) { error ->
-                    if (error == null) result(requestId, true, JSONObject()) else result(requestId, false, "OTA 授权命令发送失败。")
-                }
-            }
+            "authorizeOTA" -> authorizeOta(requestId)
             "setWifiHotspot" -> {
                 val enabled = payload.opt("enabled") as? Boolean
                 if (enabled == null) result(requestId, false, "热点开关必须是布尔值。")
@@ -341,208 +465,562 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            "uploadFirmware" -> uploadFirmware(payload, requestId)
-            "uploadFirmwareBle" -> uploadFirmwareBle(payload, requestId)
+            "uploadFirmware" -> uploadFirmware(payload, requestId, online = false)
+            "uploadDownloadedFirmware" -> uploadFirmware(payload, requestId, online = true)
+            "cancelUpload" -> cancelUpload(requestId)
+            "updatePageReady", "getUpdateState", "checkUpdates", "downloadUpdate", "deferHtmlUpdate",
+            "applyHtmlUpdate", "installDownloadedApk" -> handleUpdates(action, payload, requestId)
+            "loadAppLogs" -> {
+                val text = synchronized(appLogs) { appLogs.joinToString("\n") }
+                result(requestId, true, JSONObject().put("text", text))
+            }
+            "exportAppLogs" -> exportAppLogs(requestId, payload.opt("text") as? String)
+            "getThermalCapabilities" -> result(requestId, true, JSONObject().put("supported", ble.supportsThermal()))
+            "readThermalHistory" -> readThermalHistory(requestId, payload.opt("output") as? String)
+            "replaceThermalCurves" -> writeThermalCommand(requestId, UUID_CONFIG,
+                ThermalBridgePayloads.curvesCommand(payload.optJSONArray("groups")), "曲线分组或节点格式无效。")
+            "setTemporaryFan" -> writeThermalCommand(requestId, UUID_CONTROL,
+                ThermalBridgePayloads.fanCommand(payload), "临时控制只支持风扇 A/B 的自检、满速或恢复自动。")
+            "copyToClipboard" -> copyToClipboard(requestId, payload.opt("text") as? String)
+            "copyThermalJson" -> copyThermalJson(requestId, payload.opt("text"))
+            "saveThermalJson" -> saveThermalJson(requestId, payload.opt("text"))
+            "loadThermalSchemes" -> loadThermalSchemes(requestId, payload.opt("deviceId") as? String)
+            "saveThermalSchemes" -> saveThermalSchemes(requestId, payload.opt("deviceId") as? String,
+                payload.optJSONArray("schemes"))
+            "loadOutputSetup" -> loadOutputSetup(payload.opt("deviceId") as? String, requestId)
+            "saveOutputSetup" -> saveOutputSetup(payload.opt("deviceId") as? String, payload.optJSONObject("outputs"), requestId)
             else -> result(requestId, false, "不支持的原生操作。")
         }
     }
 
-    private fun uploadFirmware(payload: JSONObject, requestId: String) {
-        val ipv4 = payload.optString("ipv4")
-        val token = payload.optString("token")
-        val endpoint = ble.wifiOtaEndpoint(ipv4)
-        val tokenSafe = token.isNotEmpty() && token.length <= 2048 &&
-            token.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it in "-._~+/=" }
-        if (endpoint == null || !tokenSafe) {
-            result(requestId, false, "设备连接、地址或 OTA 授权无效，请重新授权。")
+    private fun handleUpdates(action: String, payload: JSONObject, requestId: String) {
+        if (payload.optString("pageId") != webPage.id) {
+            result(requestId, false, "页面已刷新，请重试。")
             return
         }
-        runFirmwareUpload(payload, requestId, "局域网 OTA 上传失败，请检查 Wi-Fi、设备地址与授权状态。") { bytes ->
-            val network = findOtaWifiNetwork(ipv4)
-            fun checkEndpoint() {
-                if (ble.wifiOtaEndpoint(ipv4) != endpoint) {
-                    throw UploadFailure("设备连接状态或地址已变化，请重新授权。")
-                }
-            }
-            checkEndpoint()
-            if (endpoint.isAp) {
-                // AP 地址通常相同：同网段只证明可达，必须先确认对端持有 BLE 签发的令牌。
-                if (!verifyApOtaProof(network, ipv4, token)) {
-                    throw UploadFailure("无法验证当前热点属于这台温控器。请加入正确的设备热点后重试，或改用蓝牙升级。")
-                }
-                checkEndpoint()
-            }
-            // 证明和上传使用同一个 Network，不走系统默认网络或代理。
-            val httpConnection = network.openConnection(URL("http://$ipv4/api/v1/ota"), Proxy.NO_PROXY) as HttpURLConnection
-            val response = try {
-                httpConnection.apply {
-                    requestMethod = "POST"
-                    connectTimeout = 8000
-                    readTimeout = 60000
-                    doOutput = true
-                    instanceFollowRedirects = false
-                    setRequestProperty("Content-Type", "application/octet-stream")
-                    setRequestProperty("Authorization", "Bearer $token")
-                    setFixedLengthStreamingMode(bytes.size)
-                }
-                httpConnection.outputStream.use { output ->
-                    var offset = 0
-                    while (offset < bytes.size) {
-                        val count = minOf(16 * 1024, bytes.size - offset)
-                        output.write(bytes, offset, count)
-                        offset += count
-                        emitEvent("otaProgress", JSONObject().put("state", "uploading").put("progressPercent", offset * 100.0 / bytes.size))
+        val page = webPage.artifact
+        val firmware = ble.currentFirmwareVersion()
+        when (action) {
+            "updatePageReady" -> {
+                pageReady = true
+                webFallback?.let(mainHandler::removeCallbacks)
+                webFallback = null
+                webTrial?.let { trial ->
+                    if (!onlineUpdates.acceptTrial(trial)) {
+                        onlineUpdates.rejectTrial(trial)
+                        webTrial = null
+                        openLocalPage(onlineUpdates.activeWeb())
+                        result(requestId, false, "HTML 页面无法启用，已恢复上一版本。")
+                        return
                     }
                 }
-                val code = httpConnection.responseCode
-                val body = (if (code in 200..299) httpConnection.inputStream else httpConnection.errorStream)
-                    ?.use { stream ->
-                        val out = ByteArrayOutputStream()
-                        val buffer = ByteArray(1024)
-                        while (out.size() < 8192) {
-                            val count = stream.read(buffer, 0, minOf(buffer.size, 8192 - out.size()))
-                            if (count < 0) break
-                            out.write(buffer, 0, count)
-                        }
-                        out.toByteArray()
-                    } ?: ByteArray(0)
-                if (code == 401 || code == 403) throw UploadFailure("OTA_AUTH_REQUIRED")
-                if (code !in 200..299) throw UploadFailure(otaErrorMessage(code))
-                try { JSONObject(String(body, StandardCharsets.UTF_8)) } catch (_: Exception) { JSONObject() }
-            } finally {
-                httpConnection.disconnect()
+                webTrial = null
+                checkUpdates(requestId, page, firmware)
             }
-            emitEvent("otaProgress", JSONObject().put("state", response.optString("state", "uploaded"))
-                .put("progressPercent", response.optDouble("progressPercent", 100.0)))
-            finishFirmwareUpload(requestId, true, JSONObject().put("message", "固件已上传，设备正在校验并切换版本。"))
-        }
-    }
-
-    private fun uploadFirmwareBle(payload: JSONObject, requestId: String) {
-        val connection = ble.bleOtaLink()
-        if (connection == null) {
-            result(requestId, false, "请先配对并连接支持蓝牙 OTA 的设备。")
-            return
-        }
-        runFirmwareUpload(payload, requestId, "蓝牙 OTA 上传失败，请检查设备连接后重试。") { image ->
-            mainHandler.post {
-                ble.uploadOta(connection, image, { state, acknowledged ->
-                    emitEvent("otaProgress", JSONObject()
-                        .put("transport", "ble")
-                        .put("state", state)
-                        .put("progressPercent", acknowledged * 100.0 / image.size)
-                        .put("bytesSent", acknowledged)
-                        .put("totalBytes", image.size))
-                }) { error ->
-                    if (error != null) finishFirmwareUpload(requestId, false, error)
-                    else finishFirmwareUpload(requestId, true, JSONObject().put("message", "设备已校验固件并切换启动分区，即将重启。请重新连接核对版本。"))
+            "checkUpdates" -> checkUpdates(requestId, page, firmware)
+            "getUpdateState" -> result(requestId, true, onlineUpdates.snapshot(page, firmware))
+            "downloadUpdate" -> {
+                val kind = payload.optString("kind")
+                val revision = payload.optInt("revision", -1)
+                val version = payload.optString("version")
+                if (kind !in setOf("apk", "html", "firmware") || revision < 0 || version.isBlank()) {
+                    result(requestId, false, "更新版本信息无效，请重新检查。")
+                    return
+                }
+                runUpdateTask(requestId, "正在下载更新…") {
+                    val asset = onlineUpdates.download(kind, revision, version, page, firmware) { percent ->
+                        emitEvent("updateProgress", JSONObject().put("kind", kind).put("percent", percent))
+                    }
+                    emitEvent("updateDownloaded", JSONObject()
+                        .put("kind", asset.kind)
+                        .put("version", asset.version)
+                        .put("revision", asset.revision)
+                        .put("sha256", asset.hash))
+                    onlineUpdates.snapshot(page, firmware).put("downloadedKind", asset.kind)
                 }
             }
+            "deferHtmlUpdate" -> {
+                deferredWeb = onlineUpdates.pendingWeb(page)
+                if (deferredWeb == null) result(requestId, false, "没有可应用的 HTML 更新。")
+                else result(requestId, true, JSONObject().put("pending", true).put("applyOn", "next-foreground"))
+            }
+            "applyHtmlUpdate" -> {
+                val pending = onlineUpdates.pendingWeb(page)
+                when {
+                    !canRefreshPage() -> result(requestId, false, "请等待当前任务结束后再刷新。")
+                    pending == null -> result(requestId, false, "没有可应用的 HTML 更新。")
+                    else -> {
+                        result(requestId, true, JSONObject().put("restarting", true))
+                        mainHandler.post { if (!isFinishing && !isDestroyed && canRefreshPage()) refreshWeb(pending) }
+                    }
+                }
+            }
+            "installDownloadedApk" -> installDownloadedApk(requestId)
         }
     }
 
-    private fun runFirmwareUpload(payload: JSONObject, requestId: String, fallbackError: String, upload: (ByteArray) -> Unit) {
+    private fun checkUpdates(requestId: String, page: OnlineUpdates.Artifact?, firmware: String?) {
+        runUpdateTask(requestId, "正在检查更新…") {
+            val snapshot = onlineUpdates.check(page, firmware)
+            if (listOf("apk", "html", "firmware").any { kind ->
+                    snapshot.optJSONObject(kind)?.optBoolean("compatible") == true
+                }) {
+                emitEvent("updateAvailable", JSONObject().put("state", snapshot))
+            }
+            snapshot
+        }
+    }
+
+    private fun runUpdateTask(requestId: String, label: String, task: () -> JSONObject) {
+        if (updateBusy || firmwareUploadActive) {
+            result(requestId, false, "已有更新或固件上传任务正在进行。")
+            return
+        }
+        updateBusy = true
+        updateExecutor.execute {
+            val outcome = runCatching(task)
+            mainHandler.post {
+                updateBusy = false
+                if (isDestroyed) return@post
+                outcome.onSuccess { result(requestId, true, it) }
+                    .onFailure { error ->
+                        val message = when (error) {
+                            is UpdateFailure -> error.message ?: "更新任务失败。"
+                            is IOException -> "无法读取服务器或本地更新文件，请检查网络及手机存储后重试。"
+                            else -> "无法验证更新数据，请查看应用日志。"
+                        }
+                        appendAppLog("[更新] $label${error.javaClass.simpleName}。")
+                        result(requestId, false, message)
+                    }
+            }
+        }
+    }
+
+    private fun installDownloadedApk(requestId: String) {
+        if (updateBusy || firmwareUploadActive) {
+            result(requestId, false, "已有更新或固件上传任务正在进行。")
+            return
+        }
+        updateBusy = true
+        updateExecutor.execute {
+            val outcome = runCatching { onlineUpdates.cachedApk() }
+            mainHandler.post {
+                updateBusy = false
+                if (isDestroyed || isFinishing) return@post
+                outcome.onFailure {
+                    result(requestId, false, (it as? UpdateFailure)?.message ?: "APK 校验失败，请重新下载。")
+                }
+                    .onSuccess { file ->
+                        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+                            val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName"))
+                            try {
+                                startActivity(intent)
+                                result(requestId, true, JSONObject().put("permissionRequired", true))
+                            } catch (_: ActivityNotFoundException) {
+                                result(requestId, false, "系统未提供安装未知应用设置页面。")
+                            } catch (_: SecurityException) {
+                                result(requestId, false, "此设备的系统策略不允许安装未知应用。")
+                            }
+                            return@onSuccess
+                        }
+                        val uri = Uri.Builder().scheme("content").authority("$packageName.updates")
+                            .appendPath(file.name).build()
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(uri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            clipData = ClipData.newUri(contentResolver, "APK 更新", uri)
+                        }
+                        try {
+                            startActivity(intent)
+                            result(requestId, true, JSONObject().put("permissionRequired", false))
+                        } catch (_: ActivityNotFoundException) {
+                            result(requestId, false, "系统 APK 安装器不可用。")
+                        } catch (_: SecurityException) {
+                            result(requestId, false, "系统拒绝启动 APK 安装。")
+                        }
+                    }
+            }
+        }
+    }
+
+    private fun loadOutputSetup(deviceId: String?, requestId: String) {
+        if (deviceId.isNullOrBlank()) {
+            result(requestId, false, "缺少设备 ID，无法读取输出设置。")
+            return
+        }
+        val saved = try { JSONObject(outputSetupPreferences.getString(deviceId, "{}") ?: "{}") }
+        catch (_: JSONException) { JSONObject() }
+        val outputs = JSONObject()
+        for (id in OUTPUT_SETUP_IDS) {
+            val fingerprint = saved.opt(id) as? String ?: continue
+            outputs.put(id, fingerprint)
+        }
+        result(requestId, true, JSONObject().put("outputs", outputs))
+    }
+
+    private fun saveOutputSetup(deviceId: String?, outputs: JSONObject?, requestId: String) {
+        if (deviceId.isNullOrBlank()) {
+            result(requestId, false, "缺少设备 ID，无法保存输出设置。")
+            return
+        }
+        if (outputs == null || outputs.keys().asSequence().any { it !in OUTPUT_SETUP_IDS || outputs.opt(it) !is String }) {
+            result(requestId, false, "输出设置只接受 fan_a、fan_b、pump 的接线指纹字符串。")
+            return
+        }
+        // 一次保存该设备的整份指纹快照，空对象表示当前没有已设置的接口。
+        outputSetupPreferences.edit().putString(deviceId, outputs.toString()).apply()
+        result(requestId, true, JSONObject())
+    }
+
+    private fun appendAppLog(message: String) {
+        synchronized(appLogs) {
+            if (appLogs.size == APP_LOG_LIMIT) appLogs.removeFirst()
+            appLogs.addLast("${Instant.now()} $message")
+        }
+        if (::webView.isInitialized) emitEvent("appLogsChanged", JSONObject())
+    }
+
+    private fun readThermalHistory(requestId: String, output: String?) {
+        val frame = ThermalBridgePayloads.historyRequest(output)
+        when {
+            frame == null -> result(requestId, false, "请选择风扇 A、风扇 B 或水泵。")
+            !ble.supportsThermal() -> result(requestId, false, THERMAL_UNAVAILABLE)
+            else -> ble.readJson(UUID_THERMAL_HISTORY, frame) { history, error ->
+                if (error != null) result(requestId, false, error)
+                else result(requestId, true, history)
+            }
+        }
+    }
+
+    private fun writeThermalCommand(requestId: String, uuid: UUID, command: JSONObject?, invalidMessage: String) {
+        when {
+            command == null -> result(requestId, false, invalidMessage)
+            !ble.supportsThermal() -> result(requestId, false, THERMAL_UNAVAILABLE)
+            firmwareUploadActive -> result(requestId, false, "固件升级中，暂不能写入曲线或临时控制风扇。")
+            else -> ble.writeJson(uuid, command) { error ->
+                if (error == null) result(requestId, true, JSONObject())
+                else result(requestId, false, error)
+            }
+        }
+    }
+
+    private fun loadThermalSchemes(requestId: String, deviceId: String?) {
+        runThermalSchemeTask(requestId, deviceId) { key ->
+            val saved = thermalSchemePreferences.getString(key, "[]") ?: "[]"
+            require(saved.length <= ThermalBridgePayloads.SCHEMES_MAX_BYTES)
+            val schemes = JSONArray(saved)
+            require(ThermalBridgePayloads.encodeSchemes(schemes) != null)
+            JSONObject().put("schemes", schemes)
+        }
+    }
+
+    private fun saveThermalSchemes(requestId: String, deviceId: String?, schemes: JSONArray?) {
+        val encoded = ThermalBridgePayloads.encodeSchemes(schemes)
+        if (encoded == null) {
+            result(requestId, false, "最多保存 8 套有效的曲线方案，名称不能留空或超过 ${ThermalBridgePayloads.SCHEME_NAME_MAX_CHARS} 字符。")
+            return
+        }
+        runThermalSchemeTask(requestId, deviceId) { key ->
+            check(thermalSchemePreferences.edit().putString(key, encoded).commit())
+            JSONObject()
+        }
+    }
+
+    private fun runThermalSchemeTask(requestId: String, deviceId: String?, task: (String) -> JSONObject) {
+        if (deviceId == null || deviceId != ble.connectedDeviceId()) {
+            result(requestId, false, "本地方案只能用于当前已连接的设备。")
+            return
+        }
+        val page = webPage
+        // 串行读写，保存结果在真正写入手机后才返回。切换设备后不把旧方案交给新设备页面。
+        thermalSchemeExecutor.execute {
+            val outcome = runCatching { task(deviceId) }
+            mainHandler.post {
+                if (isDestroyed || page !== webPage) return@post
+                if (deviceId != ble.connectedDeviceId()) result(requestId, false, "设备连接已变化，请重试。")
+                else outcome.onSuccess { result(requestId, true, it) }
+                    .onFailure { result(requestId, false, "无法读取或保存本地温控方案。") }
+            }
+        }
+    }
+
+    // 通用剪贴板写入（设置页复制热点凭据）。WebView 在 file:// 或不安全上下文里
+    // navigator.clipboard 常不可用，所以复制以这里为主路径，网页侧仅在原生不可用时回退。
+    private fun copyToClipboard(requestId: String, text: String?) {
+        val value = text?.takeIf { it.isNotBlank() }
+        if (value == null) {
+            result(requestId, false, "没有可复制的内容。")
+            return
+        }
+        if (value.length > CLIPBOARD_MAX_CHARS) {
+            result(requestId, false, "内容过长，无法复制。")
+            return
+        }
+        try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("温控器", value))
+            result(requestId, true, JSONObject())
+        } catch (_: Exception) {
+            result(requestId, false, "无法写入剪贴板，请长按选择文本手动复制。")
+        }
+    }
+
+    private fun copyThermalJson(requestId: String, value: Any?) {
+        val text = ThermalBridgePayloads.exportText(value)
+        if (text == null) {
+            result(requestId, false, THERMAL_EXPORT_INVALID)
+            return
+        }
+        try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("温控 JSON", text))
+            result(requestId, true, JSONObject())
+        } catch (_: Exception) {
+            result(requestId, false, "无法复制温控 JSON，请尝试保存文件。")
+        }
+    }
+
+    private fun saveThermalJson(requestId: String, value: Any?) {
+        val text = ThermalBridgePayloads.exportText(value)
+        if (text == null) result(requestId, false, THERMAL_EXPORT_INVALID)
+        else exportDocument(DocumentExport(requestId, text, label = "温控 JSON"),
+            "application/json", "thermo-control-thermal-${Instant.now().epochSecond}.json")
+    }
+
+    private fun exportAppLogs(requestId: String, text: String?) {
+        if (text.isNullOrBlank() || text.length > APP_LOG_EXPORT_MAX_CHARS) {
+            result(requestId, false, "没有可导出的日志，或日志内容过长。")
+            return
+        }
+        exportDocument(DocumentExport(requestId, text, label = "日志"),
+            "text/plain", "thermo-control-${Instant.now().epochSecond}.txt")
+    }
+
+    private fun exportDocument(export: DocumentExport, mimeType: String, fileName: String) {
+        if (pendingDocumentExport != null || fileChooserCallback != null) {
+            result(export.requestId, false, "已有文件选择或保存任务正在进行。")
+            return
+        }
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mimeType
+            putExtra(Intent.EXTRA_TITLE, fileName)
+        }
+        pendingDocumentExport = export
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_DOCUMENT_EXPORT)
+        } catch (_: ActivityNotFoundException) {
+            pendingDocumentExport = null
+            result(export.requestId, false, "系统文件保存界面不可用。")
+        } catch (_: SecurityException) {
+            pendingDocumentExport = null
+            result(export.requestId, false, "系统拒绝打开文件保存界面。")
+        }
+    }
+
+    private fun completeDocumentExport(resultCode: Int, uri: Uri?) {
+        val export = pendingDocumentExport ?: return
+        if (resultCode != RESULT_OK || uri?.scheme != "content") {
+            pendingDocumentExport = null
+            if (resultCode == RESULT_CANCELED) result(export.requestId, true, JSONObject().put("cancelled", true))
+            else result(export.requestId, false, "系统未返回可保存${export.label}的位置。")
+            return
+        }
+        ioExecutor.execute {
+            val errorMessage = try {
+                val stream = contentResolver.openOutputStream(uri, "wt") ?: throw IOException()
+                stream.use { it.write(export.text.toByteArray(StandardCharsets.UTF_8)) }
+                null
+            } catch (error: Exception) {
+                appendAppLog("${export.label}导出失败（${error.javaClass.simpleName}）。")
+                "${export.label}保存失败，请选择其他保存位置。"
+            }
+            mainHandler.post {
+                pendingDocumentExport = null
+                if (errorMessage == null) result(export.requestId, true, JSONObject().put("cancelled", false))
+                else result(export.requestId, false, errorMessage)
+            }
+        }
+    }
+
+    private fun authorizeOta(requestId: String) {
+        if (firmwareUploadActive) {
+            appendAppLog("[Wi-Fi OTA] 已有上传任务，本次授权申请未发送。")
+            result(requestId, false, "已有固件升级正在进行。")
+            return
+        }
+        val endpoint = ble.wifiOtaEndpoint()
+        if (endpoint == null) {
+            appendAppLog("[Wi-Fi OTA] 授权前未取得已配对设备的可用热点状态。")
+            result(requestId, false, "请先连接蓝牙并开启设备热点，再申请 Wi-Fi OTA 授权。")
+            return
+        }
+        val previousToken = ble.currentOtaToken()
+        appendAppLog("[Wi-Fi OTA] 通过蓝牙申请上传授权。")
+        val command = JSONObject().put("schemaVersion", 1).put("op", "ota.authorize")
+        ble.writeJson(UUID_CONTROL, command) { writeError ->
+            if (writeError != null) {
+                appendAppLog("[Wi-Fi OTA] GATT 授权命令写入失败。")
+                result(requestId, false, writeError)
+                return@writeJson
+            }
+            appendAppLog("[Wi-Fi OTA] GATT 已确认授权命令，正在回读状态。")
+            // 主动读取授权后的 STATUS，避免使用上次轮询留下的令牌和热点状态。
+            ble.readJson(UUID_STATUS) { status, readError ->
+                if (readError != null || status == null) {
+                    appendAppLog("[Wi-Fi OTA] GATT 授权命令已确认，状态回读失败。")
+                    result(requestId, false, readError ?: "读取设备 OTA 授权状态失败。")
+                    return@readJson
+                }
+                ble.publishStatus(status)
+                val token = ble.currentOtaToken()
+                if (ble.wifiOtaEndpoint() != endpoint || !validOtaToken(token) || token == previousToken) {
+                    appendAppLog("[Wi-Fi OTA] 状态回读未确认当前热点的新授权。")
+                    result(requestId, false, "设备未确认本次热点 OTA 授权，请检查热点与蓝牙连接。")
+                    return@readJson
+                }
+                appendAppLog("[Wi-Fi OTA] 已确认新授权。")
+                result(requestId, true, JSONObject())
+            }
+        }
+    }
+
+    /**
+     * 停止正在进行的固件传输（Wi-Fi 热点上传与蓝牙直传共用这一个动作）。
+     *
+     * 幂等且线程安全：整个方法在主线程（dispatch）执行，只写 [uploadCancelRequested] 这类 @Volatile 标志，
+     * 上传线程只读这些标志；重复点击沿用同一结果，不会重复触碰连接。
+     *
+     * 刷写阶段保护：字节一旦全部发完（[uploadFlushPhase]），设备已在校验并切换启动分区，
+     * 此时中止会打断切槽，必须拒绝，且不得断开连接或打断上传循环。
+     */
+    private fun cancelUpload(requestId: String) {
+        if (!firmwareUploadActive) {
+            result(requestId, false, "当前没有进行中的传输。")
+            return
+        }
+        if (uploadFlushPhase) {
+            appendAppLog("[OTA] 已进入刷写阶段，拒绝中止请求。")
+            result(requestId, false, "设备正在刷写，不能中断。")
+            return
+        }
+        if (uploadCancelRequested) {
+            result(requestId, true, JSONObject().put("cancelled", true).put("message", "已请求停止传输。"))
+            return
+        }
+        uploadCancelRequested = true
+        appendAppLog("[OTA] 收到中止请求，正在停止传输。")
+        // Wi-Fi：先关掉上传 socket，让阻塞中的写循环立即退出；循环本身也会在每片前检查中止标志。
+        // 客户端断开即中止，固件侧据此丢弃半写入槽。
+        wifiUpload?.abort()
+        // 蓝牙：停发剩余分片，并由 BleOtaTransfer 按 protocol/README.md 回 `0x04` 中止帧。
+        // 说明：当前 Android 壳的 dispatch 里没有 BLE 固件直传入口（BleOtaTransfer 尚未接线），
+        // 因此这一分支暂不可达，仅保留协议完整性；接入时需要把实例写进 bleUpload。
+        bleUpload?.cancel()
+        result(requestId, true, JSONObject().put("cancelled", true).put("message", "已请求停止传输，可重新发起升级。"))
+    }
+
+    private fun uploadFirmware(payload: JSONObject, requestId: String, online: Boolean) {
         if (firmwareUploadActive) {
             result(requestId, false, "已有固件升级正在进行。")
             return
         }
-        val fileName = payload.opt("fileName") as? String
-        if (fileName?.endsWith(".bin", ignoreCase = true) != true) {
-            result(requestId, false, "请选择 .bin 固件镜像。")
+        val ipv4 = payload.optString("ipv4")
+        val token = payload.optString("token")
+        val endpoint = ble.wifiOtaEndpoint()
+        if (endpoint?.ipv4 != ipv4 || !validOtaToken(token) || ble.currentOtaToken() != token) {
+            appendAppLog("[Wi-Fi OTA] 上传请求与当前设备热点或授权状态不符。")
+            result(requestId, false, "设备热点或 OTA 授权已变化，请重新授权。")
             return
         }
-        val encoded = payload.opt("base64") as? String
-        if (encoded == null || encoded.isEmpty() || encoded.length > OTA_BASE64_MAX_CHARS) {
-            result(requestId, false, OTA_IMAGE_LENGTH_ERROR)
+        if (online && payload.optString("pageId") != webPage.id) {
+            result(requestId, false, "页面已刷新，请重试。")
             return
         }
+        val firmware = ble.currentFirmwareVersion()
+        val encoded = if (online) null else {
+            val fileName = payload.opt("fileName") as? String
+            if (fileName?.endsWith(".bin", ignoreCase = true) != true) {
+                result(requestId, false, "请选择 .bin 固件镜像。")
+                return
+            }
+            val base64 = payload.opt("base64") as? String
+            if (base64.isNullOrEmpty() || base64.length > OTA_BASE64_MAX_CHARS) {
+                result(requestId, false, OTA_IMAGE_LENGTH_ERROR)
+                return
+            }
+            base64
+        }
+        if (online && (firmware == null || updateBusy || payload.optInt("revision", -1) != 0)) {
+            result(requestId, false, "请先读取当前设备固件版本，并等待下载完成。")
+            return
+        }
+        val password = ble.currentHotspotPassword()
         firmwareUploadActive = true
+        // 新会话从头开始：清掉上一次的中止与刷写阶段标志。
+        uploadCancelRequested = false
+        uploadFlushPhase = false
         ioExecutor.execute {
             try {
-                val image = try { Base64.getDecoder().decode(encoded) }
-                catch (_: IllegalArgumentException) { throw UploadFailure("固件的 Base64 编码无效。") }
-                if (image.size !in 1..OTA_IMAGE_MAX_BYTES) throw UploadFailure(OTA_IMAGE_LENGTH_ERROR)
-                upload(image)
-            } catch (failure: UploadFailure) {
-                finishFirmwareUpload(requestId, false, failure.message ?: fallbackError)
-            } catch (_: Exception) {
-                finishFirmwareUpload(requestId, false, fallbackError)
+                val image = if (online) {
+                    onlineUpdates.firmwareImage(payload.optString("version"), 0, requireNotNull(firmware))
+                } else {
+                    try { Base64.getDecoder().decode(requireNotNull(encoded)) }
+                    catch (_: IllegalArgumentException) { throw WifiOtaFailure("固件的 Base64 编码无效。") }
+                }
+                if (image.size !in 1..OTA_IMAGE_MAX_BYTES) throw WifiOtaFailure(OTA_IMAGE_LENGTH_ERROR)
+                if (image[0] != 0xE9.toByte()) throw WifiOtaFailure("请选择 ESP32-C3 的 OTA 应用镜像 .bin 文件。")
+                appendAppLog("[Wi-Fi OTA] 固件已载入，正在查找设备热点网络。")
+                val manager = getSystemService(ConnectivityManager::class.java)
+                    ?: throw WifiOtaFailure("Android 网络服务不可用。")
+                val uploader = WifiOtaClient(manager) { appendAppLog("[Wi-Fi OTA] $it") }
+                wifiUpload = uploader
+                uploader.upload(ipv4, token, password, image, checkTarget = {
+                    // 中止请求在建立连接前也要尽快生效。
+                    if (uploadCancelRequested) throw WifiOtaFailure("固件传输已取消。")
+                    if (ble.wifiOtaEndpoint() != endpoint || ble.currentOtaToken() != token) {
+                        throw WifiOtaFailure("蓝牙授权或设备热点已变化，请重新连接并授权。")
+                    }
+                }, shouldCancel = { uploadCancelRequested }, transferComplete = { uploadFlushPhase = true }) { sent ->
+                    emitEvent("otaProgress", JSONObject().put("state", "uploading")
+                        .put("progressPercent", sent * 100.0 / image.size))
+                }
+                emitEvent("otaProgress", JSONObject().put("state", "uploaded").put("progressPercent", 100))
+                finishFirmwareUpload(requestId, true, JSONObject().put("message", "设备已校验并写入固件，即将重启。请重新连接核对版本。"))
+            } catch (error: UpdateFailure) {
+                finishFirmwareUpload(requestId, false, cancelledMessage() ?: error.message ?: "在线固件校验失败，请重新下载。")
+            } catch (error: WifiOtaFailure) {
+                finishFirmwareUpload(requestId, false, cancelledMessage() ?: error.message ?: "热点 OTA 失败，请查看应用日志。")
+            } catch (error: Exception) {
+                if (error is InterruptedException) Thread.currentThread().interrupt()
+                appendAppLog("[Wi-Fi OTA] 上传任务中断（${error.javaClass.simpleName}）。")
+                finishFirmwareUpload(requestId, false, cancelledMessage() ?: "热点 OTA 任务中断，请查看应用日志。")
             }
         }
     }
+
+    /**
+     * 中止请求优先于底层异常文本：socket 被主动断开与写循环主动退出都会走到这里，
+     * 统一让上传回执以"已取消"错误返回，而不是模糊的连接中断。
+     */
+    private fun cancelledMessage(): String? =
+        if (uploadCancelRequested) "固件传输已取消。" else null
 
     private fun finishFirmwareUpload(requestId: String, ok: Boolean, response: Any) {
         mainHandler.post {
             firmwareUploadActive = false
+            // 会话结束（含被中止）：清掉标志并释放上传器，下一次上传从头开始。
+            uploadCancelRequested = false
+            uploadFlushPhase = false
+            wifiUpload = null
             result(requestId, ok, response)
         }
     }
 
-    private fun verifyApOtaProof(network: Network, ipv4: String, token: String): Boolean {
-        val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }.toLowerHex()
-        val expected = MessageDigest.getInstance("SHA-256")
-            .digest("thermo-ap-ota-v1:$nonce:$token".toByteArray(StandardCharsets.UTF_8))
-            .toLowerHex().toByteArray(StandardCharsets.US_ASCII)
-        return try {
-            val url = URL("http://$ipv4/api/v1/ota/proof?nonce=$nonce")
-            val connection = network.openConnection(url, Proxy.NO_PROXY) as HttpURLConnection
-            try {
-                connection.requestMethod = "GET"
-                connection.instanceFollowRedirects = false
-                connection.useCaches = false
-                connection.connectTimeout = OTA_PROOF_TIMEOUT_MS
-                connection.readTimeout = OTA_PROOF_TIMEOUT_MS
-                if (connection.responseCode != HttpURLConnection.HTTP_OK) return false
-                val proof = connection.getHeaderField("X-Thermo-Proof") ?: return false
-                MessageDigest.isEqual(expected, proof.toByteArray(StandardCharsets.US_ASCII))
-            } finally {
-                connection.disconnect()
-            }
-        } catch (_: IOException) {
-            false
-        } catch (_: SecurityException) {
-            false
-        }
-    }
-
-    private fun ByteArray.toLowerHex(): String = buildString(size * 2) {
-        for (byte in this@toLowerHex) {
-            val value = byte.toInt() and 0xff
-            append(LOWER_HEX[value ushr 4])
-            append(LOWER_HEX[value and 0x0f])
-        }
-    }
-
-    private fun findOtaWifiNetwork(ipv4: String): Network {
-        val target = ipv4.split('.').map { it.toInt().toByte() }.toByteArray() // 调用方已校验 IPv4。
-        val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        // 上传前只取一次已连接网络的快照，不要求 Wi-Fi 有外网或是系统默认网络。
-        @Suppress("DEPRECATION")
-        val matching = manager.allNetworks.filter { network ->
-            val capabilities = manager.getNetworkCapabilities(network) ?: return@filter false
-            if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@filter false
-            manager.getLinkProperties(network)?.linkAddresses?.any { link ->
-                val local = link.address as? Inet4Address ?: return@any false
-                matchesOtaSubnet(local.address, link.prefixLength, target)
-            } == true
-        }
-        return when (matching.size) {
-            0 -> throw UploadFailure("手机与设备不在同一 Wi-Fi 网段，请连接到设备所在网络。")
-            1 -> matching.first()
-            else -> throw UploadFailure("多个 Wi-Fi 网络匹配设备地址，请只保留设备所在的 Wi-Fi 后重试。")
-        }
-    }
-
-    private fun matchesOtaSubnet(local: ByteArray, prefix: Int, target: ByteArray): Boolean {
-        if (prefix !in 1..32 || local.contentEquals(target)) return false
-        val fullBytes = prefix / 8
-        val remainder = prefix % 8
-        for (index in 0 until fullBytes) if (local[index] != target[index]) return false
-        if (remainder == 0) return true
-        val mask = 0xff shl (8 - remainder)
-        return (local[fullBytes].toInt() and 0xff and mask) == (target[fullBytes].toInt() and 0xff and mask)
-    }
+    private fun validOtaToken(token: String?): Boolean = token != null && token.length == 32 &&
+        token.all { it in '0'..'9' || it in 'a'..'f' }
 
     private fun validIPv4(value: String): Boolean {
         val parts = value.split('.')
@@ -558,20 +1036,9 @@ class MainActivity : Activity() {
         else -> null
     }
 
-    /** OTA 状态码提示见 protocol/README.md 的状态码表；401/403 由调用方转成重新授权。 */
-    private fun otaErrorMessage(code: Int): String = when (code) {
-        400 -> "设备拒绝固件：镜像为空、非 ESP-IDF app 镜像或校验失败（HTTP 400）。"
-        404 -> "设备未提供 OTA 接口 /api/v1/ota（HTTP 404），请确认设备固件版本。"
-        405 -> "设备拒绝 POST 方法（HTTP 405）。"
-        409 -> "设备正在接收固件，请稍后重试（HTTP 409）。"
-        413 -> "固件镜像超过 1,966,080 字节，设备拒绝接收（HTTP 413）。"
-        500 -> "设备写入或切换启动分区失败，启动分区未改变（HTTP 500）。"
-        else -> "设备拒绝固件上传（HTTP $code）。"
-    }
+    private data class DocumentExport(val requestId: String, val text: String, val label: String)
 
-    private class UploadFailure(message: String) : Exception(message)
-
-    private data class WifiOtaEndpoint(val connection: BluetoothGatt, val isAp: Boolean)
+    private data class WifiOtaEndpoint(val connection: BluetoothGatt, val ipv4: String)
 
     private fun result(id: String, ok: Boolean, value: Any?) {
         val valueJson = when (value) {
@@ -611,23 +1078,43 @@ class MainActivity : Activity() {
         private var transactionActive = false
         @Volatile private var latestStatus: JSONObject? = null
 
-        private var attMtu = BleOtaTransfer.DEFAULT_ATT_MTU
-        private var waitingForMtu = false
-        private val mtuFallback = Runnable { if (waitingForMtu) gatt?.let(::discoverServices) }
+        private val bondTimeout = Runnable {
+            val device = pendingBondDevice ?: return@Runnable
+            try {
+                // 广播遗漏或迟到时，以系统实际配对状态为准，不让本次请求无限挂起。
+                if (device.bondState == BluetoothDevice.BOND_BONDED) openGatt(device)
+                else failConnect("蓝牙配对超时，请确认手机上的配对提示后重试。")
+            } catch (_: SecurityException) { failConnect("蓝牙连接权限未授予。") }
+        }
+        private val gattConnectTimeout = Runnable {
+            if (connectCallback != null) {
+                val stage = if (chars.isEmpty()) "蓝牙连接或服务发现" else "读取加密配置快照"
+                failConnect("${stage}超时，请重新连接。")
+            }
+        }
 
-        fun wifiOtaEndpoint(ipv4: String): WifiOtaEndpoint? {
-            if (!validIPv4(ipv4)) return null
+        fun wifiOtaEndpoint(): WifiOtaEndpoint? {
             val connection = gatt ?: return null
             val wifi = latestStatus?.optJSONObject("wifi") ?: return null
-            val isSta = wifi.opt("connected") == true && wifi.optString("ipv4") == ipv4
-            val isAp = wifi.opt("apActive") == true && wifi.optString("apIpv4") == ipv4
-            if ((!isSta && !isAp) || gatt !== connection || !isBonded(connection)) return null
-            return WifiOtaEndpoint(connection, isAp)
+            if (wifi.opt("enabled") != true || wifi.opt("apActive") != true ||
+                (!wifi.isNull("error") && wifi.optString("error").isNotEmpty())) return null
+            val ipv4 = wifi.optString("apIpv4")
+            if (!validIPv4(ipv4) || gatt !== connection || !isBonded(connection)) return null
+            return WifiOtaEndpoint(connection, ipv4)
         }
 
-        fun bleOtaLink(): BluetoothGatt? = gatt?.takeIf {
-            connectCallback == null && chars.containsKey(UUID_OTA) && isBonded(it)
+        fun connectedDeviceId(): String? {
+            val connection = gatt ?: return null
+            return if (connectCallback == null && isBonded(connection)) connection.device.address else null
         }
+
+        fun supportsThermal(): Boolean = connectedDeviceId() != null && chars.containsKey(UUID_THERMAL_HISTORY)
+
+        fun currentFirmwareVersion(): String? = latestStatus?.opt("firmwareVersion") as? String
+
+        fun currentOtaToken(): String? = latestStatus?.optJSONObject("ota")?.opt("uploadToken") as? String
+
+        fun currentHotspotPassword(): String? = latestStatus?.optJSONObject("wifi")?.opt("password") as? String
 
         fun startScan(): String? {
             val btAdapter = adapter ?: return "此设备没有蓝牙适配器。"
@@ -669,45 +1156,55 @@ class MainActivity : Activity() {
             stopScan()
             pendingConnect = completion
             try {
-                when (device.bondState) {
-                    BluetoothDevice.BOND_BONDED -> openGatt(device)
-                    BluetoothDevice.BOND_BONDING -> pendingBondDevice = device
-                    else -> {
-                        pendingBondDevice = device
-                        if (!device.createBond()) failConnect("无法启动系统蓝牙配对，请重试。")
+                val state = device.bondState
+                if (state == BluetoothDevice.BOND_BONDED) {
+                    openGatt(device)
+                } else {
+                    pendingBondDevice = device
+                    mainHandler.postDelayed(bondTimeout, BOND_TIMEOUT_MS)
+                    if (state != BluetoothDevice.BOND_BONDING && !device.createBond()) {
+                        failConnect("无法启动系统蓝牙配对，请重试。")
                     }
                 }
             } catch (_: SecurityException) { failConnect("蓝牙连接权限未授予。") }
         }
 
         fun onBondStateChanged(device: BluetoothDevice, bondState: Int) {
-            if (pendingBondDevice?.address != device.address) return
-            when (bondState) {
-                BluetoothDevice.BOND_BONDED -> { pendingBondDevice = null; openGatt(device) }
-                BluetoothDevice.BOND_NONE -> failConnect("蓝牙配对未完成，GATT 操作已取消。")
-            }
+            val target = pendingBondDevice?.takeIf { it.address == device.address } ?: return
+            try {
+                // 只推进当前目标，并核对系统实际状态，忽略已经过时的广播。
+                if (target.bondState != bondState) return
+                when (bondState) {
+                    BluetoothDevice.BOND_BONDED -> openGatt(target)
+                    BluetoothDevice.BOND_NONE -> failConnect("蓝牙配对未完成，GATT 操作已取消。")
+                }
+            } catch (_: SecurityException) { failConnect("蓝牙连接权限未授予。") }
+        }
+
+        private fun takePendingConnect(): ((String?) -> Unit)? {
+            mainHandler.removeCallbacks(bondTimeout)
+            pendingBondDevice = null
+            return pendingConnect.also { pendingConnect = null }
         }
 
         private fun openGatt(device: BluetoothDevice) {
-            pendingBondDevice = null
             try {
                 if (device.bondState != BluetoothDevice.BOND_BONDED) { failConnect("设备尚未完成配对，已阻止 GATT 操作。"); return }
                 closeGatt("蓝牙连接已切换。")
-                connectCallback = pendingConnect
-                pendingConnect = null
+                connectCallback = takePendingConnect()
                 gatt = device.connectGatt(this@MainActivity, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
                 if (gatt == null) failConnect("无法建立蓝牙连接。")
+                else mainHandler.postDelayed(gattConnectTimeout, GATT_CONNECT_TIMEOUT_MS)
             } catch (_: SecurityException) { failConnect("蓝牙连接权限未授予。") }
         }
 
         private fun failConnect(message: String) {
-            pendingBondDevice = null
-            val bondCallback = pendingConnect
-            pendingConnect = null
+            val bondCallback = takePendingConnect()
             closeGatt(message)
             bondCallback?.invoke(message)
             // 连接失败必须留下可见原因：只发 disconnected 会把界面复位成"未连接"而不显示任何提示。
             android.util.Log.w("ThermoBle", "connect failed: $message")
+            appendAppLog("[蓝牙] $message")
             emitEvent("error", JSONObject().put("message", message))
         }
 
@@ -717,8 +1214,6 @@ class MainActivity : Activity() {
         }
 
         private fun discoverServices(connection: BluetoothGatt) {
-            waitingForMtu = false
-            mainHandler.removeCallbacks(mtuFallback)
             val started = try { connection.discoverServices() } catch (_: SecurityException) { false }
             if (!started) failConnect("无法启动 GATT 服务发现。")
         }
@@ -732,26 +1227,16 @@ class MainActivity : Activity() {
                         emitEvent("disconnected", JSONObject())
                         // 断开原因同样要可见，否则用户只看到界面变回"未连接"。
                         android.util.Log.w("ThermoBle", reason)
+                        appendAppLog("[蓝牙] $reason")
                         emitEvent("error", JSONObject().put("message", reason))
                     } else if (newState == BluetoothProfile.STATE_CONNECTED) {
                         if (!isBonded(callbackGatt)) {
                             failConnect("GATT 未配对，已阻止后续操作。")
                             return@onCurrentGatt
                         }
-                        try {
-                            waitingForMtu = callbackGatt.requestMtu(517)
-                            if (waitingForMtu) mainHandler.postDelayed(mtuFallback, GATT_MTU_TIMEOUT_MS)
-                            else discoverServices(callbackGatt)
-                        } catch (_: SecurityException) { failConnect("蓝牙连接权限未授予。") }
+                        // 分帧特征每片至多 20 字节，默认 ATT MTU 即可。
+                        discoverServices(callbackGatt)
                     }
-                }
-            }
-
-            override fun onMtuChanged(callbackGatt: BluetoothGatt, mtu: Int, status: Int) {
-                onCurrentGatt(callbackGatt) {
-                    if (status == BluetoothGatt.GATT_SUCCESS && mtu >= BleOtaTransfer.DEFAULT_ATT_MTU) attMtu = mtu
-                    // 回调可能在服务发现开始之后才到；只更新 MTU，不重复发起服务发现。
-                    if (waitingForMtu) discoverServices(callbackGatt)
                 }
             }
 
@@ -789,30 +1274,32 @@ class MainActivity : Activity() {
                 failConnect("服务发现失败或蓝牙配对已失效。"); return
             }
             val service = callbackGatt.getService(UUID_SERVICE) ?: run { failConnect("未找到温控器协议服务。"); return }
-            val found = listOf(UUID_CONFIG, UUID_WIFI, UUID_STATUS, UUID_CONTROL).mapNotNull { uuid ->
+            val found = listOf(UUID_CONFIG, UUID_STATUS, UUID_CONTROL).mapNotNull { uuid ->
                 service.getCharacteristic(uuid)?.let { uuid to it }
             }.toMap()
-            if (found.size != 4) { failConnect("温控器 GATT 特征不完整。"); return }
+            if (found.size != 3) { failConnect("温控器 GATT 特征不完整。"); return }
             val requiredProperties = BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE
             if ((found[UUID_CONFIG]!!.properties and requiredProperties) != requiredProperties ||
-                (found[UUID_STATUS]!!.properties and requiredProperties) != requiredProperties) {
-                failConnect("CONFIG 和 STATUS 必须可读可写。"); return
+                (found[UUID_STATUS]!!.properties and requiredProperties) != requiredProperties ||
+                (found[UUID_CONTROL]!!.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) == 0) {
+                failConnect("CONFIG/STATUS 必须可读可写，CONTROL 必须可写。"); return
             }
-            val ota = service.getCharacteristic(UUID_OTA)?.takeIf {
-                (it.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
-            }
-            chars = if (ota == null) found else found + (UUID_OTA to ota)
+            val history = service.getCharacteristic(UUID_THERMAL_HISTORY)
+            // 新特征可选；旧固件仍沿用原来的配对与读取流程。加密权限由固件在 GATT 层强制。
+            chars = if (history != null && (history.properties and requiredProperties) == requiredProperties)
+                found + (UUID_THERMAL_HISTORY to history) else found
             readJson(UUID_CONFIG) { config, error ->
                 if (callbackGatt !== gatt) return@readJson
                 if (error != null || config?.optInt("schemaVersion") != 1) {
                     failConnect(error ?: "配置快照格式无效。"); return@readJson
                 }
+                mainHandler.removeCallbacks(gattConnectTimeout)
                 val completion = connectCallback
                 connectCallback = null
                 completion?.invoke(null)
                 val name = try { callbackGatt.device.name } catch (_: SecurityException) { null }
                 emitEvent("connected", JSONObject().put("id", callbackGatt.device.address)
-                    .put("name", name ?: "温控器").put("bleOta", ota != null))
+                    .put("name", name ?: "温控器"))
             }
         }
 
@@ -826,11 +1313,15 @@ class MainActivity : Activity() {
             }
         }
 
-        fun readJson(uuid: UUID, completion: (JSONObject?, String?) -> Unit) {
+        fun readJson(
+            uuid: UUID,
+            requestFrame: ByteArray = byteArrayOf(0x03),
+            completion: (JSONObject?, String?) -> Unit
+        ) {
             enqueueTransaction {
                 if (!ready(uuid)) { completion(null, "\u8bf7\u5148\u914d\u5bf9\u5e76\u8fde\u63a5\u8bbe\u5907\u3002"); finishTransaction(); return@enqueueTransaction }
                 val resultBytes = ByteArrayOutputStream()
-                rawWrite(uuid, byteArrayOf(0x03)) { writeError ->
+                rawWrite(uuid, requestFrame) { writeError ->
                     if (writeError != null) { completion(null, writeError); finishTransaction(); return@rawWrite }
                     fun readNext() {
                         rawRead(uuid) { frame, readError ->
@@ -891,39 +1382,6 @@ class MainActivity : Activity() {
             }
         }
 
-        fun uploadOta(
-            connection: BluetoothGatt,
-            image: ByteArray,
-            progress: (String, Int) -> Unit,
-            completion: (String?) -> Unit
-        ) {
-            // 整次上传独占队列，避免 STATUS 轮询或配置写入插入数据帧之间。
-            enqueueTransaction {
-                if (bleOtaLink() !== connection) {
-                    completion("蓝牙连接已变化，请重新连接后重试。")
-                    finishTransaction()
-                    return@enqueueTransaction
-                }
-                BleOtaTransfer(
-                    image,
-                    frameLimit = { BleOtaTransfer.maxFrameSize(attMtu) },
-                    write = { frame, complete ->
-                        if (gatt !== connection) complete("原蓝牙连接已断开。")
-                        else rawWrite(UUID_OTA, frame, complete)
-                    },
-                    progress = progress,
-                    complete = { error, closeLink ->
-                        if (closeLink && gatt === connection) {
-                            closeGatt("蓝牙 OTA 中止未获确认，已断开设备连接。")
-                            emitEvent("disconnected", JSONObject())
-                        }
-                        completion(error)
-                        finishTransaction()
-                    }
-                ).start()
-            }
-        }
-
         private fun isBonded(connection: BluetoothGatt): Boolean = try {
             connection.device.bondState == BluetoothDevice.BOND_BONDED
         } catch (_: SecurityException) { false }
@@ -933,10 +1391,10 @@ class MainActivity : Activity() {
 
         /** 协议为每个特征规定的 JSON 上限，见 protocol/README.md。 */
         private fun jsonLimit(uuid: UUID): Int = when (uuid) {
-            UUID_CONFIG -> 4096
-            UUID_WIFI -> 256
+            UUID_CONFIG -> ThermalBridgePayloads.CONFIG_MAX_BYTES
             UUID_CONTROL -> 256
             UUID_STATUS -> 1024
+            UUID_THERMAL_HISTORY -> ThermalBridgePayloads.HISTORY_MAX_BYTES
             else -> 65535
         }
 
@@ -969,7 +1427,6 @@ class MainActivity : Activity() {
             isRead: Boolean,
             startError: String,
             completion: (ByteArray?, String?) -> Unit,
-            timeoutMs: Long = GATT_OPERATION_TIMEOUT_MS,
             start: (BluetoothGatt, BluetoothGattCharacteristic) -> Boolean
         ) {
             val connection = gatt
@@ -980,23 +1437,27 @@ class MainActivity : Activity() {
             val operation = GattOperation(uuid, isRead, completion) { expired ->
                 if (activeOperation !== expired || gatt !== connection) return@GattOperation
                 // 回调不携带请求 ID。关闭旧连接，避免迟到回调被误认为同一特征上的下一笔操作。
-                closeGatt("GATT 操作超时，蓝牙已断开，请重新连接后重试。")
-                emitEvent("disconnected", JSONObject())
+                if (connectCallback != null) {
+                    failConnect("读取加密配置快照超时，请重新连接。")
+                } else {
+                    val message = "GATT 操作超时，蓝牙已断开，请重新连接后重试。"
+                    appendAppLog("[蓝牙] $message")
+                    closeGatt(message)
+                    emitEvent("disconnected", JSONObject())
+                    // 后台状态轮询会忽略单次请求失败，但链路已断开时必须显示原因。
+                    emitEvent("error", JSONObject().put("message", message))
+                }
             }
             activeOperation = operation
             val started = try { start(connection, characteristic) } catch (_: Exception) { false }
-            if (started) mainHandler.postDelayed(operation.timeout, timeoutMs)
+            if (started) mainHandler.postDelayed(operation.timeout, GATT_OPERATION_TIMEOUT_MS)
             else takeGattOperation()?.complete?.invoke(null, startError)
         }
 
         @Suppress("DEPRECATION") // Android 12 及以下必须使用旧写入 API。
         private fun rawWrite(uuid: UUID, bytes: ByteArray, completion: (String?) -> Unit) {
-            val limit = if (uuid == UUID_OTA) BleOtaTransfer.maxFrameSize(attMtu) else 20
-            if (bytes.size !in 1..limit) { completion("GATT 分片长度必须为 1–$limit 字节。"); return }
-            // 开始可能擦除分区，提交必须等待完整镜像校验；这两类写操作留出更长等待时间。
-            val timeout = if (uuid == UUID_OTA && (bytes[0] == 0x01.toByte() || bytes[0] == 0x03.toByte()))
-                GATT_OTA_FLASH_TIMEOUT_MS else GATT_OPERATION_TIMEOUT_MS
-            startGattOperation(uuid, false, "无法开始 GATT 写入。", { _, error -> completion(error) }, timeout) { connection, characteristic ->
+            if (bytes.size !in 1..20) { completion("GATT 分片长度必须为 1–20 字节。"); return }
+            startGattOperation(uuid, false, "无法开始 GATT 写入。", { _, error -> completion(error) }) { connection, characteristic ->
                 val writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1019,9 +1480,7 @@ class MainActivity : Activity() {
         private fun closeGatt(message: String, requestDisconnect: Boolean = true) {
             val old = gatt
             gatt = null
-            waitingForMtu = false
-            mainHandler.removeCallbacks(mtuFallback)
-            attMtu = BleOtaTransfer.DEFAULT_ATT_MTU
+            mainHandler.removeCallbacks(gattConnectTimeout)
             chars = emptyMap()
             latestStatus = null
             val operation = takeGattOperation()
@@ -1039,9 +1498,7 @@ class MainActivity : Activity() {
 
         fun disconnect() {
             stopScan()
-            val bondCallback = pendingConnect
-            pendingConnect = null
-            pendingBondDevice = null
+            val bondCallback = takePendingConnect()
             closeGatt("蓝牙已断开。")
             bondCallback?.invoke("蓝牙配对已取消。")
             emitEvent("disconnected", JSONObject())
@@ -1051,33 +1508,44 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val WEB_HOST = "thermo-control.invalid"
+        private const val WEB_ORIGIN = "https://$WEB_HOST"
+        private const val WEB_READY_TIMEOUT_MS = 15_000L
+        private val WEB_HEADERS = mapOf(
+            "Cache-Control" to "no-store",
+            "X-Content-Type-Options" to "nosniff",
+            "Content-Security-Policy" to "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+                "img-src 'self' data:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+        )
+        private val WEB_RESOURCES = mapOf(
+            "index.html" to "text/html", "app.js" to "text/javascript", "styles.css" to "text/css",
+            "thermal-tools.js" to "text/javascript",
+            "curve-editor.js" to "text/javascript", "curve-editor.css" to "text/css", "pcb-scene.js" to "text/javascript",
+            "icon.svg" to "image/svg+xml", "pcb-fallback.svg" to "image/svg+xml", "vendor/thermo-three.min.js" to "text/javascript"
+        )
+        private const val BOND_TIMEOUT_MS = 60_000L
+        private const val GATT_CONNECT_TIMEOUT_MS = 45_000L
         private const val GATT_OPERATION_TIMEOUT_MS = 10_000L
-        private const val GATT_MTU_TIMEOUT_MS = 4_000L
-        private const val GATT_OTA_FLASH_TIMEOUT_MS = 30_000L
-        private const val OTA_PROOF_TIMEOUT_MS = 5_000
-        private const val LOWER_HEX = "0123456789abcdef"
         private const val OTA_IMAGE_MAX_BYTES = 1_966_080
         private const val OTA_BASE64_MAX_CHARS = ((OTA_IMAGE_MAX_BYTES + 2) / 3) * 4
         private const val OTA_IMAGE_LENGTH_ERROR = "固件大小需大于 0 且不超过 1,966,080 字节。"
         private const val REQUEST_BLUETOOTH = 7401
         private const val REQUEST_FILE_PICKER = 7402
+        private const val REQUEST_DOCUMENT_EXPORT = 7403
+        // 热点凭据之类的短文本；超长内容直接拒绝，避免把大文本塞进系统剪贴板。
+        private const val CLIPBOARD_MAX_CHARS = 4096
+        private const val THERMAL_UNAVAILABLE = "请连接支持温控工具的设备；旧固件需要先升级。"
+        private const val THERMAL_EXPORT_INVALID = "没有可导出的温控 JSON，或内容超过 64 KiB。"
+        private const val APP_LOG_LIMIT = 128
+        private const val APP_LOG_EXPORT_MAX_CHARS = 256_000
+        private val OUTPUT_SETUP_IDS = setOf("fan_a", "fan_b", "pump")
         /** 与 web/styles.css 的 --bg 一致，用于窗口与 WebView 底色，避免加载期闪白。 */
         private val WINDOW_BACKGROUND = Color.rgb(11, 16, 20)
         private val UUID_SERVICE = UUID.fromString("a34f0000-7b8c-4d1a-9e22-6f83e0d10000")
         private val UUID_CONFIG = UUID.fromString("a34f0001-7b8c-4d1a-9e22-6f83e0d10000")
-        private val UUID_WIFI = UUID.fromString("a34f0002-7b8c-4d1a-9e22-6f83e0d10000")
         private val UUID_STATUS = UUID.fromString("a34f0003-7b8c-4d1a-9e22-6f83e0d10000")
         private val UUID_CONTROL = UUID.fromString("a34f0004-7b8c-4d1a-9e22-6f83e0d10000")
-        private val UUID_OTA = UUID.fromString("a34f0005-7b8c-4d1a-9e22-6f83e0d10000")
+        private val UUID_THERMAL_HISTORY = UUID.fromString("a34f0006-7b8c-4d1a-9e22-6f83e0d10000")
 
     }
 }
-
-
-
-
-
-
-
-
-

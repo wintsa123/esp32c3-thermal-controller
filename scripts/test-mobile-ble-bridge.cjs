@@ -1,0 +1,561 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { test } = require('node:test');
+const { runInNewContext } = require('node:vm');
+
+const app = readFileSync(join(__dirname, '../mobile/web/app.js'), 'utf8');
+const html = readFileSync(join(__dirname, '../mobile/web/index.html'), 'utf8');
+const mainActivity = readFileSync(join(__dirname, '../mobile/android/app/src/main/java/com/thermocontrol/mobile/MainActivity.kt'), 'utf8');
+const device = { id: 'thermo-test', name: '测试温控器' };
+const bridgeTimeout = '设备响应超时，请检查连接后重试。';
+const noop = () => {};
+
+test('renderer failure rejects only an unaccepted HTML trial', () => {
+  assert.match(mainActivity, /val wasTrial = webTrial != null\s+val failed = webTrial \?: webPage\.artifact\s+if \(wasTrial && failed != null\) onlineUpdates\.rejectTrial\(failed\)/);
+  assert.match(mainActivity, /openLocalPage\(if \(wasTrial\) onlineUpdates\.activeWeb\(\) else null\)/);
+});
+
+// 模拟桥接和页面切换所用的 DOM 行为。
+function element(tag) {
+  const handlers = new Map();
+  return {
+    tag, children: [], dataset: {}, hidden: false,
+    open: false,
+    classList: { add: noop, remove: noop, toggle: noop },
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
+    setAttribute: noop,
+    focus: noop,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    querySelectorAll: () => [],
+    addEventListener(type, handler) { handlers.set(type, handler); },
+    dispatch(type, event) { if (!this.disabled) return handlers.get(type)?.(event); },
+    click() { return this.dispatch('click'); }
+  };
+}
+
+function boot(t, platform, updateApi = false) {
+  const clock = t.mock.timers;
+  clock.enable({ apis: ['setTimeout', 'setInterval'] });
+  const elements = new Map();
+  const requests = [];
+  const details = { control: ['ntc', 'outputs', 'curves'], settings: ['logs', 'ota', 'wifi', 'updates'] };
+  const ports = Object.fromEntries(['fan_a', 'fan_b', 'pump', 'ntc'].map(portTarget => [portTarget, {
+    ...element('button'), dataset: { portTarget }
+  }]));
+  const links = Object.fromEntries(['curves', 'logs', 'updates'].map(openDetail => [openDetail, {
+    ...element('button'), dataset: { openDetail }, closest: () => ({ id: openDetail === 'logs' ? 'view-settings' : 'view-control' })
+  }]));
+  const document = {
+    getElementById(id) {
+      if (!elements.has(id)) {
+        const node = element();
+        const panels = details[id.slice('view-'.length)];
+        if (id.startsWith('view-') && panels) {
+          node.querySelectorAll = selector => selector === '[data-detail]'
+            ? panels.map(name => this.querySelector(`#${id} [data-detail="${name}"]`)) : [];
+        }
+        elements.set(id, node);
+      }
+      return elements.get(id);
+    },
+    createElement: element,
+    body: element('body'),
+    documentElement: element('html'),
+    querySelector(selector) {
+      const match = selector.match(/^#view-(\w+) \[data-detail="(\w+)"\]$/);
+      if (!match || !details[match[1]]?.includes(match[2])) return null;
+      const detail = this.getElementById(match[2] === 'ntc' ? 'temperature-settings' : `detail-${match[2]}`);
+      detail.dataset.detail = match[2];
+      return detail;
+    },
+    querySelectorAll(selector) {
+      if (selector === '[data-port-target]') return Object.values(ports);
+      if (selector === '[data-open-detail]') return Object.values(links);
+      return [];
+    }
+  };
+  const window = { location: { search: '?pageId=test-page' }, scrollTo: noop, thermoCurveEditor: { create: () => element('div') } };
+  if (platform === 'android') {
+    window.AndroidBridge = {
+      updateApiVersion: () => updateApi ? 1 : 0,
+      invoke(action, payload, id) { requests.push({ action, payload: JSON.parse(payload), id }); }
+    };
+  } else {
+    window.webkit = { messageHandlers: { thermo: {
+      postMessage({ action, payload, id }) { requests.push({ action, payload: { ...payload }, id }); }
+    } } };
+  }
+  runInNewContext(app, {
+    window, document, btoa, TextEncoder, setTimeout, clearTimeout, setInterval, clearInterval,
+    getComputedStyle: () => ({ getPropertyValue: () => '26px' })
+  }, { filename: 'mobile/web/app.js' });
+
+  window.thermoNativeEvent('deviceFound', device);
+  const get = document.getElementById;
+  const [row] = get('device-list').children;
+  const button = row.children.find(node => node.tag === 'button');
+  return {
+    clickConnect: () => button.click(),
+    get,
+    bridge: window.thermoBridge,
+    openPort: port => ports[port].click(),
+    openDetail: detail => links[detail].click(),
+    tabs: window.thermoTabs,
+    toggleHotspot(enabled) {
+      const input = get('wifi-toggle');
+      if (input.disabled) return;
+      input.checked = enabled;
+      return input.dispatch('change', { currentTarget: input });
+    },
+    selectImage() {
+      const image = { name: 'update.bin', size: 1, arrayBuffer: async () => new Uint8Array([0xe9]).buffer };
+      get('firmware-file').dispatch('change', { target: { files: [image] } });
+    },
+    take(action) {
+      const request = requests.shift();
+      assert.equal(request?.action, action);
+      return request;
+    },
+    next(action, payload = {}) {
+      const request = this.take(action);
+      assert.deepEqual(request.payload, payload);
+      return request.id;
+    },
+    label: () => get('connection-label').textContent,
+    notice: get('error-notice'),
+    requests,
+    reply: window.thermoNativeResult,
+    emit: window.thermoNativeEvent,
+    // 等待网页 VM 的微任务（包括文件读取完成后的回调）在下一轮事件循环前跑完。
+    async advance(ms) { clock.tick(ms); await new Promise(resolve => setImmediate(resolve)); }
+  };
+}
+
+function expectConnect(request) {
+  assert.equal(request?.action, 'connect');
+  assert.deepEqual(request.payload, { id: device.id });
+  assert.ok(request.id);
+  return request.id;
+}
+
+function finishConnect(page, id, connectedDevice = device) {
+  page.reply(id, true, {});
+  page.emit('connected', connectedDevice);
+}
+
+test('Android：点击后显示连接中，104 秒后仍可连接成功', async t => {
+  const page = boot(t, 'android');
+  const connecting = page.clickConnect();
+  const id = expectConnect(page.requests[0]);
+  assert.equal(page.label(), '连接中…');
+
+  await page.advance(104_000);
+  assert.equal(page.label(), '连接中…');
+  assert.equal(page.notice.hidden, true);
+
+  finishConnect(page, id);
+  await connecting;
+  assert.equal(page.label(), '蓝牙已连接');
+  assert.equal(page.notice.hidden, true);
+});
+
+for (const [stage, delay, message] of [
+  ['系统配对', 60_000, '蓝牙配对超时，请确认手机上的配对提示后重试。'],
+  ['GATT 服务发现', 105_000, '蓝牙连接或服务发现超时，请重新连接。']
+]) {
+  test(`Android：保留${stage}超时原文，恢复未连接并允许重试`, async t => {
+    const page = boot(t, 'android');
+    const connecting = page.clickConnect();
+    const id = expectConnect(page.requests[0]);
+    await page.advance(delay);
+    assert.equal(page.notice.hidden, true);
+    assert.equal(page.label(), '连接中…');
+
+    // 只送请求回执，不送另一个原生 error 事件，避免它掩盖桥接超时回归。
+    page.reply(id, false, message);
+    await connecting;
+    assert.equal(page.label(), '未连接');
+    assert.equal(page.notice.hidden, false);
+    assert.equal(page.notice.textContent, message);
+
+    const retry = page.clickConnect();
+    const retryId = expectConnect(page.requests[1]);
+    assert.notEqual(retryId, id);
+    assert.equal(page.label(), '连接中…');
+    assert.equal(page.notice.hidden, true);
+    finishConnect(page, retryId);
+    await retry;
+    assert.equal(page.label(), '蓝牙已连接');
+  });
+}
+
+for (const [platform, name, deadline] of [
+  ['android', 'Android', 120_000],
+  ['ios', 'iOS', 20_000]
+]) {
+  test(`${name}：原生无回执时在 ${deadline / 1000} 秒触发网页兜底超时`, async t => {
+    const page = boot(t, platform);
+    const connecting = page.clickConnect();
+    expectConnect(page.requests[0]);
+
+    await page.advance(deadline - 1);
+    assert.equal(page.notice.hidden, true);
+    await page.advance(1);
+    assert.equal(page.notice.hidden, false);
+    assert.equal(page.notice.textContent, bridgeTimeout);
+    await connecting;
+  });
+}
+
+const wifiOff = { enabled: false, apActive: false };
+const wifiOn = { enabled: true, apActive: true, ssid: 'Thermo-Test', password: '01234567', apIpv4: '192.168.4.1' };
+const legacySta = { connected: true, ipv4: '192.168.1.25' };
+
+function sendStatus(page, wifi, ota) {
+  page.emit('status', { schemaVersion: 1, wifi, ota });
+  page.reply(page.next('readStatus'), true, {});
+}
+
+function defaultConfig() {
+  return {
+    schemaVersion: 1, deviceName: '温控器', overTempC: 90, ntcSupplyMv: 3300,
+    outputs: ['fan_a', 'fan_b', 'pump'].map(id => ({ id, mode: 'four_wire', frequencyHz: 25000, minStartPercent: id === 'pump' ? 30 : 25, ppr: 2 })),
+    groups: [
+      { id: 'fan_group', outputs: ['fan_a', 'fan_b'], tachOutput: 'fan_a', curve: [[25, 0], [35, 25], [60, 100]] },
+      { id: 'pump_group', outputs: ['pump'], tachOutput: 'pump', curve: [[25, 0], [35, 30], [60, 100]] }
+    ]
+  };
+}
+
+async function openConnection(page, wifi, connectedDevice = device, config = defaultConfig(), outputSetup = {}) {
+  const connecting = page.clickConnect();
+  finishConnect(page, page.next('connect', { id: device.id }), connectedDevice);
+  sendStatus(page, wifi);
+  page.reply(page.next('readConfig'), true, config);
+  await page.advance(0);
+  page.reply(page.next('loadOutputSetup', { deviceId: connectedDevice.id }), true, { outputs: outputSetup });
+  await connecting;
+  await page.advance(0);
+  assert.deepEqual(page.requests, []);
+}
+
+test('设备已开启热点：连接只读状态，不主动启停；断开后清除凭据', async t => {
+  const page = boot(t, 'android');
+  assert.equal(page.get('wifi-toggle').disabled, true);
+  await openConnection(page, wifiOn);
+  assert.equal(page.bridge.sendWifi, undefined);
+  assert.equal(page.bridge.protocol.wifi, undefined);
+  assert.equal(page.get('wifi-toggle').checked, true);
+  assert.equal(page.get('wifi-state').textContent, '热点已开启');
+  assert.equal(page.get('wifi-ap-password').textContent, '01234567');
+  page.emit('disconnected', {});
+  page.emit('status', { schemaVersion: 1, wifi: wifiOn });
+  assert.equal(page.get('wifi-toggle').disabled, true);
+  assert.equal(page.get('wifi-ap-password').textContent, '—');
+});
+
+test('设备热点启停：以 enabled 回显设置，以 apActive 确认结果', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, wifiOff);
+  const toggle = page.get('wifi-toggle');
+  const starting = page.toggleHotspot(true);
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, true);
+  page.reply(page.next('setWifiHotspot', { enabled: true }), true, {});
+  await page.advance(0);
+  sendStatus(page, { enabled: true, apActive: false });
+  await page.advance(0);
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, true);
+  assert.equal(page.get('wifi-hotspot').hidden, true);
+  assert.notEqual(page.get('toast').textContent, '设备热点已开启');
+  await page.advance(400);
+  sendStatus(page, wifiOn);
+  await starting;
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, false);
+  assert.equal(page.get('toast').textContent, '设备热点已开启');
+
+  const stopping = page.toggleHotspot(false);
+  assert.equal(toggle.checked, true);
+  page.reply(page.next('setWifiHotspot', { enabled: false }), true, {});
+  await page.advance(0);
+  sendStatus(page, wifiOff);
+  await stopping;
+  assert.equal(toggle.checked, false);
+  assert.equal(page.get('wifi-hotspot').hidden, true);
+  assert.equal(page.get('toast').textContent, '设备热点已关闭');
+});
+
+test('热点失败：ATT 拒绝不改变开关；运行错误不显示热点凭据', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, wifiOff);
+  const denied = page.toggleHotspot(true);
+  page.reply(page.next('setWifiHotspot', { enabled: true }), false, 'GATT 写入失败');
+  await denied;
+  assert.equal(page.notice.textContent, 'GATT 写入失败');
+  assert.equal(page.get('wifi-toggle').checked, false);
+  assert.equal(page.get('wifi-state').textContent, '热点已关闭');
+  assert.deepEqual(page.requests, []);
+
+  const failed = page.toggleHotspot(true);
+  page.reply(page.next('setWifiHotspot', { enabled: true }), true, {});
+  await page.advance(0);
+  sendStatus(page, { enabled: true, apActive: false, error: 'wifi_config_failed' });
+  await failed;
+  assert.match(page.notice.textContent, /热点启动失败/);
+  assert.equal(page.get('wifi-toggle').checked, true);
+  assert.equal(page.get('wifi-toggle').disabled, false);
+  assert.equal(page.get('wifi-hotspot').hidden, true);
+});
+
+test('旧固件只有 STA 地址时不启用 OTA，应用已移除蓝牙上传', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, legacySta, { ...device, bleOta: true });
+  page.selectImage();
+  assert.equal(page.get('wifi-toggle').disabled, true);
+  assert.equal(page.get('ota-button').disabled, true);
+  assert.deepEqual(page.requests, []);
+  assert.equal(page.bridge.uploadFirmwareBle, undefined);
+  assert.doesNotMatch(html, /name="ota-transport"/);
+});
+
+test('Android Wi-Fi OTA 只使用 ESP 回读的 AP 地址和新令牌', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, { ...wifiOn, ...legacySta });
+  page.selectImage();
+  assert.match(page.get('ota-address').textContent, /192\.168\.4\.1/);
+  const uploading = page.get('ota-button').click();
+  await page.advance(0);
+  page.reply(page.next('authorizeOTA'), true, {});
+  await page.advance(0);
+  sendStatus(page, { ...wifiOn, ...legacySta }, { uploadToken: 'new-token' });
+  await page.advance(0);
+  page.reply(page.next('uploadFirmware', { ipv4: wifiOn.apIpv4, fileName: 'update.bin', base64: '6Q==', token: 'new-token' }), true, {});
+  await uploading;
+  assert.deepEqual(page.requests, []);
+});
+
+test('Android Wi-Fi OTA：授权后热点关闭，不回退旧 STA 地址', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, { ...wifiOn, ...legacySta });
+  page.selectImage();
+  const uploading = page.get('ota-button').click();
+  await page.advance(0);
+  page.reply(page.next('authorizeOTA'), true, {});
+  await page.advance(0);
+  sendStatus(page, { ...wifiOff, ...legacySta }, { uploadToken: 'new-token' });
+  await uploading;
+  assert.match(page.get('ota-result').textContent, /设备热点状态已变化/);
+  assert.equal(page.get('ota-button').disabled, true);
+  assert.deepEqual(page.requests, []);
+});
+
+test('iOS 可控制热点，但没有未验证的 OTA 路由', async t => {
+  const page = boot(t, 'ios');
+  await openConnection(page, wifiOn);
+  assert.equal(page.get('wifi-toggle').checked, true);
+  assert.equal(page.get('firmware-file').disabled, true);
+  assert.equal(page.get('ota-button').disabled, true);
+  assert.match(page.get('ota-hint').textContent, /iOS 应用不支持固件升级/);
+  const stopping = page.toggleHotspot(false);
+  page.reply(page.next('setWifiHotspot', { enabled: false }), true, {});
+  await page.advance(0);
+  sendStatus(page, wifiOff);
+  await stopping;
+  assert.equal(page.get('wifi-toggle').checked, false);
+});
+
+
+test('接口列表和主板图保留 J4 入口，温度探头从调速进入二级页', t => {
+  const page = boot(t, 'android');
+  assert.doesNotMatch(html, /data-open-detail="(?:ntc|outputs)"/);
+  assert.match(html, /id="view-control"[\s\S]+id="temperature-settings"[\s\S]+id="view-settings"/);
+  page.tabs.show('control');
+  page.openPort('ntc');
+  assert.equal(page.tabs.current(), 'control');
+  assert.equal(page.get('temperature-settings').hidden, false);
+  assert.equal(page.get('detail-outputs').hidden, true);
+  assert.equal(page.tabs.back(), true);
+  assert.equal(page.get('temperature-settings').hidden, true);
+});
+
+function outputField(page, index) {
+  const editor = page.get('outputs-editor');
+  assert.equal(editor.children.length, 1);
+  const [card] = editor.children;
+  const [grid] = card.children;
+  const [field] = grid.children[index].children;
+  return field;
+}
+
+function curvePorts(page) {
+  return page.get('groups-editor').children.flatMap(card =>
+    card.children[2].children.map(check => check.children[1].textContent));
+}
+
+test('曲线只显示设备确认的接口，保存单个接口不提交其他接口草稿', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, wifiOff);
+  page.tabs.show('control');
+  page.openDetail('curves');
+  assert.deepEqual(curvePorts(page), []);
+  assert.equal(page.get('curves-empty').hidden, false);
+  assert.equal(page.get('save-curves-button').disabled, true);
+  page.tabs.back();
+  page.openPort('fan_b');
+  assert.equal(page.get('outputs-title').textContent, '风扇 B 设置');
+  const draft = outputField(page, 2);
+  draft.valueAsNumber = 60;
+  draft.dispatch('input');
+  page.tabs.back();
+  page.openPort('fan_a');
+  assert.equal(page.get('outputs-title').textContent, '风扇 A 设置');
+  const rejected = page.get('save-config-button-bottom').click();
+  page.reply(page.next('saveConfig', { config: defaultConfig() }), false, '设备拒绝配置');
+  await rejected;
+  assert.deepEqual(curvePorts(page), []);
+  assert.deepEqual(page.requests, []);
+
+  const saving = page.get('save-config-button-bottom').click();
+  const write = page.take('saveConfig');
+  assert.deepEqual(write.payload.config, defaultConfig());
+  page.reply(write.id, true, {});
+  await page.advance(0);
+  assert.deepEqual(curvePorts(page), []);
+  page.reply(page.next('saveOutputSetup', { deviceId: device.id, outputs: { fan_a: '["four_wire",25000,25,2]' } }), true, {});
+  assert.deepEqual(curvePorts(page), []);
+  page.reply(page.next('readConfig'), true, defaultConfig());
+  await saving;
+  page.tabs.back();
+  page.openDetail('curves');
+  assert.deepEqual(curvePorts(page), ['风扇 A']);
+  assert.equal(page.get('curves-empty').hidden, true);
+  assert.equal(page.get('save-curves-button').disabled, false);
+
+  const curves = page.get('save-curves-button').click();
+  page.reply(page.next('saveConfig', { config: defaultConfig() }), true, {});
+  await curves;
+  page.emit('disconnected', {});
+  await openConnection(page, wifiOff, device, defaultConfig(), { fan_a: '["four_wire",25000,25,2]' });
+  assert.deepEqual(curvePorts(page), ['风扇 A']);
+});
+
+test('单口 PWM 频率改变时单独分组，并保留原组其他接口及其曲线', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, wifiOff);
+  page.tabs.show('control');
+  page.openPort('fan_b');
+  const field = outputField(page, 1);
+  field.valueAsNumber = 18000;
+  field.dispatch('input');
+  const saving = page.get('save-config-button-bottom').click();
+  const write = page.take('saveConfig');
+  const expected = defaultConfig();
+  expected.outputs[1].frequencyHz = 18000;
+  const originalGroup = expected.groups[0];
+  originalGroup.outputs = ['fan_a'];
+  expected.groups.push({ id: 'fan_b_group', outputs: ['fan_b'], tachOutput: null, curve: originalGroup.curve });
+  assert.deepEqual(write.payload.config, expected);
+  page.reply(write.id, true, {});
+  await page.advance(0);
+  page.reply(page.next('saveOutputSetup', { deviceId: device.id, outputs: { fan_b: '["four_wire",18000,25,2]' } }), true, {});
+  page.reply(page.next('readConfig'), true, expected);
+  await saving;
+  assert.deepEqual(curvePorts(page), ['风扇 B']);
+});
+
+test('曲线更改只应用到已完成接线的同组接口', async t => {
+  const page = boot(t, 'android');
+  const expected = defaultConfig();
+  await openConnection(page, wifiOff, device, expected, { fan_a: '["four_wire",25000,25,2]' });
+  page.tabs.show('control');
+  page.openDetail('curves');
+  const [group] = page.get('groups-editor').children;
+  const speedInput = group.children[3].children[0];
+  speedInput.value = '';
+  speedInput.dispatch('change');
+  const saving = page.get('save-curves-button').click();
+  const write = page.take('saveConfig');
+  expected.groups[0].outputs = ['fan_a'];
+  expected.groups[0].tachOutput = null;
+  const fanB = { ...expected.groups[0], id: 'fan_b_group', outputs: ['fan_b'] };
+  assert.deepEqual(write.payload.config, { ...expected, groups: [expected.groups[0], fanB, expected.groups[1]] });
+  page.reply(write.id, true, {});
+  await saving;
+});
+
+test('日志页读取并导出同一份文本，OTA 授权失败仅写入阶段', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, wifiOn);
+  page.selectImage();
+  const uploading = page.get('ota-button').click();
+  await page.advance(0);
+  page.reply(page.next('authorizeOTA'), false, '授权响应失败');
+  await uploading;
+  assert.match(page.get('ota-result').textContent, /设置 → 诊断日志/);
+  page.openDetail('logs');
+  page.reply(page.next('loadAppLogs'), true, { text: '原生诊断：设备已连接' });
+  await page.advance(0);
+  const text = page.get('logs-text').textContent;
+  assert.match(text, /原生诊断：设备已连接/);
+  assert.match(text, /申请设备授权失败/);
+  assert.doesNotMatch(text, /01234567|update\.bin/);
+  const exporting = page.get('export-logs').click();
+  const exportId = page.next('exportAppLogs', { text });
+  await page.advance(21_000);
+  assert.equal(page.get('export-logs').disabled, true);
+  assert.equal(page.notice.hidden, true);
+  page.reply(exportId, true, {});
+  await exporting;
+  assert.equal(page.get('export-logs').disabled, false);
+});
+
+test('Android：启动自动检查并串行下载 APK/HTML，选择下次打开会保留页面更新', async t => {
+  const page = boot(t, 'android', true);
+  const readyId = page.next('updatePageReady', { pageId: 'test-page' });
+  page.reply(readyId, true, {
+    configured: true, apkVersion: '1.1.6', apkCode: 7,
+    htmlVersion: '1.1.6', htmlRevision: 7,
+    apk: { version: '1.1.7', revision: 8, size: 8192, compatible: true, downloaded: false },
+    html: { version: '1.1.7', revision: 8, size: 4096, compatible: true, downloaded: false }
+  });
+  await page.advance(0);
+
+  const apkId = page.next('downloadUpdate', {
+    pageId: 'test-page', kind: 'apk', revision: 8, version: '1.1.7', firmwareVersion: null
+  });
+  page.reply(apkId, true, {
+    configured: true, apkVersion: '1.1.6', apkCode: 7,
+    htmlVersion: '1.1.6', htmlRevision: 7,
+    apk: { version: '1.1.7', revision: 8, size: 8192, compatible: true, downloaded: true },
+    html: { version: '1.1.7', revision: 8, size: 4096, compatible: true, downloaded: false }
+  });
+  await page.advance(0);
+
+  const downloadId = page.next('downloadUpdate', {
+    pageId: 'test-page', kind: 'html', revision: 8, version: '1.1.7', firmwareVersion: null
+  });
+  page.emit('updateProgress', { kind: 'html', percent: 40 });
+  assert.equal(page.get('app-update-progress').value, 40);
+  page.reply(downloadId, true, {
+    configured: true, apkVersion: '1.1.6', apkCode: 7,
+    htmlVersion: '1.1.6', htmlRevision: 7,
+    html: { version: '1.1.7', revision: 8, size: 4096, compatible: true, downloaded: true }
+  });
+  await page.advance(0);
+
+  assert.equal(page.get('html-update-dialog').open, true);
+  page.get('html-dialog-defer').click();
+  const deferId = page.next('deferHtmlUpdate', { pageId: 'test-page' });
+  page.reply(deferId, true, {});
+  await page.advance(0);
+  assert.equal(page.get('html-update-dialog').open, false);
+  assert.equal(page.get('html-update-banner').hidden, true);
+  assert.match(page.get('html-update-message').textContent, /下次打开/);
+});

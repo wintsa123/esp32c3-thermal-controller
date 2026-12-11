@@ -12,9 +12,6 @@
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>NSBluetoothAlwaysUsageDescription</key><string>用于查找、配对并安全配置 ESP32-C3 温控器。</string>
-    <key>NSLocalNetworkUsageDescription</key><string>用于通过本地 Wi-Fi 将固件直接上传到温控器。</string>
-    <key>NSAppTransportSecurity</key>
-    <dict><key>NSAllowsLocalNetworking</key><true/></dict>
     <key>UILaunchScreen</key><dict/>
     <key>UIStatusBarStyle</key><string>UIStatusBarStyleLightContent</string>
     <key>UIViewControllerBasedStatusBarAppearance</key><true/>

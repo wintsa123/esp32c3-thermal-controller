@@ -28,6 +28,11 @@ C3 也没有内部 VDD 通道（`soc_caps.h` 无 `ADC_CHANNEL_VDD`；ADC2 仅 GP
 | `fan_b` | GPIO18 | GPIO6 | GPIO10 | 同上 |
 | `pump` | GPIO19 | GPIO5 | GPIO1 | 频率按水泵规格 |
 
+`two_wire` / `three_wire` 没有第 4 脚控制脚（第 2 脚才是供电），调速只能由 EN 斩波实现：
+这些输出的 LEDC 通道改挂 EN 脚（风扇 → GPIO6，泵 → GPIO5），第 4 脚不再驱动。两只风扇
+共用 GPIO6，因此按固定顺序只有**第一个** 2/3 线风扇输出占用它（见 §2.9 `thermal_core::channel`）。
+`four_wire` / `independent_pwm` 不受影响，仍挂 GPIO4/GPIO18/GPIO19。
+
 其他固定引脚：NTC = GPIO3（ADC1_CH3），蜂鸣器 = GPIO7（高有效），UART0 = GPIO20 RX / GPIO21 TX，BOOT = GPIO9。
 
 **反相开漏占空比语义**：接口第 4 脚“释放时间比例”即协议中的 `dutyPercent`。MCU 侧 LEDC 的 GPIO 高电平比例 = `100 - dutyPercent`。
@@ -37,11 +42,11 @@ C3 也没有内部 VDD 通道（`soc_caps.h` 无 `ADC_CHANNEL_VDD`；ADC2 仅 GP
 ```rust
 pub const SCHEMA_VERSION: u32 = 1;
 pub const CONFIG_MAX_BYTES: usize = 4096;
-pub const WIFI_MAX_BYTES: usize = 256;
+pub const WIFI_MAX_BYTES: usize = 256; // 旧凭据格式上限，不代表 1.1.4 的 WIFI 特征可写
 pub const CONTROL_MAX_BYTES: usize = 256;
 pub const STATUS_MAX_BYTES: usize = 1024;
 pub const OTA_IMAGE_MAX_BYTES: u32 = 1_966_080; // 1.875 MiB
-pub const FIRMWARE_VERSION: &str = "1.1.3";
+pub const FIRMWARE_VERSION: &str = env!("CARGO_PKG_VERSION"); // 1.1.4 对应的包版本
 ```
 
 ### 2.1 `thermal_core::ntc`
@@ -80,7 +85,7 @@ pub struct Node { pub temperature_c: f32, pub duty_percent: f32 }
 
 /// 低于首节点取首节点占空比，高于末节点取末节点占空比，中间线性插值。
 pub fn interpolate(nodes: &[Node], temperature_c: f32) -> f32;
-pub fn validate(nodes: &[Node]) -> Result<(), ConfigError>; // 2..=16、温度严格递增且在 -40..=150、占空比 0..=100
+pub fn validate(nodes: &[Node]) -> Result<(), ConfigError>; // 2..=16、温度严格递增且在 0..=90、占空比 0..=100
 ```
 
 ### 2.3 `thermal_core::config`
@@ -98,7 +103,11 @@ impl OutputId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum OutputMode { TwoWire, FourWire, IndependentPwm }
+pub enum OutputMode { TwoWire, ThreeWire, FourWire, IndependentPwm }
+impl OutputMode {
+    /// 2/3 线：没有第 4 脚控制脚，速度只能由 EN 斩波调节（也是"无独立 PWM 通道"的判据）。
+    pub const fn chopped(self) -> bool;
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutputConfig {
@@ -145,14 +154,15 @@ pub enum ConfigError {
     Groups,             // 组集合、归属或重复错误
     TachOutput,         // tachOutput 不在组内
     Frequency,          // 频率 0 或 > 40000，或组内频率不一致
+    FanEnGroup,         // 任一只风扇为 2/3 线（EN 斩波）时，两只风扇不在同一个组
     MinStart,           // > 100
     Ppr,                // 0 或 > 16
     Curve,              // 节点数量/单调性/范围
     DeviceName,         // 名称长度 1..=24 个 UTF-8 字符
-    OverTemp,           // 超温门限超出 -40..=150
+    OverTemp,           // 超温门限超出 0..=90
     NtcSupply,          // 供电毫伏超出 2500..=3600
     ControlOp,          // CONTROL 对象未知 op/字段/版本不符
-    WifiCredentials,    // Wi-Fi 凭据对象字段/长度/编码非法
+    WifiCredentials,    // 旧路由器凭据格式错误；1.1.4 不在 GATT 中处理此对象
 }
 impl ConfigError { pub fn code(self) -> &'static str; }
 ```
@@ -161,9 +171,12 @@ impl ConfigError { pub fn code(self) -> &'static str; }
 - `outputs` 必须恰好为 `fan_a`、`fan_b`、`pump` 各一次，顺序不限。
 - 每个物理输出必须且只能属于一个组；组的 `outputs` 非空且不重复。
 - 组内所有输出 `frequency_hz` 必须一致。
+- 任一只风扇的输出模式为 `two_wire`/`three_wire`（EN 斩波）时，`fan_a` 与 `fan_b` 必须属于同一个组，否则返回 `ConfigError::FanEnGroup`（两只风扇共用 `FAN_EN`，只能有一个斩波档位）。`pump` 有独立 `PUMP_EN`，不受此限。
 - 名称按 Unicode 字符数（`chars().count()`）计 1..=24，且 UTF-8 编码后不超过 96 字节（`deviceName` 与 CONTROL 的 `rename.name` 同一规则）。
 
 ### 2.4 `thermal_core::protocol`
+
+热点开关 `wifi.setEnabled` 由固件无线控制通道处理；消息格式、持久化 ACK 与回读语义见对外协议。
 
 ```rust
 pub const WRITE_START: u8 = 0x01;
@@ -205,7 +218,7 @@ pub enum ControlOp { Rename(String), OtaAuthorize }
 /// 未知 op、缺失/多余字段、版本不符、名称非法、超长一律整体拒绝。
 pub fn parse_control(json: &str) -> Result<ControlOp, ConfigError>;
 
-/// Wi-Fi 凭据对象：{"ssid":"...","password":"..."}，无 schemaVersion。
+/// 旧路由器凭据对象：{"ssid":"...","password":"..."}，1.1.4 的无线模块不接收或加载。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiCredentials { pub ssid: String, pub password: String }
 /// SSID 1..=32 个 UTF-8 字节；整个 JSON <= WIFI_MAX_BYTES；未知字段拒绝。
@@ -284,12 +297,12 @@ impl Faults {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputCommand {
-    pub duty_percent: f32,   // 经最小启动占空比修正后的接口释放比例
-    pub pwm_active: bool,    // false 表示只做电源启停
-    pub power: bool,         // 电源 EN 状态
+    pub duty_percent: f32,   // 经最小启动占空比修正后的占空比：4 线 = 接口释放比例，2/3 线 = EN 斩波占空比
+    pub pwm_active: bool,    // false 表示组内输出都没有独立的第 4 脚 PWM 通道（全部走 EN 斩波）
+    pub power: bool,         // 上电请求（2/3 线即斩波占空比 > 0）
 }
 
-/// 求某组在给定温度下的输出命令：故障或超温时风扇组 100%；two_wire 只做启停。
+/// 求某组在给定温度下的输出命令：故障或超温时风扇组 100%（4 线 = 释放 100%，2/3 线 = 斩波 100%）。
 pub fn group_command(config: &DeviceConfig, group: &GroupConfig, temperature_c: Option<f32>, faults: Faults) -> OutputCommand;
 
 /// 温度不可用且非故障时（例如启动初期）安全默认：风扇 100%、水泵按缺液保护关闭。
@@ -298,7 +311,7 @@ pub fn output_command(config: &DeviceConfig, group: &GroupConfig, temperature_c:
 /// RPM = 60 * count / (window_secs * ppr)；count=0 返回 0；ppr=0 返回 None。
 pub fn rpm_from_count(count: u32, window_ms: u32, ppr: u8) -> Option<u32>;
 
-/// 应用最小启动占空比：0 保持 0，非 0 且小于门限时抬升到门限。
+/// 应用最小启动占空比：0 保持 0，非 0 且小于门限时抬升到门限。对所有 mode 生效（2/3 线同样需要）。
 pub fn apply_min_start(duty_percent: f32, min_start_percent: u8) -> f32;
 ```
 
@@ -343,25 +356,76 @@ pub const RECORD_MAGIC: [u8; 4] = *b"TCFG";
 pub const STORE_VERSION: u8 = 1;
 ```
 
+### 2.9 `thermal_core::channel`
+
+LEDC 通道挂载计划：开机时按各输出的 `mode` 决定，运行期不变（改 `mode` 必须重启）。
+`thermal-controller` 的 `hw::pwm` 按本计划建通道，`hw::power` 按本计划决定哪路 EN 交给 LEDC。
+
+```rust
+pub const OUTPUT_COUNT: usize = 3;   // 顺序同 OutputId::ALL：fan_a、fan_b、pump
+
+/// 单路 LEDC 通道的挂载目标与写入语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelRoute {
+    ControlPin,          // 第 4 脚控制脚：写"接口释放比例"（反相开漏）
+    FanEn,               // 共用 FAN_EN（GPIO6）：写"导通占空比"（非反相）
+    PumpEn,              // PUMP_EN（GPIO5）：写"导通占空比"（非反相）
+    ReleasedControlPin,  // 2/3 线里不占用 EN 的那只风扇：通道保留在原控制脚并恒释放
+}
+impl ChannelRoute {
+    pub const fn chopped(self) -> bool;             // !ControlPin
+    pub const fn release_semantics(self) -> bool;   // ControlPin | ReleasedControlPin
+    pub const fn as_str(self) -> &'static str;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelPlan { /* routes: [ChannelRoute; 3] */ }
+impl ChannelPlan {
+    /// 全部挂第 4 脚控制脚。
+    pub const fn all_control_pins() -> Self;
+    /// 按 `mode` 求计划：第一个 2/3 线风扇占用 FAN_EN，泵占用 PUMP_EN，其余保持控制脚。
+    pub fn for_config(config: &DeviceConfig) -> Self;
+    pub fn route(&self, index: usize) -> Option<ChannelRoute>;
+    pub fn routes(&self) -> [ChannelRoute; 3];
+    pub fn chopped(&self, index: usize) -> bool;
+    pub fn fan_en_chopped(&self) -> bool;   // GPIO6 是否交给 LEDC
+    pub fn pump_en_chopped(&self) -> bool;  // GPIO5 是否交给 LEDC
+}
+
+/// 共用 FAN_EN 的斩波占空比：2/3 线风扇取自己的曲线占空比，4 线风扇只要上电就要求 100%，
+/// 取最大值（安全侧，不让任何一只欠供电），返回 0..=100；非有限输入按 0（断电）处理。
+pub fn fan_en_duty_percent(chopped: [bool; 2], duty_percent: [f32; 2], fan_powered: bool) -> f32;
+```
+
+- `ChannelPlan: PartialEq`：`Shared::apply_config` 用它比较"配置要求的挂载 vs 当前硬件的挂载"，
+  不一致（`mode` 改动）就置 `restart_required`。
+- 违反"任一只风扇为 2/3 线时两只风扇必须同组"的配置在 `DeviceConfig::validate` 阶段返回
+  `ConfigError::FanEnGroup`，不会走到这里。
+- 输入侧约定：`fan_en_duty_percent` 的 `chopped`/`duty_percent` 只覆盖两只**风扇**（下标 0/1），
+  `fan_powered` 是它们"是否上电"的 OR（与 `app::tick` 的 `fan_power` 一致）。
+
 ## 3. `thermal-controller` 模块边界
 
 ```text
 src/main.rs            入口：时钟/堆/RTOS 启动、任务创建、本地温控主循环
-src/hw/pwm.rs          LEDC 三路 PWM，duty_percent -> (100 - duty) 的 GPIO 高电平比例
+src/hw/pwm.rs          LEDC 三路 PWM：按 `ChannelPlan` 挂第 4 脚控制脚（释放比例）或 EN 脚（斩波占空比）
 src/hw/ntc.rs          ADC1_CH3 采样（多次平均），Vs 取配置 ntcSupplyMv（默认 3300 mV）
 src/hw/tach.rs         三路测速：GPIO 边沿中断计数（ESP32-C3 无 PCNT 外设），窗口 1000 ms，每脉冲只计一个边沿
-src/hw/power.rs        GPIO5/GPIO6 电源 EN，默认低
+src/hw/power.rs        GPIO5/GPIO6 电源 EN，默认低；斩波中的那路 EN 交给 LEDC，本结构不再驱动
 src/hw/buzzer.rs       GPIO7 蜂鸣器
-src/hw/uart.rs         UART0 行命令；DOWNLOAD -> GPIO9 拉低 + 软件复位
+src/hw/uart.rs         UART0 行命令；DOWNLOAD -> 尝试拉低 GPIO9 并复位，ACK 不证明 ROM 握手
 src/app.rs             共享状态与温控 tick：读取配置 -> 采样 -> control -> 输出
-src/store.rs           storage 分区持久化（双槽 + CRC：配置 + Wi-Fi 凭据 + BLE bond）
+src/store.rs           storage 分区双槽 + CRC：配置、BLE bond 与独立的热点开关记录；不碰旧凭据槽
 src/ota.rs             镜像写入 inactive 槽、校验、切槽、首启确认与回滚
 src/radio/mod.rs       esp-radio 初始化（feature = "radio"）
 src/radio/ble.rs       GATT 服务、分帧读写、bonding/加密
-src/radio/wifi.rs      STA 连接、IP 上报
-src/radio/http.rs      POST /api/v1/ota 上传服务
+src/radio/wifi.rs      仅 AP：热点启停、会话凭据、DHCP 与实际运行状态
+src/radio/http.rs      仅在设备热点提供 HTTP 排障与 OTA 上传
 ```
 
-- `feature = "radio"` 控制无线模块编译；关闭时必须仍能构建并通过温控/串口相关测试。
+- `feature = "radio"` 控制无线模块编译；关闭时必须仍能构建并通过温控/串口相关测试。详细 BLE 日志默认不编译，调试时额外启用 `ble-trace`。
+- `wifi.setEnabled` 的成功 ACK 以开关设定已保存为准；无有效记录默认关闭。无线任务单独报告 `wifi.apActive` 与启动失败 `wifi.error`，关闭后释放 `WifiController`，不运行 STA。
+- 旧 `WIFI` 特征保留原 GATT 布局但拒绝写入。开关双槽不改变已有数据布局，旧路由器凭据槽不读取、不删除。
 - 主机可测的应用逻辑一律放进 `thermal-core`，控制器只做 IO 与粘合。
-- 所有硬件初始化顺序：先 GPIO5/GPIO6 拉低、蜂鸣器关闭，再配置 PWM（初始化后各 PWM 口释放）。
+- 所有硬件初始化顺序：先 GPIO5/GPIO6 拉低、蜂鸣器关闭，再配置 PWM。PWM 初始化时按 `ChannelPlan` 把需要斩波的 EN 从 `Power` 移交给 LEDC（`Power::take_fan_en` / `take_pump_en`）：移交前焊盘已经是"输出使能 + 低电平"，移交只把它冻结成 LEDC 的输出信号，因此即使 LEDC 初始化失败，两路 EN 也保持低电平。初始化完成后 4 线控制脚释放、斩波 EN 为 0%（断电）。
+- `Shared::apply_config` 在 PWM 可用时比较"配置频率 vs 硬件频率"**以及**"配置挂载计划 vs 硬件挂载计划"（`ChannelPlan`），任一不一致就置 `restart_required`；PWM 不可用时一律不置（避免无意义的重启循环）。

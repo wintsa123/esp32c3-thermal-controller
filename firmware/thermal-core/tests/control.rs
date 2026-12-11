@@ -164,7 +164,7 @@ fn pump_is_never_forced_to_full_speed_by_sensor_faults() {
 }
 
 #[test]
-fn two_wire_group_only_switches_power() {
+fn two_wire_group_only_chops_the_shared_en() {
     let mut config = DeviceConfig::defaults();
     for output in &mut config.outputs {
         output.mode = OutputMode::TwoWire;
@@ -173,16 +173,26 @@ fn two_wire_group_only_switches_power() {
 
     let group = config.group("fan_group").expect("组存在");
     let stopped = group_command(&config, group, Some(25.0), no_faults());
+    // 2 线没有独立的第 4 脚 PWM 通道：调速只能由共用 EN 斩波承担。
     assert!(!stopped.pwm_active);
     assert_eq!(stopped.duty_percent, 0.0);
     assert!(!stopped.power);
 
+    // 曲线 40 °C → 40%，即共用 EN 的斩波占空比（0 = 断电，与 4 线同样是"断电"）。
     let running = group_command(&config, group, Some(40.0), no_faults());
     assert!(!running.pwm_active);
-    assert!(running.duty_percent > 0.0);
+    assert_eq!(running.duty_percent, 40.0);
     assert!(running.power);
 
-    // 组内混合模式：只要有非 two_wire 输出就驱动 PWM
+    // minStartPercent 在 2/3 线同样生效（低占空比可能无法起转）。
+    let below_min = group_command(&config, group, Some(30.0), no_faults());
+    assert_eq!(below_min.duty_percent, 25.0);
+    assert!(below_min.power);
+
+    let full = group_command(&config, group, Some(90.0), no_faults());
+    assert_eq!(full.duty_percent, 100.0);
+
+    // 组内混合模式：只要有非 two_wire 输出走第 4 脚控制脚，就仍标记为独立 PWM。
     let mut config = DeviceConfig::defaults();
     config
         .outputs

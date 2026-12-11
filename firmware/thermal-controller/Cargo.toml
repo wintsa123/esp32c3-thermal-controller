@@ -43,6 +43,7 @@ embassy-time = { version = "0.5.2", optional = true }
 
 [features]
 default = []
+ble-trace = ["radio"]
 radio = [
     "dep:esp-radio",
     "dep:esp-rtos",

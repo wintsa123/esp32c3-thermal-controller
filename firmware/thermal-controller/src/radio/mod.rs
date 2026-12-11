@@ -9,10 +9,12 @@ use alloc::string::String;
 use esp_bootloader_esp_idf::{
     ota_updater::OtaUpdater,
     partitions::{
-        read_partition_table, AppPartitionSubType, FlashStorage, PARTITION_TABLE_MAX_LEN,
+        AppPartitionSubType, FlashStorage, PARTITION_TABLE_MAX_LEN, read_partition_table,
     },
 };
-use thermal_core::config::DeviceConfig;
+use thermal_core::config::{DeviceConfig, OutputId, replace_curves};
+use thermal_core::control::OperationInterlock;
+use thermal_core::fan_test::{self, FanMode};
 use thermal_core::ota::{TokenError, UploadToken};
 use thermal_core::status::OtaState;
 
@@ -24,7 +26,8 @@ pub mod diag;
 pub mod http;
 pub mod wifi;
 
-use wifi::WifiCredentials;
+use crate::store::Storage;
+use wifi::HotspotCredentials;
 
 /// 无线网络协议栈所需的套接字数量（HTTP OTA 上传使用）。
 pub const NET_SOCKETS: usize = wifi::NET_SOCKETS;
@@ -44,16 +47,24 @@ pub struct Mailbox {
     pub config: Option<DeviceConfig>,
     /// `Shared::config` 已被就地修改（例如 rename），需要重新持久化。
     pub persist_config: bool,
-    /// 待持久化的 Wi-Fi 凭据原文（协议 JSON，已校验）。
-    pub wifi_json: Option<String>,
-    /// 待交给 Wi-Fi 任务的凭据（已解析）。
-    pub wifi_credentials: Option<WifiCredentials>,
 }
 
 impl Mailbox {
+    fn config_in_flight(&self) -> bool {
+        self.config.is_some() || self.persist_config
+    }
+
     /// 空邮箱。
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+fn interlock(shared: &Shared, mailbox: &Mailbox) -> OperationInterlock {
+    OperationInterlock {
+        ota: shared.ota_busy(),
+        temporary_fan: shared.temporary_busy(),
+        config_pending: mailbox.config_in_flight(),
     }
 }
 
@@ -67,6 +78,10 @@ pub fn status_json(shared: &Shared) -> Option<String> {
     let mut report = base_status_value(shared)?;
     let root = report.as_object_mut()?;
 
+    root.insert(
+        "temporaryFan".into(),
+        serde_json::to_value(&shared.temporary_fan).ok()?,
+    );
     let wifi_status = &shared.wifi_provisioning;
     let ap = wifi_status.active_credentials();
     // 用 `as_object_mut` 而不是 `Value` 下标赋值：下标赋值在目标不是对象时会 panic
@@ -134,56 +149,118 @@ fn base_status_value(shared: &Shared) -> Option<serde_json::Value> {
 }
 
 /// BLE 侧动作 → 共享状态 / [`Mailbox`]。
-pub struct BleBridge<'a> {
+pub struct BleBridge<'a, 'd> {
     shared: &'a RefCell<Shared>,
     mailbox: &'a RefCell<Mailbox>,
     token: &'a RefCell<UploadToken>,
+    storage: Option<&'a Storage>,
+    flash: &'a RefCell<FlashStorage<'d>>,
 }
 
-impl<'a> BleBridge<'a> {
+impl<'a, 'd> BleBridge<'a, 'd> {
     /// 借用共享状态、邮箱与设备唯一令牌。
     pub fn new(
         shared: &'a RefCell<Shared>,
         mailbox: &'a RefCell<Mailbox>,
         token: &'a RefCell<UploadToken>,
+        storage: Option<&'a Storage>,
+        flash: &'a RefCell<FlashStorage<'d>>,
     ) -> Self {
         Self {
             shared,
             mailbox,
             token,
+            storage,
+            flash,
         }
     }
 }
 
-impl ble::BleHandlers for BleBridge<'_> {
+impl BleBridge<'_, '_> {
+    fn config_write_allowed(&self) -> bool {
+        let shared = self.shared.borrow();
+        interlock(&shared, &self.mailbox.borrow()).idle()
+    }
+}
+
+impl ble::BleHandlers for BleBridge<'_, '_> {
     fn config_json(&mut self) -> Result<String, ()> {
         self.shared.borrow().config.to_json().map_err(|_| ())
     }
 
     fn apply_config(&mut self, json: &str) -> Result<(), ()> {
-        // 同步校验（未知字段/版本/越界一律整体拒绝），应用与持久化交给主循环。
-        let config = DeviceConfig::from_json(json).map_err(|_| ())?;
-        self.mailbox.borrow_mut().config = Some(config);
-        Ok(())
-    }
-
-    fn apply_wifi_credentials(
-        &mut self,
-        credentials: &WifiCredentials,
-        raw_json: &str,
-    ) -> Result<(), ()> {
-        // 凭据不得回显：这里只转交，不打印、不写进状态对象。
-        let mut mailbox = self.mailbox.borrow_mut();
-        mailbox.wifi_json = Some(String::from(raw_json));
-        mailbox.wifi_credentials = Some(credentials.clone());
+        if !self.config_write_allowed() {
+            return Err(());
+        }
+        if let Ok(config) = DeviceConfig::from_json(json) {
+            self.mailbox.borrow_mut().config = Some(config);
+            return Ok(());
+        }
+        // 以设备当前配置构造候选；只有持久化成功才替换，回读不会把失败误报为成功。
+        let mut shared = self.shared.borrow_mut();
+        let candidate = replace_curves(&shared.config, json).map_err(|_| ())?;
+        if candidate != shared.config {
+            self.storage
+                .ok_or(())?
+                .save_config(&mut self.flash.borrow_mut(), &candidate)
+                .map_err(|_| ())?;
+            shared.replace_config(candidate);
+        }
         Ok(())
     }
 
     fn status_json(&mut self) -> Result<String, ()> {
-        status_json(&self.shared.borrow()).ok_or(())
+        let mut shared = self.shared.borrow_mut();
+        if shared.upload_token.is_some()
+            && !shared.ota_busy()
+            && !self
+                .token
+                .borrow()
+                .is_active(embassy_time::Instant::now().as_secs())
+        {
+            shared.upload_token = None;
+            // 取消或未提交的 OTA 不应让界面在令牌过期后永久禁用临时控制。
+            if shared.ota_state == OtaState::Authorized {
+                shared.ota_state = OtaState::Idle;
+            }
+        }
+        status_json(&shared).ok_or(())
+    }
+
+    fn history_json(&mut self, output: OutputId) -> Result<String, ()> {
+        self.shared.borrow().history.snapshot(output).ok_or(())
+    }
+
+    fn start_fan(&mut self, mode: FanMode, output: OutputId) -> Result<(), ()> {
+        if !self.config_write_allowed()
+            || self
+                .token
+                .borrow()
+                .is_active(embassy_time::Instant::now().as_secs())
+        {
+            return Err(());
+        }
+        let mut shared = self.shared.borrow_mut();
+        if !shared.temporary_allowed()
+            || !fan_test::can_override(&shared.config, mode, output, shared.automatic_fan_power())
+        {
+            return Err(());
+        }
+        shared
+            .temporary_fan
+            .start(mode, output)
+            .then_some(())
+            .ok_or(())
+    }
+
+    fn stop_fan(&mut self) {
+        self.shared.borrow_mut().temporary_fan.stop();
     }
 
     fn rename(&mut self, name: &str) -> Result<(), ()> {
+        if !self.config_write_allowed() {
+            return Err(());
+        }
         // `thermal_core::protocol::parse_control` 已校验 1..=24 个字符，
         // 这里就地生效（不依赖 PWM），持久化交给主循环。
         self.shared.borrow_mut().config.device_name = String::from(name);
@@ -192,17 +269,29 @@ impl ble::BleHandlers for BleBridge<'_> {
     }
 
     fn set_wifi_enabled(&mut self, enabled: bool) -> Result<(), ()> {
-        let mut shared = self.shared.borrow_mut();
-        if shared.wifi_provisioning.enabled != enabled && shared.ota_busy() {
-            // 切换 AP/STA 模式会中断连接，不在正在升级时切换。
-            return Err(());
+        {
+            let shared = self.shared.borrow();
+            if shared.wifi_provisioning.enabled == enabled {
+                return Ok(()); // 状态相同：不磨损 Flash，也不重新生成凭据。
+            }
+            if shared.ota_busy() || shared.temporary_busy() {
+                return Err(());
+            }
         }
-        shared.wifi_provisioning.set_enabled(enabled);
+        // 先持久化再 ACK；写失败保留原请求状态，App 可重试。
+        self.storage
+            .ok_or(())?
+            .save_hotspot_enabled(&mut self.flash.borrow_mut(), enabled)
+            .map_err(|_| ())?;
+        self.shared
+            .borrow_mut()
+            .wifi_provisioning
+            .set_enabled(enabled);
         Ok(())
     }
 
     fn authorize_ota(&mut self) -> Result<(), ()> {
-        if self.shared.borrow().ota_busy() {
+        if !self.config_write_allowed() {
             // 避免覆盖在途会话状态或它已经校验过的 HTTP 令牌。
             return Err(());
         }
@@ -228,28 +317,18 @@ impl ble::BleHandlers for BleBridge<'_> {
     }
 }
 
-/// 持久化层 → Wi-Fi 任务（凭据注入 + IPv4 上报）。
+/// ESP 的持久化开关请求 → Wi-Fi 任务；驱动运行状态反向同步到 BLE。
 pub struct WifiBridge<'a> {
     shared: &'a RefCell<Shared>,
-    mailbox: &'a RefCell<Mailbox>,
 }
 
 impl<'a> WifiBridge<'a> {
-    /// 借用共享状态与邮箱。
-    pub fn new(shared: &'a RefCell<Shared>, mailbox: &'a RefCell<Mailbox>) -> Self {
-        Self { shared, mailbox }
+    pub fn new(shared: &'a RefCell<Shared>) -> Self {
+        Self { shared }
     }
 }
 
-impl wifi::CredentialSource for WifiBridge<'_> {
-    fn pending(&mut self) -> Option<WifiCredentials> {
-        self.mailbox.borrow_mut().wifi_credentials.take()
-    }
-
-    fn has_pending(&self) -> bool {
-        self.mailbox.borrow().wifi_credentials.is_some()
-    }
-
+impl wifi::HotspotSource for WifiBridge<'_> {
     fn provisioning_request(&self) -> wifi::ProvisioningRequest {
         self.shared.borrow().wifi_provisioning.request()
     }
@@ -257,7 +336,7 @@ impl wifi::CredentialSource for WifiBridge<'_> {
     fn report_provisioning(
         &mut self,
         request: wifi::ProvisioningRequest,
-        active: Option<&WifiCredentials>,
+        active: Option<&HotspotCredentials>,
         error: Option<&'static str>,
     ) {
         self.shared
@@ -270,10 +349,12 @@ impl wifi::CredentialSource for WifiBridge<'_> {
         !self.shared.borrow().ota_busy()
     }
 
-    fn report(&mut self, state: wifi::WifiState) {
-        let mut shared = self.shared.borrow_mut();
-        shared.wifi_connected = state.connected;
-        shared.ipv4 = state.ipv4_string();
+    fn disable_hotspot(&mut self) {
+        // 空闲超时自动关闭：等价于 App 下发 `wifi.setEnabled(false)`。
+        self.shared
+            .borrow_mut()
+            .wifi_provisioning
+            .disable_after_idle();
     }
 }
 
@@ -312,15 +393,21 @@ pub struct OtaBridge<'a, 'd> {
     shared: &'a RefCell<Shared>,
     flash: &'a RefCell<FlashStorage<'d>>,
     session: Option<crate::ota::Session>,
+    mailbox: &'a RefCell<Mailbox>,
 }
 
 impl<'a, 'd> OtaBridge<'a, 'd> {
     /// 借用共享状态与 flash。
-    pub fn new(shared: &'a RefCell<Shared>, flash: &'a RefCell<FlashStorage<'d>>) -> Self {
+    pub fn new(
+        shared: &'a RefCell<Shared>,
+        flash: &'a RefCell<FlashStorage<'d>>,
+        mailbox: &'a RefCell<Mailbox>,
+    ) -> Self {
         Self {
             shared,
             flash,
             session: None,
+            mailbox,
         }
     }
 }
@@ -377,8 +464,11 @@ fn check_ota_target(flash: &mut FlashStorage<'_>) -> Result<(), http::OtaError> 
 impl http::OtaUpdate for OtaBridge<'_, '_> {
     fn begin(&mut self, image_len: u32) -> Result<(), http::OtaError> {
         // 三个入口在同一 executor 上协作运行；检查与占用之间没有 await。
-        if self.shared.borrow().ota_busy() {
-            return Err(http::OtaError::Busy);
+        {
+            let shared = self.shared.borrow();
+            if shared.restart_required || !interlock(&shared, &self.mailbox.borrow()).idle() {
+                return Err(http::OtaError::Busy);
+            }
         }
         let mut flash = self.flash.borrow_mut();
         check_ota_target(&mut flash)?;
@@ -448,8 +538,6 @@ pub struct Pending {
     pub config: Option<DeviceConfig>,
     /// `Shared::config` 需要重新持久化。
     pub persist_config: bool,
-    /// 待持久化的 Wi-Fi 凭据原文。
-    pub wifi_json: Option<String>,
 }
 
 /// 取出邮箱里的持久化/应用待办（凭据解析结果留给 Wi-Fi 任务）。
@@ -458,6 +546,5 @@ pub fn take_pending(mailbox: &RefCell<Mailbox>) -> Pending {
     Pending {
         config: mailbox.config.take(),
         persist_config: core::mem::take(&mut mailbox.persist_config),
-        wifi_json: mailbox.wifi_json.take(),
     }
 }

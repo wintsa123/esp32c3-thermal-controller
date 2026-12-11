@@ -7,7 +7,9 @@
 //!    初始化之前；
 //! 3. UART0 控制台（115200 8N1，救援入口）；
 //! 4. flash + 持久化记录 → 读配置（无记录则用协议默认）；
-//! 5. LEDC 三路 PWM（频率来自配置，完成后各口释放）；
+//! 5. LEDC 三路 PWM：频率与**通道挂载**都来自配置 —— `four_wire`/`independent_pwm` 挂第 4 脚
+//!    控制脚（完成后释放），`two_wire`/`three_wire` 改挂 EN 脚做斩波（完成后 0% = 断电）；
+//!    需要斩波的 EN 在这一步从 `Power` 移交给 LEDC；
 //! 6. 测速 GPIO 中断、NTC ADC；
 //! 7. OTA 首启确认 / 未确认回滚（"最小硬件初始化 + 配置读取"之后）；
 //! 8. 主循环：低延迟轮询 UART 行命令 + 每 250 ms 一次本地温控 tick。
@@ -65,14 +67,14 @@ use esp_hal::{
 // `#[ram(reclaimed)]` 属性由 esp-hal 导出（无线构建的堆取自 bootloader 回收区）。
 #[cfg(feature = "radio")]
 use esp_hal::ram;
-use thermal_core::{DeviceConfig, config::OutputId, protocol};
+use thermal_core::{DeviceConfig, channel::ChannelPlan, config::OutputId, protocol};
 
 use app::Shared;
 use hw::{
     buzzer::Buzzer,
     ntc::Ntc,
     power::Power,
-    pwm::Pwm,
+    pwm::{EnPins, Pwm},
     tach,
     uart::Console,
 };
@@ -95,6 +97,14 @@ const LOAD_EN_MASK: u32 = (1 << 5) | (1 << 6);
 /// GPIO 寄存器（裸地址访问：panic 时不能依赖任何 HAL 状态）。
 const GPIO_OUT_W1TC: *mut u32 = (0x6000_4000 + 0x0c) as *mut u32;
 const GPIO_ENABLE_W1TS: *mut u32 = (0x6000_4000 + 0x24) as *mut u32;
+/// `GPIO_FUNC0_OUT_SEL_CFG`：每脚 +4，GPIO5 → +0x14、GPIO6 → +0x18。
+const GPIO_FUNC_OUT_SEL_CFG: *mut u32 = (0x6000_4000 + 0x554) as *mut u32;
+/// 把焊盘的输出信号选回 `GPIO_OUT_REG`（ESP32-C3 `SIG_GPIO_OUT_IDX` = 128）。
+///
+/// 2/3 线负载的 EN 由 LEDC 经 GPIO 矩阵斩波：此时焊盘跟随 LEDC 波形，
+/// 只写 `GPIO_OUT_W1TC` 改不了 EN 电平，必须先把输出选择改回 GPIO，
+/// 才能像 4 线模式那样"panic 即断电"（`oen_sel=0`：输出使能仍由 `GPIO_ENABLE` 决定）。
+const SIG_GPIO_OUT_IDX: u32 = 128;
 
 /// UART0：FIFO 写口与状态寄存器（`txfifo_cnt` 在 bit 16..24）。
 const UART0_FIFO: *mut u32 = 0x6000_0000 as *mut u32;
@@ -104,13 +114,16 @@ const UART0_STATUS: *const u32 = (0x6000_0000 + 0x1c) as *const u32;
 ///
 /// 1. 用裸寄存器把 GPIO5/GPIO6 拉低并强制输出——三路负载立即断电，
 ///    不依赖已经可能不一致的 HAL 状态；panic 若发生在初始化之前，这两脚本就是输入，
-///    强制拉低同样安全。
+///    强制拉低同样安全。斩波中的 EN 由 LEDC 驱动，所以先把输出选择改回 GPIO
+///    （`SIG_GPIO_OUT_IDX`），否则拉低 `GPIO_OUT` 不会改变 EN 电平。
 /// 2. 轮询 UART0 TX FIFO 把 panic 信息打出去（有界自旋，写不出去也不卡死）。
 /// 3. `software_reset()`：重新走安全默认初始化。因为 esp-hal 关闭了所有看门狗，
 ///    这里必须自己复位，否则设备会带着"负载断电但永不恢复"的状态停住。
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     unsafe {
+        core::ptr::write_volatile(GPIO_FUNC_OUT_SEL_CFG.add(5), SIG_GPIO_OUT_IDX);
+        core::ptr::write_volatile(GPIO_FUNC_OUT_SEL_CFG.add(6), SIG_GPIO_OUT_IDX);
         core::ptr::write_volatile(GPIO_OUT_W1TC, LOAD_EN_MASK);
         core::ptr::write_volatile(GPIO_ENABLE_W1TS, LOAD_EN_MASK);
     }
@@ -308,32 +321,63 @@ impl<'d> App<'d> {
             }
         };
 
-        // ---- 4. PWM：频率来自配置，完成后各口释放 ----
+        // ---- 4. PWM：频率与通道挂载都来自配置，完成后各口释放 / 各 EN 断电 ----
         let frequencies = [
             app::frequency_of(&config, OutputId::FanA),
             app::frequency_of(&config, OutputId::FanB),
             app::frequency_of(&config, OutputId::Pump),
         ];
+        // 通道挂载按 `mode` 在开机时决定（`thermal_core::channel`）：2/3 线负载的 EN 交给 LEDC
+        // 斩波，其余 EN 仍由 `Power` 直接驱动。移交前 `Power::new` 已把两路 EN 驱动为低，
+        // 且 `into_peripheral_output` 冻结焊盘配置，因此即使 LEDC 初始化失败，两路 EN 仍是低电平。
+        let plan = ChannelPlan::for_config(&config);
+        let en = EnPins {
+            fan: if plan.fan_en_chopped() {
+                power.take_fan_en()
+            } else {
+                None
+            },
+            pump: if plan.pump_en_chopped() {
+                power.take_pump_en()
+            } else {
+                None
+            },
+        };
+        log(
+            &mut console,
+            format_args!(
+                "power: FAN_EN={} PUMP_EN={}（direct=GPIO 直接驱动，chopped=由 LEDC 斩波）\r\n",
+                if power.fans_direct() { "direct" } else { "chopped" },
+                if power.pump_direct() { "direct" } else { "chopped" },
+            ),
+        );
         let pwm = match Pwm::new(
             peripherals.LEDC,
             peripherals.GPIO4,
             peripherals.GPIO18,
             peripherals.GPIO19,
+            plan,
+            en,
             frequencies,
         ) {
             Ok(pwm) => {
                 log(
                     &mut console,
                     format_args!(
-                        "pwm: fan_a={}Hz fan_b={}Hz pump={}Hz，各口已释放\r\n",
-                        frequencies[0], frequencies[1], frequencies[2]
+                        "pwm: fan_a={}Hz fan_b={}Hz pump={}Hz；挂载 fan_a={} fan_b={} pump={}（release=第 4 脚控制脚，fan_en/pump_en=EN 斩波）\r\n",
+                        frequencies[0],
+                        frequencies[1],
+                        frequencies[2],
+                        plan.route(0).map_or("-", |route| route.as_str()),
+                        plan.route(1).map_or("-", |route| route.as_str()),
+                        plan.route(2).map_or("-", |route| route.as_str()),
                     ),
                 );
                 Some(pwm)
             }
             Err(_) => {
                 // 频率超出 LEDC 可表示范围（配置校验应已拦住）或 LEDC 初始化失败：
-                // 保持所有负载断电，并在主循环里报警。
+                // 保持所有负载断电（移交的 EN 焊盘仍是低电平），并在主循环里报警。
                 log(&mut console, format_args!("pwm: 初始化失败，负载保持断电\r\n"));
                 None
             }
@@ -374,6 +418,17 @@ impl<'d> App<'d> {
         // ---- 8. 共享状态 ----
         let mut shared = Shared::new(config);
         shared.hardware_fault = pwm.is_none();
+        #[cfg(feature = "radio")]
+        if let Some(storage) = storage.as_ref() {
+            // 热点**上电一律关闭**：只有用户在 App 里显式打开才会开启，且空闲 10 分钟自动关闭
+            // （见 `radio::wifi::HOTSPOT_IDLE_TIMEOUT`）。
+            //
+            // 这里刻意**不**恢复持久化的开关值：设备重启/断电恢复后不该自己把热点带起来
+            // （旧固件曾把开关持久化为 true，导致刚烧完固件热点就是开的）。
+            // `wifi.setEnabled` 仍会写入持久化槽位，仅用于记录用户最后一次的选择。
+            let _last_choice = storage.load_hotspot_enabled(&mut flash);
+            shared.wifi_provisioning.set_enabled(false);
+        }
 
         Self {
             shared: RefCell::new(shared),
@@ -428,13 +483,15 @@ impl<'d> App<'d> {
         #[cfg(feature = "radio")]
         while let Some(line) = crate::radio::diag::pop_for_uart() {
             if let Some(console) = self.console.borrow_mut().as_mut() {
-                let _ = core::fmt::Write::write_fmt(console, format_args!("ble: {}\r\n", line));
+                let _ = core::fmt::Write::write_fmt(console, format_args!("{}\r\n", line));
             }
         }
 
         // 本地温控 tick
         let now_ms = start.elapsed().as_millis();
-        if now_ms.saturating_sub(*last_tick_ms) >= TICK_MS {
+        if now_ms.saturating_sub(*last_tick_ms) >= TICK_MS
+            || self.shared.borrow().temporary_update_due(now_ms)
+        {
             // 传给 tick 的是**未截断**的真实间隔：测速窗口必须与实际计数的脉冲区间一致，
             // 否则卡顿一次（例如一次 flash 扇区擦写）就会让 RPM 按 1 s 窗口换算而虚高数倍。
             let elapsed = now_ms.saturating_sub(*last_tick_ms);
@@ -453,7 +510,7 @@ impl<'d> App<'d> {
                 ntc: &mut ntc,
                 tach: &mut tach,
             };
-            app::tick(&mut self.shared.borrow_mut(), &mut io, elapsed_ms);
+            app::tick(&mut self.shared.borrow_mut(), &mut io, elapsed_ms, now_ms);
             drop(io);
 
             // 上板诊断：每 8 个 tick（2 秒）打印一次采样电压、温度与故障，
@@ -518,8 +575,7 @@ impl<'d> App<'d> {
 
     /// 无线：把 BLE 投递的配置/凭据落到持久化层并应用。
     ///
-    /// 校验已经在 BLE 侧同步完成（`DeviceConfig::from_json` / `parse_wifi_credentials`），
-    /// 这里只做「应用 + 持久化」，因此每次至多一次 flash 写，不阻塞温控。
+    /// CONFIG 校验在 BLE 侧同步完成，这里应用并持久化。
     #[cfg(feature = "radio")]
     fn drain_mailbox(&self) {
         let pending = radio::take_pending(&self.mailbox);
@@ -538,17 +594,6 @@ impl<'d> App<'d> {
                 .apply_config(config.clone(), pwm.as_ref());
             drop(pwm);
             self.persist_config(&config);
-        }
-
-        if let Some(json) = pending.wifi_json {
-            if let Some(storage) = self.storage.as_ref() {
-                let mut flash = self.flash.borrow_mut();
-                match storage.save_wifi(&mut flash, json.as_bytes()) {
-                    Ok(()) => self.log(format_args!("wifi: 凭据已保存\r\n")),
-                    // 凭据内容不得回显，只报失败。
-                    Err(_) => self.log(format_args!("wifi: 凭据保存失败\r\n")),
-                }
-            }
         }
     }
 
@@ -591,32 +636,21 @@ impl<'d> App<'d> {
         use radio::{
             ble,
             http::{OtaServer, HTTP_PORT},
-            wifi::{self, Wifi},
-            BleBridge, OtaBridge, TokenBridge, WifiBridge,
+            wifi, BleBridge, OtaBridge, TokenBridge, WifiBridge,
         };
 
         // 大对象放堆上：trouble-host 的 HostResources 与网络栈资源都不适合放任务栈。
-        let sta_resources: &'static mut embassy_net::StackResources<{ radio::NET_SOCKETS }> =
-            Box::leak(Box::new(embassy_net::StackResources::new()));
         let ap_resources: &'static mut embassy_net::StackResources<{ radio::NET_SOCKETS }> =
             Box::leak(Box::new(embassy_net::StackResources::new()));
         let ble_resources: &'static mut ble::Resources = Box::leak(Box::new(ble::Resources::new()));
 
-        // ---- Wi-Fi STA / AP ----
+        // ---- ESP 热点网络栈（关闭时不初始化 Wi-Fi 控制器） ----
         let Some(wifi_peripheral) = self.wifi_peripheral.borrow_mut().take() else {
             self.log(format_args!("wifi: WIFI 外设已被取用\r\n"));
             self.control_loop_async().await
         };
         let seed = esp_hal::rng::Rng::new().random() as u64;
-        let (mut wifi, mut sta_runner, mut ap_runner) =
-            match Wifi::new(wifi_peripheral, sta_resources, ap_resources, seed) {
-                Ok(pair) => pair,
-                Err(_) => {
-                    self.log(format_args!("wifi: 控制器初始化失败\r\n"));
-                    self.control_loop_async().await
-                }
-            };
-        let (sta, ap) = wifi.stacks();
+        let (ap, mut ap_runner, ap_mac) = wifi::stack(ap_resources, seed);
 
         // ---- BLE GATT peripheral ----
         let Some(bt_peripheral) = self.bt_peripheral.borrow_mut().take() else {
@@ -640,30 +674,18 @@ impl<'d> App<'d> {
         let token = RefCell::new(thermal_core::ota::UploadToken::new());
 
         // 适配器借用共享单元，所有动态借用均不会跨越 await。
-        let mut ble_bridge = BleBridge::new(&self.shared, &self.mailbox, &token);
-        let mut wifi_bridge = WifiBridge::new(&self.shared, &self.mailbox);
-        let mut sta_token = TokenBridge::new(&token);
+        let mut ble_bridge = BleBridge::new(
+            &self.shared,
+            &self.mailbox,
+            &token,
+            self.storage.as_ref(),
+            &self.flash,
+        );
+        let mut wifi_bridge = WifiBridge::new(&self.shared);
         let mut ap_token = TokenBridge::new(&token);
-        let mut sta_ota = OtaBridge::new(&self.shared, &self.flash);
-        let mut ap_ota = OtaBridge::new(&self.shared, &self.flash);
-        let mut ble_ota = OtaBridge::new(&self.shared, &self.flash);
+        let mut ap_ota = OtaBridge::new(&self.shared, &self.flash, &self.mailbox);
+        let mut ble_ota = OtaBridge::new(&self.shared, &self.flash, &self.mailbox);
 
-        // 上电先把已保存的凭据交给 Wi-Fi 任务（未配网则等待 BLE 写入）。
-        if let Some(storage) = self.storage.as_ref() {
-            let stored = {
-                let mut flash = self.flash.borrow_mut();
-                storage.load_wifi(&mut flash)
-            };
-            if let Some(json) = stored {
-                if let Ok(parsed) = thermal_core::protocol::parse_wifi_credentials(&json) {
-                    self.mailbox.borrow_mut().wifi_credentials =
-                        Some(radio::wifi::WifiCredentials {
-                            ssid: parsed.ssid,
-                            password: parsed.password,
-                        });
-                }
-            }
-        }
         self.log(format_args!(
             "radio: 已启动（每 {} ms 轮询本地温控）\r\n",
             IDLE_MS
@@ -672,8 +694,8 @@ impl<'d> App<'d> {
         embassy_futures::join::join5(
             // 本地温控与无线状态无关。
             self.control_loop_async(),
-            // STA 网络栈使用 DHCP 客户端；热点网络栈为手机分配地址。
-            embassy_futures::join::join3(sta_runner.run(), ap_runner.run(), wifi::serve_dhcp(ap)),
+            // 热点网络栈为手机分配本地地址。
+            embassy_futures::join::join(ap_runner.run(), wifi::serve_dhcp(ap)),
             // BLE GATT peripheral（加密 + bonding）。
             ble::run(
                 &mut ble_bridge,
@@ -682,21 +704,12 @@ impl<'d> App<'d> {
                 radio_controller,
                 ble_resources,
             ),
-            // 分别监控 STA 与 AP 接口；上传授权和槽写入互斥由共享层管理。
-            embassy_futures::join::join(
-                async {
-                    OtaServer::new(&mut sta_token, &mut sta_ota)
-                        .serve(sta, HTTP_PORT)
-                        .await
-                },
-                async {
-                    OtaServer::new(&mut ap_token, &mut ap_ota)
-                        .serve(ap, HTTP_PORT)
-                        .await
-                },
-            ),
-            // STA 连接、热点开关与状态上报。
-            wifi.run(&mut wifi_bridge),
+            async {
+                OtaServer::new(&mut ap_token, &mut ap_ota)
+                    .serve(ap, HTTP_PORT)
+                    .await
+            },
+            wifi::run(wifi_peripheral, ap, ap_mac, &mut wifi_bridge),
         )
         .await;
 

@@ -1,8 +1,10 @@
-//! 管理 STA 连接和按需启停的 ESP 配网热点；热点凭据不持久化。
+//! AP-only：只在用户开启时初始化 Wi-Fi，不创建 STA 接口，不连接路由器。
+
+use core::cell::Cell;
 
 use alloc::{format, string::String};
-use core::fmt::Write as _;
 
+use critical_section::Mutex;
 use embassy_futures::select::{select, Either};
 use embassy_net::{
     udp::{PacketMetadata, UdpSocket},
@@ -11,59 +13,34 @@ use embassy_net::{
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::peripherals::WIFI;
 use esp_radio::wifi::{
-    ap::AccessPointConfig, sta::StationConfig, AuthenticationMethodConfig, Config, Interface,
-    WifiController, WifiError,
+    ap::AccessPointConfig, AuthenticationMethodConfig, Bandwidth, Config, ControllerConfig,
+    Interface, WifiController, WifiError,
 };
+use thermal_core::dhcp::{dhcp_reply, AP_IPV4};
+
+use super::diag;
 
 pub const NET_SOCKETS: usize = 6;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const START_TIMEOUT: Duration = Duration::from_secs(3);
+// 以 0.25 dBm 为单位。ESP32-C3 的射频上限是 20 dBm，对应 80；
+// 驱动默认只给 5 dBm（`esp_wifi_set_max_tx_power(20)`），信号明显偏弱，这里直接拉满。
+const AP_TX_POWER: i8 = 80;
+/// 热点空闲超时：这段时间内既没有 HTTP 请求也没有 DHCP 交互就自动关闭热点。
+///
+/// 固件传输与刷写期间**绝不**触发（见 [`HotspotSource::can_reconfigure`] 返回 false 的两个阶段）。
+const HOTSPOT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub const AP_IPV4_TEXT: &str = "192.168.4.1";
-const AP_IPV4: Ipv4Address = Ipv4Address::new(192, 168, 4, 1);
-const CLIENT_IPV4: Ipv4Address = Ipv4Address::new(192, 168, 4, 2);
 
-/// 设备持久化层提供的 STA 凭据。
 #[derive(Clone)]
-pub struct WifiCredentials {
-    /// SSID，1..=32 个 UTF-8 字节（由 `thermal_core::protocol` 校验）。
+pub struct HotspotCredentials {
     pub ssid: String,
-    /// 口令，允许为空串。
     pub password: String,
 }
 
-impl core::fmt::Debug for WifiCredentials {
-    /// 绝不回显凭据内容。
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("WifiCredentials { ssid: <redacted>, password: <redacted> }")
-    }
-}
-
-/// 对外可见的 Wi-Fi 运行态（`status.wifi`）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct WifiState {
-    /// 是否已关联到 AP。
-    pub connected: bool,
-    /// DHCP 拿到的 IPv4 地址。
-    pub ipv4: Option<[u8; 4]>,
-}
-
-impl WifiState {
-    /// `"192.168.1.25"`；未连接或未拿到地址时为 `None`。
-    pub fn ipv4_string(&self) -> Option<String> {
-        let octets = self.ipv4?;
-        let mut out = String::with_capacity(15);
-        let _ = write!(
-            out,
-            "{}.{}.{}.{}",
-            octets[0], octets[1], octets[2], octets[3]
-        );
-        Some(out)
-    }
-}
-
-/// 热点开关是运行态。代号用于识别两个轮询之间发生的关闭再打开。
+/// 热点开关的持久化值与当前 AP 运行态分开。代号用于识别两个轮询之间发生的关闭再打开。
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProvisioningRequest {
     enabled: bool,
@@ -74,7 +51,7 @@ pub struct ProvisioningRequest {
 pub struct ProvisioningStatus {
     pub enabled: bool,
     generation: u32,
-    active: Option<(ProvisioningRequest, WifiCredentials)>,
+    active: Option<(ProvisioningRequest, HotspotCredentials)>,
     pub error: Option<&'static str>,
 }
 
@@ -98,7 +75,7 @@ impl ProvisioningStatus {
         self.active.is_some()
     }
 
-    pub fn active_credentials(&self) -> Option<&WifiCredentials> {
+    pub fn active_credentials(&self) -> Option<&HotspotCredentials> {
         let (started, credentials) = self.active.as_ref()?;
         (self.enabled && self.request() == *started).then_some(credentials)
     }
@@ -106,7 +83,7 @@ impl ProvisioningStatus {
     pub fn report(
         &mut self,
         request: ProvisioningRequest,
-        active: Option<&WifiCredentials>,
+        active: Option<&HotspotCredentials>,
         error: Option<&'static str>,
     ) {
         // 运行态跟随驱动，而不是随开关请求提前改变；请求版本只控制口令可见性。
@@ -117,260 +94,158 @@ impl ProvisioningStatus {
             self.error = error;
         }
     }
-}
 
-/// 把 STA 凭据与热点开关注入无线任务；只有热点口令允许经加密状态特征回显。
-pub trait CredentialSource {
-    fn pending(&mut self) -> Option<WifiCredentials>;
-    fn has_pending(&self) -> bool;
-    fn report(&mut self, state: WifiState);
-    fn provisioning_request(&self) -> ProvisioningRequest;
-    fn report_provisioning(
-        &mut self,
-        request: ProvisioningRequest,
-        active: Option<&WifiCredentials>,
-        error: Option<&'static str>,
-    );
-    fn can_reconfigure(&self) -> bool;
-}
-
-pub struct Wifi<'d> {
-    controller: WifiController<'d>,
-    sta: Stack<'d>,
-    ap: Stack<'d>,
-    ap_mac: [u8; 6],
-}
-
-impl<'d> Wifi<'d> {
-    /// 单控制器驱动 STA DHCP 客户端及独立 AP 静态网段；两个 Runner 都必须被轮询。
-    pub fn new(
-        wifi: WIFI<'d>,
-        sta_resources: &'d mut StackResources<NET_SOCKETS>,
-        ap_resources: &'d mut StackResources<NET_SOCKETS>,
-        random_seed: u64,
-    ) -> Result<(Self, Runner<'d, Interface>, Runner<'d, Interface>), WifiError> {
-        let controller = WifiController::new(wifi, Default::default())?;
-        let (sta, sta_runner) = embassy_net::new(
-            Interface::station(),
-            embassy_net::Config::dhcpv4(Default::default()),
-            sta_resources,
-            random_seed,
-        );
-        let ap_interface = Interface::access_point();
-        let ap_mac = ap_interface.mac_address();
-        let (ap, ap_runner) = embassy_net::new(
-            ap_interface,
-            embassy_net::Config::ipv4_static(StaticConfigV4 {
-                address: Ipv4Cidr::new(AP_IPV4, 24),
-                gateway: None,
-                dns_servers: Default::default(),
-            }),
-            ap_resources,
-            random_seed.rotate_left(32),
-        );
-        Ok((
-            Self {
-                controller,
-                sta,
-                ap,
-                ap_mac,
-            },
-            sta_runner,
-            ap_runner,
-        ))
-    }
-
-    pub fn stacks(&self) -> (Stack<'d>, Stack<'d>) {
-        (self.sta, self.ap)
-    }
-
-    pub async fn run(&mut self, source: &mut dyn CredentialSource) -> ! {
-        let mut sta_config = None;
-        let mut applied = ProvisioningRequest::default();
-        let mut desired = applied;
-        let mut settings = None;
-        let mut ap_reported = false;
-        let mut observed_sta = WifiState::default();
-        let mut retry_config_at = Instant::now();
-        let mut connect_at = Instant::now();
-        let mut reconnect_sta = false;
-        let mut reconfigure = false;
-        loop {
-            let requested = source.provisioning_request();
-            if requested != desired {
-                desired = requested;
-                settings = desired.enabled.then(|| provision_credentials(self.ap_mac));
-                retry_config_at = Instant::now();
-                reconfigure = true;
-            }
-
-            if source.can_reconfigure() {
-                if let Some(credentials) = source.pending() {
-                    match station_config(&credentials) {
-                        Ok(config) => {
-                            sta_config = Some(config);
-                            reconnect_sta = true;
-                            retry_config_at = Instant::now();
-                            reconfigure = true;
-                        }
-                        // 凭据本身非法（SSID 或口令超出 esp-radio 的长度上限）。
-                        // **不能**把 `sta_config` 置回 `None`：下面的 `station()` 会退化成
-                        // `StationConfig::default()`（空 SSID + 开放网络），把已经连上的
-                        // 路由器配置覆盖掉，而 `wifi.error` 还是空的——用户只会看到"Wi-Fi 掉了"。
-                        Err(_) => {
-                            // `error` 非空时 `ProvisioningStatus::report` 不会改写 `active`，
-                            // 因此传 `None` 不会清掉正在回显的热点凭据。
-                            source.report_provisioning(
-                                desired,
-                                None,
-                                Some("wifi_credentials_invalid"),
-                            );
-                            // 保留上一次可用配置；不置 reconfigure，避免用空配置重配。
-                        }
-                    }
-                }
-                if reconfigure && Instant::now() >= retry_config_at {
-                    let station = || Config::Station(sta_config.clone().unwrap_or_default());
-                    // 同一模式的 set_config 不会停旧热点；换密码时先退出 AP 模式，踢出旧客户端。
-                    let result = if applied.enabled && desired.enabled && applied != desired {
-                        self.controller.set_config(&station())
-                    } else if reconnect_sta {
-                        let _ = embassy_time::with_timeout(
-                            POLL_INTERVAL,
-                            self.controller.disconnect_async(),
-                        )
-                        .await;
-                        Ok(())
-                    } else {
-                        Ok(())
-                    };
-                    if !source.can_reconfigure() {
-                        continue;
-                    }
-                    let result = result.and_then(|()| {
-                        let config = match &settings {
-                            Some(credentials) => {
-                                let ap = access_point_config(credentials)?;
-                                match sta_config.clone() {
-                                    Some(sta) => Config::AccessPointStation(sta, ap),
-                                    None => Config::AccessPoint(ap),
-                                }
-                            }
-                            None => station(),
-                        };
-                        self.controller.set_config(&config)
-                    });
-                    if result.is_ok() {
-                        applied = desired;
-                        ap_reported = false;
-                        reconnect_sta = false;
-                        reconfigure = false;
-                        connect_at = Instant::now();
-                        source.report_provisioning(applied, None, None);
-                    } else {
-                        retry_config_at = Instant::now() + RETRY_INTERVAL;
-                        source.report_provisioning(desired, None, Some("wifi_config_failed"));
-                    }
-                }
-            }
-
-            report_link_states(
-                self.sta,
-                self.ap,
-                source,
-                applied,
-                settings.as_ref(),
-                &mut observed_sta,
-                &mut ap_reported,
-            );
-            if !reconfigure
-                && sta_config.is_some()
-                && !self.controller.is_connected()
-                && Instant::now() >= connect_at
-            {
-                let start = Instant::now();
-                let _ = select(self.controller.connect_async(), async {
-                    loop {
-                        Timer::after(POLL_INTERVAL).await;
-                        if source.provisioning_request() != applied
-                            || (source.can_reconfigure() && source.has_pending())
-                            || start.elapsed() >= CONNECT_TIMEOUT
-                        {
-                            break;
-                        }
-                        report_link_states(
-                            self.sta,
-                            self.ap,
-                            source,
-                            applied,
-                            settings.as_ref(),
-                            &mut observed_sta,
-                            &mut ap_reported,
-                        );
-                    }
-                })
-                .await;
-                connect_at = Instant::now() + RETRY_INTERVAL;
-            }
-            Timer::after(POLL_INTERVAL).await;
+    /// 空闲超时自动关闭热点：等价于 App 下发 `wifi.setEnabled(false)`，并记录原因。
+    ///
+    /// 关掉之后 `apActive` 为 `false`、凭据不再回显；用户可在 App 里重新打开。
+    pub fn disable_after_idle(&mut self) {
+        if self.enabled {
+            self.enabled = false;
+            self.generation = self.generation.wrapping_add(1);
+            self.error = Some("wifi_idle_timeout");
         }
     }
 }
 
-fn report_link_states(
-    sta: Stack<'_>,
+/// 热点"有人用"的时间戳：HTTP 请求与 DHCP 交互都会刷新它。
+///
+/// 用静态量而不是放到 `Shared` 里：写入方是 HTTP/DHCP 任务，读取方是 Wi-Fi 任务，
+/// 只在临界区里存/取一个 `Instant`，没有借用与顺序问题。
+static LAST_ACTIVITY: Mutex<Cell<Option<Instant>>> = Mutex::new(Cell::new(None));
+
+/// 刷新"有人在用热点"的时间（HTTP 请求、DHCP 交互、热点刚起来时调用）。
+pub fn note_activity() {
+    critical_section::with(|cs| LAST_ACTIVITY.borrow(cs).set(Some(Instant::now())));
+}
+
+/// 距离上次活动过了多久；从未记录过时按"刚活动过"处理。
+fn idle_for() -> Duration {
+    critical_section::with(|cs| match LAST_ACTIVITY.borrow(cs).get() {
+        Some(last) => Instant::now().saturating_duration_since(last),
+        None => Duration::from_secs(0),
+    })
+}
+
+/// BLE 读取实际运行状态；只有在 AP 已起来时才公布本次会话的凭据。
+pub trait HotspotSource {
+    fn provisioning_request(&self) -> ProvisioningRequest;
+    fn report_provisioning(
+        &mut self,
+        request: ProvisioningRequest,
+        active: Option<&HotspotCredentials>,
+        error: Option<&'static str>,
+    );
+    fn can_reconfigure(&self) -> bool;
+    /// 空闲超时：由 Wi-Fi 任务请求关闭热点（等价于 App 下发 `wifi.setEnabled(false)`）。
+    fn disable_hotspot(&mut self);
+}
+
+pub fn stack<'d>(
+    resources: &'d mut StackResources<NET_SOCKETS>,
+    seed: u64,
+) -> (Stack<'d>, Runner<'d, Interface>, [u8; 6]) {
+    let interface = Interface::access_point();
+    let mac = interface.mac_address();
+    let (stack, runner) = embassy_net::new(
+        interface,
+        embassy_net::Config::ipv4_static(StaticConfigV4 {
+            address: Ipv4Cidr::new(Ipv4Address::from_octets(AP_IPV4), 24),
+            gateway: None,
+            dns_servers: Default::default(),
+        }),
+        resources,
+        seed,
+    );
+    (stack, runner, mac)
+}
+
+pub async fn run(
+    mut wifi: WIFI<'_>,
     ap: Stack<'_>,
-    source: &mut dyn CredentialSource,
-    request: ProvisioningRequest,
-    settings: Option<&WifiCredentials>,
-    previous_sta: &mut WifiState,
-    previous_ap: &mut bool,
-) {
-    let ipv4 = if sta.is_link_up() {
-        sta.config_v4()
-            .map(|config| config.address.address().octets())
-    } else {
-        None
-    };
-    let observed = WifiState {
-        connected: ipv4.is_some(),
-        ipv4,
-    };
-    if *previous_sta != observed {
-        *previous_sta = observed;
-        source.report(observed);
-    }
-    let ap_up = request.enabled && ap.is_link_up() && ap.is_config_up();
-    if *previous_ap != ap_up {
-        *previous_ap = ap_up;
-        source.report_provisioning(request, settings.filter(|_| ap_up), None);
+    mac: [u8; 6],
+    source: &mut dyn HotspotSource,
+) -> ! {
+    loop {
+        let request = source.provisioning_request();
+        if !request.enabled || !source.can_reconfigure() {
+            Timer::after(POLL_INTERVAL).await;
+            continue;
+        }
+
+        let settings = provision_credentials(mac);
+        let mut controller = match start(wifi.reborrow(), &settings) {
+            Ok(controller) => controller,
+            Err(error) => {
+                diag::push(format_args!("wifi: AP start failed: {:?}", error));
+                source.report_provisioning(request, None, Some("wifi_start_failed"));
+                wait_retry(source, request).await;
+                continue;
+            }
+        };
+        // 可选的射频参数失败不应把已经起来的 AP 强制关掉。
+        if let Err(error) = controller.set_max_tx_power(AP_TX_POWER) {
+            diag::push(format_args!("wifi: TX power not applied: {:?}", error));
+        }
+        let bandwidth = controller
+            .bandwidths()
+            .and_then(|current| controller.set_bandwidths(current.with_2_4(Bandwidth::_20MHz)));
+        if let Err(error) = bandwidth {
+            diag::push(format_args!("wifi: HT20 not applied: {:?}", error));
+        }
+
+        let started = Instant::now();
+        // 热点刚起来时算一次活动：这样"开了但一直没人连"也会在超时后自动关闭。
+        note_activity();
+        let mut reported_up = false;
+        let failed = loop {
+            if source.provisioning_request() != request && source.can_reconfigure() {
+                break false;
+            }
+            let is_up = ap.is_link_up() && ap.is_config_up();
+            if is_up && !reported_up {
+                source.report_provisioning(request, Some(&settings), None);
+                diag::push(format_args!("wifi: AP active"));
+                reported_up = true;
+            } else if !is_up
+                && (reported_up || started.elapsed() >= START_TIMEOUT)
+                && source.can_reconfigure()
+            {
+                break true;
+            }
+            // 空闲超时：这段时间没有 HTTP 请求也没有 DHCP 交互 → 自动关闭热点。
+            //
+            // `can_reconfigure()` 为假表示固件传输/校验/切槽正在进行，此时**绝不**关闭：
+            // 那会直接打断上传。传输结束后计时从当前活动时间继续。
+            if reported_up && source.can_reconfigure() && idle_for() >= HOTSPOT_IDLE_TIMEOUT {
+                diag::push(format_args!("wifi: 热点空闲超时，自动关闭"));
+                source.disable_hotspot();
+                break false;
+            }
+            Timer::after(POLL_INTERVAL).await;
+        };
+        // Driver 的 Drop 会 stop + deinit；BLE 持有自己的 radio guard，不受影响。
+        drop(controller);
+        source.report_provisioning(request, None, None);
+        diag::push(format_args!("wifi: AP stopped"));
+        if failed {
+            source.report_provisioning(request, None, Some("wifi_ap_link_down"));
+            wait_retry(source, request).await;
+        }
     }
 }
 
-fn station_config(credentials: &WifiCredentials) -> Result<StationConfig, WifiError> {
-    Ok(StationConfig::default()
-        .with_ssid(
-            credentials
-                .ssid
-                .as_str()
-                .try_into()
-                .map_err(|_| WifiError::InvalidArguments)?,
-        )
-        .with_authentication(if credentials.password.is_empty() {
-            AuthenticationMethodConfig::Open
-        } else {
-            AuthenticationMethodConfig::Wpa2Personal(
-                credentials
-                    .password
-                    .as_str()
-                    .try_into()
-                    .map_err(|_| WifiError::InvalidArguments)?,
-            )
-        }))
+async fn wait_retry(source: &dyn HotspotSource, request: ProvisioningRequest) {
+    let deadline = Instant::now() + RETRY_INTERVAL;
+    while source.provisioning_request() == request && Instant::now() < deadline {
+        Timer::after(POLL_INTERVAL).await;
+    }
 }
 
-fn access_point_config(credentials: &WifiCredentials) -> Result<AccessPointConfig, WifiError> {
-    Ok(AccessPointConfig::default()
+fn start<'d>(
+    wifi: WIFI<'d>,
+    credentials: &HotspotCredentials,
+) -> Result<WifiController<'d>, WifiError> {
+    let ap = AccessPointConfig::default()
         .with_ssid(
             credentials
                 .ssid
@@ -385,20 +260,29 @@ fn access_point_config(credentials: &WifiCredentials) -> Result<AccessPointConfi
                 .try_into()
                 .map_err(|_| WifiError::InvalidArguments)?,
         ))
-        .with_max_connections(1))
+        .with_max_connections(1);
+    WifiController::new(
+        wifi,
+        ControllerConfig::default().with_initial_config(Config::AccessPoint(ap)),
+    )
 }
 
-fn provision_credentials(mac: [u8; 6]) -> WifiCredentials {
+fn provision_credentials(mac: [u8; 6]) -> HotspotCredentials {
     let rng = esp_hal::rng::Rng::new();
-    // BLE 已开启，硬件 RNG 有 RF 熵源。拒绝不能整除的尾部区间，避免取模偏差。
+    // BLE 持有 RF 熵源。拒绝不能整除的尾部区间，避免取模偏差。
     let code = loop {
         let sample = rng.random();
         if sample < 4_200_000_000 {
             break sample % 100_000_000;
         }
     };
-    WifiCredentials {
-        ssid: format!("ThermalCtl-{:02X}{:02X}{:02X}", mac[3], mac[4], mac[5]),
+    // 本轮 SSID 使用独立随机后缀，不让手机拿上一次的 Wi-Fi 密码重连。
+    let session = rng.random() & 0xff_ffff;
+    HotspotCredentials {
+        ssid: format!(
+            "ThermalCtl-{:02X}{:02X}{:02X}-{session:06X}",
+            mac[3], mac[4], mac[5]
+        ),
         password: format!("{code:08}"),
     }
 }
@@ -416,7 +300,8 @@ pub async fn serve_dhcp(ap: Stack<'_>) -> ! {
     loop {
         ap.wait_link_up().await;
         let mut socket = UdpSocket::new(ap, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
-        if socket.bind(DHCP_SERVER_PORT).is_err() {
+        if let Err(error) = socket.bind(DHCP_SERVER_PORT) {
+            diag::push(format_args!("wifi: DHCP bind failed: {:?}", error));
             Timer::after(RETRY_INTERVAL).await;
             continue;
         }
@@ -428,99 +313,20 @@ pub async fn serve_dhcp(ap: Stack<'_>) -> ! {
                 continue;
             }
             if let Some(destination) = dhcp_reply(&packet[..len], &mut reply) {
-                let _ = embassy_time::with_timeout(
+                // DHCP 交互算"有人在用热点"，刷新空闲计时。
+                note_activity();
+                let result = embassy_time::with_timeout(
                     POLL_INTERVAL,
-                    socket.send_to(&reply, (destination, DHCP_CLIENT_PORT)),
+                    socket.send_to(
+                        &reply,
+                        (Ipv4Address::from_octets(destination), DHCP_CLIENT_PORT),
+                    ),
                 )
                 .await;
+                if !matches!(result, Ok(Ok(()))) {
+                    diag::push(format_args!("wifi: DHCP send failed: {:?}", result));
+                }
             }
         }
     }
-}
-
-/// DHCP DISCOVER → OFFER，REQUEST → ACK/NAK；忽略指向其他服务器的 REQUEST。
-fn dhcp_reply(request: &[u8], reply: &mut [u8; 300]) -> Option<Ipv4Address> {
-    const OPTIONS: usize = 240;
-    const MAGIC: [u8; 4] = [99, 130, 83, 99];
-    // Ethernet BOOTREQUEST；不支持外部 DHCP relay。
-    if request.get(..4)? != [1, 1, 6, 0]
-        || request.get(24..28)? != [0; 4]
-        || request.get(236..240)? != MAGIC
-    {
-        return None;
-    }
-    let mut message = None;
-    let mut requested_ip = None;
-    let mut server = None;
-    let mut options = &request[OPTIONS..];
-    let mut end = false;
-    while let Some((&kind, rest)) = options.split_first() {
-        options = rest;
-        match kind {
-            0 => continue,
-            255 => {
-                end = true;
-                break;
-            }
-            _ => {}
-        }
-        let (&len, rest) = options.split_first()?;
-        let (value, remaining) = rest.split_at_checked(usize::from(len))?;
-        options = remaining;
-        match (kind, value) {
-            (53, [value]) if message.is_none() => message = Some(*value),
-            (50, [a, b, c, d]) if requested_ip.is_none() => {
-                requested_ip = Some(Ipv4Address::new(*a, *b, *c, *d))
-            }
-            (54, [a, b, c, d]) if server.is_none() => {
-                server = Some(Ipv4Address::new(*a, *b, *c, *d))
-            }
-            (50 | 53 | 54, _) => return None,
-            _ => {}
-        }
-    }
-    if !end || server.is_some_and(|address| address != AP_IPV4) {
-        return None;
-    }
-    let ciaddr = Ipv4Address::new(request[12], request[13], request[14], request[15]);
-    let response_type = match message? {
-        1 => 2,
-        3 if requested_ip.unwrap_or(ciaddr) == CLIENT_IPV4 => 5,
-        3 => 6,
-        _ => return None,
-    };
-    reply.fill(0);
-    reply[..4].copy_from_slice(&[2, 1, 6, 0]);
-    reply[4..8].copy_from_slice(&request[4..8]); // xid
-    reply[10..12].copy_from_slice(&request[10..12]); // flags
-    reply[28..44].copy_from_slice(&request[28..44]); // chaddr
-    reply[236..OPTIONS].copy_from_slice(&MAGIC);
-    let ip = AP_IPV4.octets();
-    reply[OPTIONS..OPTIONS + 9].copy_from_slice(&[
-        53,
-        1,
-        response_type,
-        54,
-        4,
-        ip[0],
-        ip[1],
-        ip[2],
-        ip[3],
-    ]);
-    if response_type == 6 {
-        reply[OPTIONS + 9] = 255;
-    } else {
-        reply[16..20].copy_from_slice(&CLIENT_IPV4.octets()); // yiaddr
-                                                              // Lease 为 3,600 秒；子网掩码 /24。不提供路由或 DNS。
-        reply[OPTIONS + 9..OPTIONS + 22]
-            .copy_from_slice(&[51, 4, 0, 0, 14, 16, 1, 4, 255, 255, 255, 0, 255]);
-    }
-    // 地址尚未生效时以广播发回（不能依赖 ARP）；续租时可以单播。
-    Some(
-        if response_type == 5 && ciaddr == CLIENT_IPV4 && request[10] & 0x80 == 0 {
-            ciaddr
-        } else {
-            Ipv4Address::BROADCAST
-        },
-    )
 }

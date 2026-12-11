@@ -1,7 +1,7 @@
 //! BLE GATT peripheral：加密/bonding 的配置、Wi-Fi 配网、状态与控制特征。
 //!
 //! 对外行为严格对齐 `protocol/README.md`：
-//! - 服务 `a34f0000-7b8c-4d1a-9e22-6f83e0d10000` 的五个特征全部要求加密（bonding 由此建立）。
+//! - 服务 `a34f0000-7b8c-4d1a-9e22-6f83e0d10000` 的业务特征全部要求加密（bonding 由此建立）；旧 WIFI 保留句柄但拒写。
 //! - 不使用 GATT 通知 / CCCD；读取一律「先写单字节 `0x03` 建快照，再反复读」。
 //! - 分帧全部走 `thermal_core::protocol`：`0x01 + u16 LE 长度` / `0x02 + 1..=19 字节`，
 //!   读响应 `0x04`(有后续) / `0x05`(末帧) + 1..=19 字节。
@@ -22,19 +22,27 @@ use esp_bootloader_esp_idf::partitions::FlashStorage;
 use esp_radio::ble::controller::BleConnector;
 use heapless::Vec as HeaplessVec;
 use thermal_core::protocol::{
-    self, FrameError, WriteAssembler, WriteProgress, CMD_SNAPSHOT, READ_LAST, READ_MORE,
+    self, CMD_SNAPSHOT, FrameError, READ_LAST, READ_MORE, WriteAssembler, WriteProgress,
 };
 use thermal_core::{CONFIG_MAX_BYTES, CONTROL_MAX_BYTES, STATUS_MAX_BYTES, WIFI_MAX_BYTES};
+use thermal_core::{config::OutputId, fan_test::FanMode};
 use trouble_host::{
     att::{AttClient, AttReq},
     prelude::*,
 };
 
-use super::diag;
 use super::http::{OtaError, OtaUpdate};
-use super::wifi::WifiCredentials;
 use crate::store::Storage;
-use thermal_core::{status::OtaState, OTA_IMAGE_MAX_BYTES};
+use thermal_core::{OTA_IMAGE_MAX_BYTES, status::OtaState};
+
+// 默认不运行 BLE 的逐帧、配对与广播日志；仅排障固件恢复它们。
+macro_rules! ble_trace {
+    ($args:expr) => {
+        if cfg!(feature = "ble-trace") {
+            super::diag::push(format_args!("ble: {}", $args));
+        }
+    };
+}
 
 // UUID 常量：`#[gatt_service]` / `#[characteristic]` 宏只接受字符串字面量，
 // 因此这些常量不参与宏展开，仅作为固件侧的可读清单（与 `protocol/README.md` 一致）。
@@ -44,7 +52,7 @@ pub const SERVICE_UUID: &str = "a34f0000-7b8c-4d1a-9e22-6f83e0d10000";
 /// 配置特征（读写，≤4096）。
 #[allow(dead_code)]
 pub const CONFIG_UUID: &str = "a34f0001-7b8c-4d1a-9e22-6f83e0d10000";
-/// Wi-Fi 特征（写，≤256，仅 `{"ssid","password"}`）。
+/// 占位：保持升级前后的 GATT 特征句柄稳定，不再接受家庭网络凭据。
 #[allow(dead_code)]
 pub const WIFI_UUID: &str = "a34f0002-7b8c-4d1a-9e22-6f83e0d10000";
 /// 状态特征（读写，≤1024，仅接受单字节 `0x03` 快照）。
@@ -74,12 +82,12 @@ const ADVERTISED_NAME: &str = "ThermalCtl";
 pub enum Role {
     /// CONFIG：读写。
     Config,
-    /// WIFI：只写。
-    Wifi,
     /// STATUS：读写（写仅接受单字节 `0x03`）。
     Status,
     /// CONTROL：只写。
     Control,
+    /// HISTORY：写选择命令，读单路分片快照。
+    History,
 }
 
 /// 一片 GATT 写的处理结果。
@@ -91,6 +99,7 @@ pub enum Chunk {
     Json(String),
     /// 单字节 `0x03`：为该特征建立读快照。
     Snapshot,
+    HistorySnapshot(OutputId),
 }
 
 /// 单个特征的读/写会话状态。
@@ -114,7 +123,7 @@ impl Channel {
     /// 清除未完成事务与快照（新事务、断连或安全状态丢失时调用）。
     pub fn reset(&mut self) {
         self.assembler.reset();
-        self.snapshot.clear();
+        self.snapshot = Vec::new();
         self.offset = 0;
     }
 
@@ -135,9 +144,8 @@ impl Channel {
     }
 
     /// 建立读快照（`0x03` 之后）。
-    pub fn begin_snapshot(&mut self, json: &[u8]) {
-        self.snapshot.clear();
-        self.snapshot.extend_from_slice(json);
+    pub fn begin_snapshot(&mut self, json: String) {
+        self.snapshot = json.into_bytes();
         self.offset = 0;
     }
 
@@ -148,21 +156,24 @@ impl Channel {
         let mut frame: HeaplessVec<u8, 20> = HeaplessVec::new();
         frame.push(if last { READ_LAST } else { READ_MORE }).ok()?;
         frame.extend_from_slice(&payload).ok()?;
+        if last {
+            self.snapshot = Vec::new();
+            self.offset = 0;
+        }
         Some(frame)
     }
 }
 
-/// 四个特征的会话状态。
+/// 分帧 JSON 特征的会话状态。
 #[derive(Debug)]
 pub struct Sessions {
     /// CONFIG。
     pub config: Channel,
-    /// WIFI。
-    pub wifi: Channel,
     /// STATUS。
     pub status: Channel,
     /// CONTROL。
     pub control: Channel,
+    pub history: Channel,
 }
 
 impl Default for Sessions {
@@ -172,13 +183,13 @@ impl Default for Sessions {
 }
 
 impl Sessions {
-    /// 按协议上限建立四个会话。
+    /// 按协议上限建立会话；HISTORY 不接收分帧写。
     pub fn new() -> Self {
         Self {
             config: Channel::new(CONFIG_MAX_BYTES),
-            wifi: Channel::new(WIFI_MAX_BYTES),
             status: Channel::new(STATUS_MAX_BYTES),
             control: Channel::new(CONTROL_MAX_BYTES),
+            history: Channel::new(0),
         }
     }
 
@@ -186,18 +197,18 @@ impl Sessions {
     pub fn channel(&mut self, role: Role) -> &mut Channel {
         match role {
             Role::Config => &mut self.config,
-            Role::Wifi => &mut self.wifi,
             Role::Status => &mut self.status,
             Role::Control => &mut self.control,
+            Role::History => &mut self.history,
         }
     }
 
     /// 断连或安全状态丢失时清空全部未完成事务（协议要求）。
     pub fn reset_all(&mut self) {
         self.config.reset();
-        self.wifi.reset();
         self.status.reset();
         self.control.reset();
+        self.history.reset();
     }
 }
 
@@ -207,17 +218,11 @@ pub trait BleHandlers {
     fn config_json(&mut self) -> Result<String, ()>;
     /// 校验并应用/持久化配置 JSON；`Err` 会让写请求被拒绝。
     fn apply_config(&mut self, json: &str) -> Result<(), ()>;
-    /// 保存 Wi-Fi 凭据（已由 `thermal_core::protocol` 校验）。
-    ///
-    /// `credentials` 是解析结果，`raw_json` 是协议原文（供持久化层原样保存，避免重新编码）。
-    /// 不得把凭据回显到状态、日志或配置读取中。
-    fn apply_wifi_credentials(
-        &mut self,
-        credentials: &WifiCredentials,
-        raw_json: &str,
-    ) -> Result<(), ()>;
     /// 读取状态 JSON（STATUS 特征的读快照）。
     fn status_json(&mut self) -> Result<String, ()>;
+    fn history_json(&mut self, output: OutputId) -> Result<String, ()>;
+    fn start_fan(&mut self, mode: FanMode, output: OutputId) -> Result<(), ()>;
+    fn stop_fan(&mut self);
     /// 设备重命名。
     fn rename(&mut self, name: &str) -> Result<(), ()>;
     /// 接收 ESP 热点开关请求；是否实际启动由状态快照报告。
@@ -277,6 +282,15 @@ pub struct ThermalService {
         value = HeaplessVec::<u8, OTA_FRAME_MAX>::new()
     )]
     ota: HeaplessVec<u8, OTA_FRAME_MAX>,
+    /// HISTORY：追加在旧特征之后；属性容量是一帧，不是整个快照。
+    #[characteristic(
+        uuid = "a34f0006-7b8c-4d1a-9e22-6f83e0d10000",
+        read,
+        write,
+        permissions(encrypted),
+        value = HeaplessVec::<u8, 20>::new()
+    )]
+    history: HeaplessVec<u8, 20>,
 }
 
 /// GATT 服务端（含 GAP 服务）。
@@ -336,12 +350,12 @@ fn encode_scan_data(name: &str, out: &mut [u8; 31]) -> usize {
 fn role_of(server: &ThermalServer<'_>, handle: u16) -> Option<Role> {
     if handle == server.thermal.config.handle {
         Some(Role::Config)
-    } else if handle == server.thermal.wifi.handle {
-        Some(Role::Wifi)
     } else if handle == server.thermal.status.handle {
         Some(Role::Status)
     } else if handle == server.thermal.control.handle {
         Some(Role::Control)
+    } else if handle == server.thermal.history.handle {
+        Some(Role::History)
     } else {
         None
     }
@@ -362,7 +376,12 @@ fn store_frame(server: &ThermalServer<'_>, role: Role, frame: &[u8]) -> bool {
             value.extend_from_slice(frame).is_ok()
                 && server.thermal.status.set(server, &value).is_ok()
         }
-        Role::Wifi | Role::Control => false,
+        Role::History => {
+            let mut value = HeaplessVec::<u8, 20>::new();
+            value.extend_from_slice(frame).is_ok()
+                && server.thermal.history.set(server, &value).is_ok()
+        }
+        Role::Control => false,
     }
 }
 
@@ -374,36 +393,40 @@ fn commit(
     chunk: Chunk,
 ) -> Result<(), ()> {
     match chunk {
+        Chunk::HistorySnapshot(output) => {
+            sessions
+                .history
+                .begin_snapshot(handlers.history_json(output)?);
+            Ok(())
+        }
         Chunk::Incomplete => Ok(()),
         Chunk::Json(json) => match role {
             Role::Config => handlers.apply_config(&json),
-            Role::Wifi => {
-                let parsed = protocol::parse_wifi_credentials(&json).map_err(|_| ())?;
-                handlers.apply_wifi_credentials(
-                    &WifiCredentials {
-                        ssid: parsed.ssid,
-                        password: parsed.password,
-                    },
-                    &json,
-                )
-            }
             Role::Control => match protocol::parse_control(&json) {
                 Ok(protocol::ControlOp::Rename(name)) => handlers.rename(&name),
                 Ok(protocol::ControlOp::OtaAuthorize) => handlers.authorize_ota(),
-                Err(_) => handlers.set_wifi_enabled(parse_wifi_switch(&json).ok_or(())?),
+                Ok(protocol::ControlOp::WifiSetEnabled(enabled)) => {
+                    handlers.set_wifi_enabled(enabled)
+                }
+                Ok(protocol::ControlOp::FanStart(mode, output)) => handlers.start_fan(mode, output),
+                Ok(protocol::ControlOp::FanStop) => {
+                    handlers.stop_fan();
+                    Ok(())
+                }
+                Err(_) => Err(()),
             },
             // STATUS 只接受单字节 0x03，收到 JSON 一律拒绝。
-            Role::Status => Err(()),
+            Role::Status | Role::History => Err(()),
         },
         Chunk::Snapshot => {
             let json = match role {
                 Role::Config => handlers.config_json()?,
                 Role::Status => handlers.status_json()?,
                 // 只写特征不存在快照读取。
-                Role::Wifi | Role::Control => return Err(()),
+                Role::Control | Role::History => return Err(()),
             };
-            sessions.channel(role).begin_snapshot(json.as_bytes());
-            diag::push(format_args!("快照 {:?} 就绪 {} 字节", role, json.len()));
+            ble_trace!(format_args!("快照 {:?} 就绪 {} 字节", role, json.len()));
+            sessions.channel(role).begin_snapshot(json);
             Ok(())
         }
     }
@@ -434,7 +457,7 @@ async fn service_event(
             // 协议规定每个分片都是一次独立读，因此这里直接拒绝偏移读。
             if let AttClient::Request(AttReq::ReadBlob { offset, .. }) = read.payload().incoming() {
                 if offset != 0 {
-                    diag::push(format_args!("读 {:?} 拒绝偏移读 offset={}", role, offset));
+                    ble_trace!(format_args!("读 {:?} 拒绝偏移读 offset={}", role, offset));
                     if let Ok(reply) = read.reject(AttErrorCode::INVALID_OFFSET) {
                         reply.send().await;
                     }
@@ -452,13 +475,15 @@ async fn service_event(
                     if store_frame(server, role, &bytes) {
                         match read.accept() {
                             Ok(reply) => {
-                                diag::push(format_args!("读 {:?} 应答 {} 字节", role, len));
+                                ble_trace!(format_args!("读 {:?} 应答 {} 字节", role, len));
                                 reply.send().await;
                             }
-                            Err(error) => diag::push(format_args!("读 {:?} 应答失败: {:?}", role, error)),
+                            Err(error) => {
+                                ble_trace!(format_args!("读 {:?} 应答失败: {:?}", role, error))
+                            }
                         }
                     } else {
-                        diag::push(format_args!("读 {:?} 无法写入特征值", role));
+                        ble_trace!(format_args!("读 {:?} 无法写入特征值", role));
                         if let Ok(reply) = read.reject(AttErrorCode::UNLIKELY_ERROR) {
                             reply.send().await;
                         }
@@ -468,7 +493,7 @@ async fn service_event(
                     // 未先写 0x03 建快照，或快照已读完。
                     // 用 `VALUE_NOT_ALLOWED` 而不是 `INVALID_HANDLE`：handle 是合法的，
                     // 只是当前不可读；否则部分手机栈会把该特征当成"不存在"永久隐藏。
-                    diag::push(format_args!("读 {:?} 拒绝（无快照/已读完）", role));
+                    ble_trace!(format_args!("读 {:?} 拒绝（无快照/已读完）", role));
                     if let Ok(reply) = read.reject(AttErrorCode::VALUE_NOT_ALLOWED) {
                         reply.send().await;
                     }
@@ -477,13 +502,19 @@ async fn service_event(
         }
         GattEvent::Write(write) => {
             let handle = write.handle();
+            if handle == server.thermal.wifi.handle {
+                if let Ok(reply) = write.reject(AttErrorCode::WRITE_NOT_PERMITTED) {
+                    reply.send().await;
+                }
+                return;
+            }
             if handle == server.thermal.ota.handle {
                 // 不把镜像块保存到 GATT 属性值中，也不处理不带应答的写命令。
                 if !matches!(
                     write.payload().incoming(),
                     AttClient::Request(AttReq::Write { .. })
                 ) {
-                    diag::push(format_args!("OTA 写被拒：不支持无应答写"));
+                    ble_trace!(format_args!("OTA 写被拒：不支持无应答写"));
                     let _ = write.reject(AttErrorCode::WRITE_NOT_PERMITTED);
                     return;
                 }
@@ -499,7 +530,7 @@ async fn service_event(
                         }
                     }
                     Err(code) => {
-                        diag::push(format_args!("OTA 写被拒：{:?}", code));
+                        ble_trace!(format_args!("OTA 写被拒：{:?}", code));
                         if let Ok(reply) = write.reject(code) {
                             reply.send().await;
                         }
@@ -517,13 +548,24 @@ async fn service_event(
             // 先取出本片数据与分帧结果，再决定 accept/reject。
             let mut oversize = false;
             let mut parsed: Option<Result<Chunk, FrameError>> = None;
-            write.with_data(|_offset, data| {
+            write.with_data(|offset, data| {
                 oversize = data.len() > protocol::ATT_WRITE_MAX;
-                parsed = Some(sessions.channel(role).on_write(data));
+                parsed = Some(if role == Role::History {
+                    match (offset, data) {
+                        (0, [CMD_SNAPSHOT, index]) => OutputId::ALL
+                            .get(usize::from(*index))
+                            .copied()
+                            .map(Chunk::HistorySnapshot)
+                            .ok_or(FrameError::OutOfOrder),
+                        _ => Err(FrameError::OutOfOrder),
+                    }
+                } else {
+                    sessions.channel(role).on_write(data)
+                });
             });
 
             if oversize {
-                diag::push(format_args!("写 {:?} 超长被拒", role));
+                ble_trace!(format_args!("写 {:?} 超长被拒", role));
                 sessions.channel(role).reset();
                 if let Ok(reply) = write.reject(AttErrorCode::INVALID_ATTRIBUTE_VALUE_LENGTH) {
                     reply.send().await;
@@ -538,12 +580,12 @@ async fn service_event(
             };
 
             if accepted.is_ok() {
-                diag::push(format_args!("写 {:?} 接受", role));
+                ble_trace!(format_args!("写 {:?} 接受", role));
                 if let Ok(reply) = write.accept() {
                     reply.send().await;
                 }
             } else {
-                diag::push(format_args!("写 {:?} 拒绝（帧/内容不合法）", role));
+                ble_trace!(format_args!("写 {:?} 拒绝（帧/内容不合法）", role));
                 sessions.channel(role).reset();
                 if let Ok(reply) = write.reject(AttErrorCode::VALUE_NOT_ALLOWED) {
                     reply.send().await;
@@ -556,33 +598,6 @@ async fn service_event(
             }
         }
     }
-}
-
-/// 热点命令沿用 CONTROL 信封；拒绝未知字段、重复键和非布尔值。
-fn parse_wifi_switch(json: &str) -> Option<bool> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let object = value.as_object()?;
-    if object.len() != 3
-        || object.get("schemaVersion")?.as_u64()? != u64::from(thermal_core::SCHEMA_VERSION)
-        || object.get("op")?.as_str()? != "wifi.setEnabled"
-    {
-        return None;
-    }
-    let enabled = object.get("enabled")?.as_bool()?;
-    // Value 会合并重复键。三个合法值均为标量，因此检查字符串之外的冒号数。
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut separators = 0;
-    for byte in json.bytes() {
-        match byte {
-            _ if escaped => escaped = false,
-            b'\\' if quoted => escaped = true,
-            b'"' => quoted = !quoted,
-            b':' if !quoted => separators += 1,
-            _ => {}
-        }
-    }
-    (separators == 3).then_some(enabled)
 }
 
 struct Transfer {
@@ -816,7 +831,7 @@ pub async fn run(
 
     let event_loop = async {
         let Ok(server) = server else {
-            diag::push(format_args!("GATT server 构造失败"));
+            ble_trace!(format_args!("GATT server 构造失败"));
             loop {
                 embassy_time::Timer::after(embassy_time::Duration::from_secs(3600)).await;
             }
@@ -836,14 +851,14 @@ pub async fn run(
             {
                 Ok(advertiser) => {
                     if adv_failures == 0 {
-                        diag::push(format_args!("广播已启动 adv={} scan={}", adv_len, scan_len));
+                        ble_trace!(format_args!("广播已启动 adv={} scan={}", adv_len, scan_len));
                     }
                     advertiser
                 }
                 Err(error) => {
                     adv_failures = adv_failures.saturating_add(1);
                     if adv_failures <= 3 {
-                        diag::push(format_args!("广播失败({}): {:?}", adv_failures, error));
+                        ble_trace!(format_args!("广播失败({}): {:?}", adv_failures, error));
                     }
                     embassy_time::Timer::after(embassy_time::Duration::from_secs(1)).await;
                     continue;
@@ -853,25 +868,25 @@ pub async fn run(
             let connection = match advertiser.accept().await {
                 Ok(connection) => connection,
                 Err(error) => {
-                    diag::push(format_args!("accept 失败: {:?}", error));
+                    ble_trace!(format_args!("accept 失败: {:?}", error));
                     continue;
                 }
             };
-            diag::push(format_args!("已连接"));
+            ble_trace!(format_args!("已连接"));
 
             // TrouBLE 0.7 默认不交换 bond；必须在 Android 发起 SMP 配对前开启。
             // 失败不再直接断链（那会让对端只看到"连上又被踢"），记录后继续。
             if let Err(error) = connection.set_bondable(true) {
-                diag::push(format_args!("set_bondable 失败: {:?}", error));
+                ble_trace!(format_args!("set_bondable 失败: {:?}", error));
             }
             let gatt = match connection.with_attribute_server(&server) {
                 Ok(gatt) => gatt,
                 Err(error) => {
-                    diag::push(format_args!("挂载 GATT server 失败: {:?}", error));
+                    ble_trace!(format_args!("挂载 GATT server 失败: {:?}", error));
                     continue;
                 }
             };
-            diag::push(format_args!("GATT 就绪，等待读写"));
+            ble_trace!(format_args!("GATT 就绪，等待读写"));
 
             // 主动发起 SMP Security Request。
             //
@@ -881,7 +896,7 @@ pub async fn run(
             // 或系统栈不再自动重新配对）。这里推它一把：已 bond 时直接开始加密，
             // 未 bond 时开始配对。
             if let Err(error) = gatt.raw().request_security() {
-                diag::push(format_args!("request_security 失败: {:?}", error));
+                ble_trace!(format_args!("request_security 失败: {:?}", error));
             }
 
             // 新连接：清空可能残留的事务。
@@ -909,20 +924,20 @@ pub async fn run(
                 };
                 match event {
                     GattConnectionEvent::Disconnected { reason } => {
-                        diag::push(format_args!("对端断开: {:?}", reason));
+                        ble_trace!(format_args!("对端断开: {:?}", reason));
                         break;
                     }
                     GattConnectionEvent::Gatt { event } => {
                         service_event(handlers, &server, &mut sessions, &mut ota, event).await;
                     }
                     GattConnectionEvent::PairingFailed(error) => {
-                        diag::push(format_args!("配对失败: {:?}", error));
+                        ble_trace!(format_args!("配对失败: {:?}", error));
                     }
                     GattConnectionEvent::Encrypted { .. } => {
-                        diag::push(format_args!("链路已加密"));
+                        ble_trace!(format_args!("链路已加密"));
                     }
                     GattConnectionEvent::PairingComplete { bond, .. } => {
-                        diag::push(format_args!("配对完成 bond={}", bond.is_some()));
+                        ble_trace!(format_args!("配对完成 bond={}", bond.is_some()));
                         if let Some(_) = bond {
                             let mut snapshot = HeaplessVec::<u8, BOND_SNAPSHOT_MAX>::new();
                             let _ = snapshot.push(BOND_VERSION);
@@ -941,6 +956,7 @@ pub async fn run(
             }
 
             // 断连清除未完成事务，包括已经开始写入但未切槽的镜像。
+            handlers.stop_fan();
             ota.abort("ota_disconnected");
             sessions.reset_all();
         }
@@ -951,7 +967,7 @@ pub async fn run(
     // runner 一旦结束，原有的广播/连接状态机就再也拿不到 HCI 完成事件：
     // 表现为"蓝牙凭空消失"且没有任何其它迹象。记录原因后软复位自愈
     // （安全默认会重新把负载断电，重启代价很小）。
-    diag::push(format_args!("BLE host runner 退出: {:?}", runner_result));
+    ble_trace!(format_args!("BLE host runner 退出: {:?}", runner_result));
     embassy_time::Timer::after(embassy_time::Duration::from_millis(100)).await;
     esp_hal::system::software_reset()
 }

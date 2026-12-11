@@ -1,17 +1,19 @@
 # 温控器接口协议 v1
 
-本文是固件、手机端共享的协议基线。所有多字节整数按小端编码；BLE JSON 使用 UTF-8。
+本文是固件、手机端共享的协议基线。1.1.4 为既有行为基线；运行统计、曲线事务写入、临时风扇控制及 `three_wire` 是 v1 的增量能力，不应假定旧固件支持。**2 线/3 线负载的 EN 斩波调速**（见「配置对象」的 `mode` 语义）同样是增量能力：旧固件只把 `two_wire`/`three_wire` 当通断，读到 `dutyPercent` 也不做斩波。所有多字节整数按小端编码；BLE JSON 使用 UTF-8。
 
 ## BLE GATT
 
 自定义服务 UUID：`a34f0000-7b8c-4d1a-9e22-6f83e0d10000`。全部特征要求加密并 bonding。
 
 - 配置：`a34f0001-7b8c-4d1a-9e22-6f83e0d10000`，读写，上限 4096 字节。
-- Wi-Fi：`a34f0002-7b8c-4d1a-9e22-6f83e0d10000`，写入 `{"ssid":"...","password":"..."}`。JSON 上限 256 字节，SSID 最多 32 个 UTF-8 字节，口令为空（开放网络）或 8～63 字节（WPA2-PSK 合法长度；越界必须整体拒绝，否则驱动侧转换失败会让已连上的 STA 配置被空配置覆盖）。这里提交的是家庭网络的 STA 凭据，不得回显到状态、日志或配置读取中（明文 HTTP 通道一律脱敏，见「只读排障接口」）。
+- 旧 Wi-Fi：`a34f0002-7b8c-4d1a-9e22-6f83e0d10000`。保留原 GATT 属性布局、句柄及写入属性，避免 Android 缓存的句柄与新固件错位；实际拒绝所有写入，不接收路由器凭据。热点开关走 CONTROL 特征。
 - 状态（STATUS）：`a34f0003-7b8c-4d1a-9e22-6f83e0d10000`，读写，读取上限 1024 字节；仅接受单字节 `0x03` 快照命令，拒绝其他写入。不使用 GATT 通知，手机应轮询读取。
-- 控制：`a34f0004-7b8c-4d1a-9e22-6f83e0d10000`，写入，上限 256 字节。支持重命名、`wifi.setEnabled` 和 `ota.authorize`。ROM 下载仅支持 UART0 的 `DOWNLOAD` 命令，不提供手机 BLE 下载入口。
+- 控制：`a34f0004-7b8c-4d1a-9e22-6f83e0d10000`，写入，上限 256 字节。支持重命名、`wifi.setEnabled`、`ota.authorize` 和临时风扇控制。ROM 下载仅支持 UART0 的 `DOWNLOAD` 命令，不提供手机 BLE 下载入口。
 
 - 蓝牙 OTA：`a34f0005-7b8c-4d1a-9e22-6f83e0d10000`，仅加密的带响应二进制写入（不支持无响应写入或 ATT 长写）。
+
+- 运行统计：`a34f0006-7b8c-4d1a-9e22-6f83e0d10000`，新增可选特征，加密读写并要求 bonding，单路快照 JSON 上限 3072 字节。旧固件缺少此特征不影响原有连接与调速。
 
 ### 控制对象
 
@@ -21,24 +23,36 @@ CONTROL 特征只接受以下 JSON，均带 `schemaVersion: 1` 且不允许未�
 {"schemaVersion":1,"op":"rename","name":"温控器"}
 {"schemaVersion":1,"op":"wifi.setEnabled","enabled":true}
 {"schemaVersion":1,"op":"ota.authorize"}
+{"schemaVersion":1,"op":"fan.selfTest","output":"fan_a"}
+{"schemaVersion":1,"op":"fan.fullSpeed","output":"fan_b"}
+{"schemaVersion":1,"op":"fan.stop"}
 ```
 
 JSON 对象的**字段顺序不敏感**，两端按字段名解析，不能按原始字节逐字比较。
 
 - `rename`：`name` 校验与 `deviceName` 相同（1..24 个 Unicode 字符，且 UTF-8 编码后不超过 96 字节），成功后持久化并同步到配置对象与状态对象。
-- `wifi.setEnabled`：启停 ESP 的临时 Wi-Fi 热点，不清除已保存的 STA 凭据。以设备 STATUS 中的 `apActive` 确认生效。
+- `wifi.setEnabled`：`enabled` 必须为 JSON 布尔值。开关保存在现有 `storage` 分区，使用独立双槽和 CRC，不改动原数据布局。只有保存成功才返回末帧成功 ACK；保存失败返回写入错误，不应用新设定。ACK 确认的是设定已保存，不代表热点已启停；客户端应轮询 `STATUS`，以 `wifi.apActive` 和 `wifi.error` 确认结果。
 - `ota.authorize`：为 Wi-Fi HTTP OTA 签发一次性上传令牌，结果只通过状态对象的 `ota.uploadToken` 返回，令牌不出现在日志或配置读回中。
 - 未知 `op`、缺失字段、多余字段、版本不符或超长一律整体拒绝，且不得部分应用。
+
+#### 临时风扇控制
+
+- `fan.selfTest`、`fan.fullSpeed` 必须带 `output`，只接受 `fan_a` / `fan_b`；`fan.stop` 不带 `output`，用于退出当前临时控制并恢复自动。`pump` 不是合法目标。
+- 自检只针对配置为 `three_wire` 或 `four_wire`、接有 FG 测速线的风扇。固件对目标接口施加满速 **10 秒**，前 **3 秒**为起转段，不纳入结果；仅对随后完全位于自检测量段内的完整测速窗口统计最大 RPM。自检读取目标接口的 FG，不受组内 `tachOutput` 选择限制。无有效脉冲时 `maxRpm` 为 `null`，不是 0 RPM。2/3 线目标的"满速"是共用 `FAN_EN` 的斩波占空比 100%。
+- 一键满速最长 **30 秒**，仅用于有独立 PWM 调速能力的 `four_wire` / `independent_pwm` 风扇。若共用 `FAN_EN` 使设备无法保持其他没有独立速度控制的输出原有状态，不能提供该单口满速。`three_wire` / `two_wire` 没有独立的第 4 脚调速通道，不提供单口满速；它们的自检启用共用供电时另一个风扇口也会一起上电（2/3 线时两台风扇都按同一个斩波档位运行）。
+- 固件负责计时。停止、到时、BLE 断开或进入故障保护均退出临时控制；故障保护始终优先。OTA、配置写入与临时控制互斥。临时操作不改持久化曲线，不强制水泵满速。客户端以加密 `STATUS.temporaryFan` 回读显示进度和结果，不能把写入 ACK 当成完成。
 
 ### BLE 分帧
 
 为兼容默认 ATT MTU 23，JSON 不使用 ATT 长写。单次 GATT 写载荷最多 20 字节；分帧事务必须串行完成：
 
-- 写 JSON：先单独写 `0x01 + uint16 little-endian JSON 字节长度`，再写一个或多个 `0x02 + 1..19 字节 JSON`。总长度必须与拼接长度完全相等。每个分片等待 GATT 写响应；末片成功响应表示 JSON 已通过语法与取值校验并被设备接受。配置的应用与持久化在设备端随后（毫秒级）完成，因此写入后如需确认，应重新读取配置或状态，而不是假定同一连接上立刻可见。
+- 写 JSON：先单独写 `0x01 + uint16 little-endian JSON 字节长度`，再写一个或多个 `0x02 + 1..19 字节 JSON`。总长度必须与拼接长度完全相等。每个分片等待 GATT 写响应；末片成功响应表示 JSON 已通过语法与取值校验并被接受。`wifi.setEnabled` 另要求在末片成功 ACK 前完成保存。配置的应用和热点实际启停应通过读回确认。
 - 读取配置或状态：先向对应特征写单字节 `0x03` 建立快照，再反复读同一特征。响应为 `0x04 + 1..19 字节`（有后续）或 `0x05 + 1..19 字节`（末帧）。移除帧类型字节并按序拼接 UTF-8 JSON。
+- 读取运行统计：向统计特征写两字节 `[0x03, 输出编号]` 建立单路快照，编号 `0/1/2` 分别为 `fan_a` / `fan_b` / `pump`。只接受此长度与编号；随后从同一特征读取，复用 `0x04` / `0x05` 帧，拼接后的 JSON 最多 3072 个 UTF-8 字节（不含帧头）。三路可分别读取，无需先读其他路。
 - 长度、分片顺序、特征或连接错误均拒绝。开始新的写事务、断连或连接安全状态丢失会清除未完成事务；发生错误后应从头重试。每种 JSON 仍受对应特征上限约束。
 
-JSON 对象均带 `schemaVersion: 1`（Wi-Fi 凭据对象除外）。未知版本、字段、输出 ID 或越界值必须拒绝，不能部分应用。
+JSON 对象均带 `schemaVersion: 1`。未知版本、字段、输出 ID 或越界值必须拒绝，不能部分应用。
+
 ## 配置对象
 
 ```json
@@ -59,20 +73,61 @@ JSON 对象均带 `schemaVersion: 1`（Wi-Fi 凭据对象除外）。未知版�
 }
 ```
 
-输出 ID 固定为 `fan_a`、`fan_b`、`pump`。每个物理输出必须且只能属于一个组；组内所有输出使用组曲线的相同占空比，频率必须一致。`tachOutput` 可为组内任一输出或 `null`。每条曲线有 2–16 个节点，温度严格递增且范围为 0..90 °C，占空比范围 0..100%。节点之间线性插值，区间外沿用最近节点的输出。该百分比是 PWM 占空比，并非转速 RPM。组内输出频率范围 1..40000 Hz，风扇接口默认 25 kHz；泵频率由具体负载配置。PPR 范围 1..16，最小启动占空比 0..100%。
+输出 ID 固定为 `fan_a`、`fan_b`、`pump`。每个物理输出必须且只能属于一个组；组内所有输出使用组曲线的相同占空比，频率必须一致。`tachOutput` 可为组内任一输出或 `null`。每条曲线有 2–16 个节点，温度严格递增且范围为 0..90 °C，占空比范围 0..100%。节点之间线性插值，区间外沿用最近节点的输出。该百分比是 PWM 占空比，并非转速 RPM。组内输出频率范围 1..40000 Hz；PPR 范围 1..16，最小启动占空比 0..100%。
+
+`frequencyHz` 的取值范围、存储格式与默认值都不变，但**含义随 `mode` 变化**：
+
+- `four_wire` / `independent_pwm`：第 4 脚控制脚的 **PWM 载波频率**（散热风扇按 Intel 规范取 25 kHz）；
+- `two_wire` / `three_wire`：**EN 斩波频率**，建议 **100–1000 Hz**。默认的 25000 在 2/3 线模式下会因供电大电容平滑而基本失去调速效果，客户端把某路切成 2/3 线时应显式下发斩波频率。
+
+`minStartPercent` 对**所有** `mode` 生效：2/3 线模式下低占空比可能无法起转，曲线给出的非零占空比会被抬升到该门限（组内取最大值）。
+
+`mode` 取 `two_wire`、`three_wire`、`four_wire` 或 `independent_pwm`。Rev I 风扇电源 `FAN_EN`（GPIO6）同时控制 J3.2/J6.2，水泵电源 `PUMP_EN`（GPIO5）控制 J2.2；三路输出都是第 2 脚供电，第 4 脚（`GPIO4`/`GPIO18`/`GPIO19`）是**反相开漏** PWM 控制脚。
+
+| mode | 调速目标 | 占空比语义 |
+| --- | --- | --- |
+| `four_wire` / `independent_pwm` | 第 4 脚控制脚（反相开漏） | `dutyPercent` = **接口释放比例**：100 = 恒释放（全速），0 = 恒拉低 |
+| `two_wire` / `three_wire` | **EN 脚斩波**（非反相） | `dutyPercent` = **导通占空比**：0 = 恒低（断电），100 = 恒高（全速、无斩波） |
+
+- 2/3 线负载没有控制脚，调速**只能**由固件在 EN（供电开关）上斩波实现。`STATUS` 中这两种模式的 `dutyPercent` 就是斩波占空比，`0` 表示该路断电；4 线模式仍是接口释放比例。
+- 两只风扇共用 `FAN_EN`（GPIO6），只能存在**一个**斩波档位：`FAN_EN` 的斩波占空比取两只风扇要求值的**最大值**（安全侧，不让任何一只欠供电），"是否上电"取两者的 OR。4 线风扇只要上电就需要满档供电，因此当两只风扇一只 4 线、一只 2/3 线且都上电时，`FAN_EN` 会保持 100%（2/3 线那一路得不到斩波调速）；应尽量让同组风扇使用相同的接线模式。
+- 固件按固定顺序（`fan_a`、`fan_b`）取**第一个** 2/3 线风扇输出驱动 GPIO6；另一个 2/3 线风扇输出不额外占用该脚（其通道保留在原控制脚并恒释放）。两只风扇本来就共用同一路受控 12 V，不会有两个独立供电档位。
+- 因此：**任一只风扇为 `two_wire` / `three_wire` 时，两只风扇必须属于同一个组**（同曲线、同频率），否则整份配置被拒绝（错误码 `fan_en_group`）。泵有自己的 `PUMP_EN`，不受此约束。
+- `mode` 决定 LEDC 通道挂在第 4 脚控制脚还是 EN 脚，**开机时决定、运行期不能改**：客户端修改任一输出的 `mode`（或 `frequencyHz`）后设备会软件复位，必须以复位后的回读为准，不能假定写入后立即生效。
+- `three_wire` 表示"共用供电 + 独立 FG 测速、无独立调速通道"的接线；它的供电不再是纯通断，而是与其他 2/3 线负载共用同一个斩波档位。`four_wire` 和 `independent_pwm` 走对应反相开漏 PWM。
+- GPIO 输出组不能改变板级固定映射；组配置只决定相同曲线、频率和占空比的同步逻辑。设备不会把已保存的接线模式自动转成 `three_wire`。
+
+上板必须用**示波器**确认 EN 驱动级能否按斩波频率工作：探头接 J3.2/J6.2（风扇）或 J2.2（水泵）与 GND，核对①实测频率与 `frequencyHz` 一致、②实测占空比与 `dutyPercent` 一致、③负载在曲线最低占空比下能起转。若 EN 是带软启动的负载开关，或后级有大电容，就只能低频斩波（100–1000 Hz，必要时更低），高频会被平滑成近似直流而失去调速效果；三线在满供电下的 FG 测速可以单独验收。
 
 设备名称（`deviceName` 与 CONTROL 的 `rename.name`）长度按 **Unicode 字符数**计为 1..24，且编码后不超过 96 个 UTF-8 字节；空名称、超长或含控制字符一律拒绝。手机端与固件端使用同一规则，避免中文名称在两端判定不一致。
 
 `overTempC` 为 0..90 °C（含端点），默认 90 °C。达到门限即蜂鸣并请求含风扇的输出组全速；NTC 供电校准 `ntcSupplyMv` 为 2500..3600 mV。配置工作区间不截断 NTC 实际测温。
 
-`mode` 取 `two_wire`、`four_wire` 或 `independent_pwm`。当前板的风扇电源 GPIO6 同时控制 J3/J6，水泵电源 GPIO5 控制 J2。`two_wire` 仅以 GPIO 电源启停，忽略曲线的中间 PWM 占空比（0 为关，非零为开）。电源侧斩波未实测前禁止启用。其他模式走对应反相开漏 PWM。GPIO 输出组不能改变板级固定映射；组配置只决定相同曲线、频率和占空比的同步逻辑。
+### 仅替换指定组曲线
+
+通过 CONFIG 写入，复用现有的 `0x01` / `0x02` 事务及 4096 字节上限。不新增特征或改变 CONFIG 完整对象的读回格式：
+
+```json
+{
+  "schemaVersion": 1,
+  "op": "curves.replace",
+  "groups": [
+    {"id":"fan_group","outputs":["fan_a","fan_b"],"curve":[[25,0],[35,25],[60,100]]}
+  ]
+}
+```
+
+- `groups` 仅列要替换的组。设备按当前配置验证组 ID 与 `outputs` 成员，拒绝未知或重复组、成员不匹配、缺失或未知字段，以及非有限数值、乱序或超范围曲线。任一组不合法则整笔拒绝。
+- 仅替换指定组的 `curve`；未列出的曲线，以及全部分组成员、测速口、接线、频率、探头校准与保护设定均保持不变。
+- App 确认后只发一笔 CONFIG 写事务；末片 ACK 不等于保存成功。之后读回完整 CONFIG 核对目标曲线，以设备回读为成功依据。回读不可用或不匹配时不得宣告成功，也不应自动重复提交。
+- AI 回传不是 BLE 写入对象，只允许 `{"schemaVersion":1,"groups":[{"id":"fan_group","curve":[[25,0],[60,100]]}]}`。`op`、`outputs` 及任何非曲线字段均不是 AI 回传的一部分；App 用当前设备配置补齐 `outputs` 后才组装 `curves.replace`。
 
 ## 状态对象
 
 ```json
 {
   "schemaVersion": 1,
-  "firmwareVersion": "1.1.0",
+  "firmwareVersion": "1.1.4",
   "deviceName": "温控器",
   "temperatureC": 42.5,
   "faults": [],
@@ -81,7 +136,7 @@ JSON 对象均带 `schemaVersion: 1`（Wi-Fi 凭据对象除外）。未知版�
     "fan_b": {"dutyPercent":55,"rpm":null},
     "pump": {"dutyPercent":35,"rpm":null}
   },
-  "wifi": {"connected":true,"ipv4":"192.168.1.25","enabled":false,"apActive":false,
+  "wifi": {"connected":false,"ipv4":null,"enabled":false,"apActive":false,
     "ssid":null,"password":null,"apIpv4":null,"error":null},
   "ota": {"state":"idle","progressPercent":0,"error":null,"uploadToken":null,
     "transports":{"wifi":true,"ble":true}}
@@ -90,17 +145,62 @@ JSON 对象均带 `schemaVersion: 1`（Wi-Fi 凭据对象除外）。未知版�
 
 故障字符串：`ntc_short`、`ntc_open`、`adc_error`、`over_temperature`。温度不可用时 `temperatureC` 为 `null`。超温和探头/ADC 故障必须在设备端蜂鸣报警并请求风扇全速；温控任务不得依赖手机或网络在线。
 
-## Wi-Fi 配网与 OTA
+支持临时风扇控制的固件会在加密 BLE `STATUS` 中增加以下字段；旧固件可没有此字段。状态仍受 1024 字节上限约束，且不包含温区统计：
+
+```json
+{
+  "temporaryFan": {
+    "state":"idle",
+    "mode":null,
+    "output":null,
+    "remainingSeconds":0,
+    "maxRpm":null
+  }
+}
+```
+
+`state` 取 `idle`、`running`、`completed`、`stopped`；`mode` 取 `self_test`、`full_speed` 或 `null`；`output` 取 `fan_a`、`fan_b` 或 `null`。`remainingSeconds` 为固件报告的剩余秒数，正常到时为 `completed`，提前退出为 `stopped`。`maxRpm` 为自检完整窗口内测得的最大 RPM，没有有效测量或自检被取消时为 `null`；`full_speed` 不产生自检测速结果。
+
+## 运行统计快照
+
+统计特征每次只返回一条输出的快照，例如：
+
+```json
+{
+  "schemaVersion": 1,
+  "generation": 7,
+  "output": "fan_a",
+  "bins": [
+    {"lowerC":25,"upperC":30,"samples":8,"averageDutyPercent":32,
+     "rpmSamples":6,"averageRpm":1130},
+    {"lowerC":30,"upperC":35,"samples":2,"averageDutyPercent":40,
+     "rpmSamples":0,"averageRpm":null}
+  ]
+}
+```
+
+- `generation` 为无符号 32 位整数，标识当前统计代次。分别读取三路时，不要拼接不同代次的统计；设备重启或温控参数变更会清空统计并开始新一代。此代次不是时间戳，也不用于跨重启排序。
+- 统计覆盖 0–90 °C 的 18 个 5 °C 温区；各桶包含 `lowerC`、不含 `upperC`，最后一个桶也包含 90 °C，范围外不入桶。`bins` 为稀疏数组：仅包含有有效样本的桶；尚无样本时为 `[]`。`samples`、`averageDutyPercent` 记录输出百分比的有效样本数及平均值；`rpmSamples`、`averageRpm` 仅使用有效测速样本。`rpmSamples` 为 0 时，`averageRpm` 必须为 `null`，不是 0 RPM；输出百分比也不等于实测转速。
+- ESP 无需手机在线，每 5 秒取一次常规温控样本。温度失效、故障保护、自检、临时满速及 OTA 期间均不计入常规统计。三路聚合共用的存储上限为 1 KiB 固定 RAM，不保留逐条时间序列，统计不写 Flash；温控配置仍按原流程持久化。
+
+## 设备热点与 OTA
 
 ### 设备热点
 
-配对后通过 BLE 控制特征发送 `wifi.setEnabled`。`wifi.enabled` 表示请求状态，`wifi.apActive` 表示热点实际运行；`wifi.error` 非空表示启动失败。热点激活时，通过加密状态提供 `wifi.ssid`、`wifi.password` 和 `wifi.apIpv4`（`192.168.4.1`）。热点使用 WPA2，每次重新开启时由 ESP 随机生成 8 位数字密码（可含前导零）；关机默认关闭，不保存此密码。手机在系统 Wi-Fi 设置中手动加入。若要让主板接入路由器，则通过加密 `WIFI` 特征提交路由器凭据，由 `wifi.connected`、`wifi.ipv4` 分别报告 STA 状态和地址。
+- 1.1.4 只支持设备热点（AP-only），不运行 STA、不接入家庭路由器；新版 App 移除家庭路由器 Wi-Fi 配置入口。升级后不读取、不删除旧凭据。
+- **上电一律关闭**：热点只在用户于 App 里显式开启后才运行，设备上电或复位**不**恢复上一次的开关值（`wifi.enabled` 仍会持久化保存，仅作为用户最后一次选择的记录，不再用于开机自动开启）。开启后**空闲 10 分钟自动关闭**（任何 HTTP 请求或 DHCP 交互都算"有人用"并重置计时；**固件传输、校验与切槽期间绝不自动关闭**）。自动关闭等价于 `wifi.enabled=false`，并在 `wifi.error` 置 `wifi_idle_timeout`；用户可再次开启。关闭热点时会释放 Wi-Fi 控制器（`WifiController`），BLE 和本地温控不依赖热点。
+- 热点按设备射频上限发射：`set_max_tx_power(80)` 即 **20 dBm**（驱动默认只给 5 dBm，信号明显偏弱）。
+- `wifi.enabled` 是已保存的设定；`wifi.apActive` 才表示热点实际运行，`wifi.error` 为非 `null` 的错误码时表示启动失败。不要用旧 STA 字段 `wifi.connected`、`wifi.ipv4` 判断热点状态或寻址。`ota.transports.wifi` 表示固件支持 Wi-Fi OTA，不代表热点已启动。
+- 每次实际启动热点（含复位后恢复开启）都会生成随机的 WPA2 8 位数字密码（可含前导零），并在 SSID 上添加独立随机会话后缀，避免手机复用旧密码。热点凭据只在内存中保存；运行期间通过加密 BLE 状态返回 `wifi.ssid`、`wifi.password`、`wifi.apIpv4`，未运行时三者为 `null`。
+- 手机在系统 Wi-Fi 设置中加入当前会话的 SSID。设备地址为 `192.168.4.1`，DHCP 面向单台手机（`192.168.4.2`）。该网络只供本地直连，不提供互联网接入。
 
 ### Wi-Fi OTA
 
-开始 Wi-Fi OTA 前，手机发送 `ota.authorize` 并从加密状态特征取得 `ota.uploadToken`。令牌有效期 5 分钟、只能成功使用一次；手机通过明文 HTTP（非 TLS）的 `POST /api/v1/ota` 上传原始 ESP-IDF app 镜像，并设置 `Authorization: Bearer <token>`。Bearer token 即使只在可信 LAN 内传输，仍可能被同网段监听者截获；不得将该接口暴露到公网。镜像最大 1,966,080 字节（1.875 MiB，与 OTA 分区上限一致）；服务器在 Wi-Fi STA 和已开启的 ESP 热点地址上接受上传，拒绝缺少/无效令牌、非镜像、超长或校验失败的上传。镜像写入 inactive OTA 分区并完成 ESP-IDF 镜像校验后切换启动分区。新固件启动时完成最小硬件初始化和配置读取后确认有效，否则执行回滚。
+Wi-Fi OTA **仅在设备热点运行且手机已加入该热点时可用**。上传前，手机发送 `ota.authorize`，从加密 BLE 状态特征取得 `ota.uploadToken`。令牌有效期 5 分钟、只能成功使用一次；手机向 `192.168.4.1` 的 `POST /api/v1/ota` 上传原始 ESP-IDF app 镜像，并设置 `Authorization: Bearer <token>`。该接口使用明文 HTTP（非 TLS）；令牌可能被同网段监听者截获，不得将该接口暴露到公网。
 
-直连 ESP 热点时，Android 在发送镜像和令牌前，先在选定 Wi-Fi 网络请求 `GET /api/v1/ota/proof?nonce=<随机 32 位小写十六进制>`，不携带令牌。主板返回 `X-Thermo-Proof`，其值为 `SHA-256("thermo-ap-ota-v1:" + nonce + ":" + token)` 的小写十六进制摘要。客户端使用通过加密 BLE 获得的令牌校验应答，不符则拒绝上传，以免误连使用同一内网地址的其他设备。该检查不替代 TLS，不防主动转发和中间人。
+镜像最大 1,966,080 字节（1.875 MiB，与 OTA 分区上限一致）。服务端拒绝缺少/无效令牌、非镜像、超长或校验失败的上传。镜像写入非活动 OTA 分区并完成 ESP-IDF 镜像校验后才切换启动分区。新固件执行最小硬件初始化与配置读取的自检后确认有效；若自检失败则回滚。令牌只在成功切换启动分区后核销，失败的上传可在剩余有效期内重试。同一时刻只允许一个 OTA 上传会话。
+
+直连 ESP 热点时，Android 在发送镜像和令牌前，先在选定 Wi-Fi 网络请求 `GET /api/v1/ota/proof?nonce=<随机 32 个小写十六进制字符>`，不携带令牌。主板返回 `X-Thermo-Proof`，其值为 `SHA-256("thermo-ap-ota-v1:" + nonce + ":" + token)` 的小写十六进制摘要。客户端使用通过加密 BLE 获得的令牌校验应答，不符则拒绝上传，以免误连使用同一内网地址的其他设备。该检查不替代 TLS，不防主动转发和中间人。
 
 OTA 服务的响应约定（手机端只依据 HTTP 状态码判定，响应体可为空）：
 
@@ -109,8 +209,8 @@ OTA 服务的响应约定（手机端只依据 HTTP 状态码判定，响应体�
 | 200 | 镜像已写入并校验通过，启动分区已切换 |
 | 400 | 请求格式错误：镜像为空、非 ESP-IDF app 镜像、镜像校验失败 |
 | 401 | 令牌缺失、过期、已使用或与签发值不符 |
-| 404 | 非 `POST /api/v1/ota` |
-| 405 | 方法不是 `POST` |
+| 404 | 路径不匹配 |
+| 405 | 不支持的 HTTP 方法 |
 | 409 | 已有 OTA 上传会话进行中 |
 | 413 | 超过 1,966,080 字节 |
 | 500 | 写入或切槽失败，启动分区未改变 |
@@ -119,21 +219,16 @@ OTA 服务的响应约定（手机端只依据 HTTP 状态码判定，响应体�
 
 ### 只读排障接口（`GET /log`、`GET /status`）
 
-为了在**不接串口、也不依赖 BLE** 的情况下排障，OTA 服务同时提供两个只读接口：
+热点实际运行且手机已加入热点后，可以不接串口、不保持 BLE 连接，通过同一 HTTP 服务排障：
 
 | 请求 | 响应 |
 | --- | --- |
-| `GET /log` | `text/plain; charset=utf-8`。设备最近的运行日志（环形缓冲，最近约 64 行，单次最多 6144 字节，按时间顺序保留**最新**的行）。内容与串口日志一致，包含启动横幅、采样诊断与 BLE 事件。 |
+| `GET /log` | `text/plain; charset=utf-8`。设备最近的运行日志（环形缓冲，最近约 64 行，单次最多 6144 字节，按时间顺序保留**最新**的行）。内容与串口日志一致；默认构建不编译详细 BLE 日志，需额外启用 `ble-trace`。 |
 | `GET /status` | `application/json`。与 BLE `STATUS` 特征同一份状态对象，但**已脱敏**：`wifi.ssid`、`wifi.password`、`wifi.apIpv4` 与 `ota.uploadToken` 一律为 `null`，另加 `ota.authorized`（布尔）表示当前是否已签发令牌。**明文通道永不下发凭据与令牌**——BLE 的 STATUS 特征要求加密 + bonding，两者不能等同。 |
 
 两者都**不携带令牌、也不消耗令牌**，不改变任何 OTA 状态；请求带非零 `Content-Length` 时返回 400；路径不匹配返回 404；非 `GET`/`POST` 返回 405。响应一律 `Connection: close`。
 
-**默认开启热点（与上文"关机默认关闭"不同）**：设备上电即开启配网热点，因此 `http://192.168.4.1/log` 与 `/status` 在刚烧完固件、尚未配网时就能用。热点仍是 WPA2 密码保护，密码通过加密 `STATUS` 特征读取；App 下发 `wifi.setEnabled(false)` 后热点关闭，此后需重新开启才能用这两个接口。
-
-安全性说明：这两个接口与 OTA 的 `proof` 接口一样是**无鉴权**的，只允许存在于可信 LAN 或设备热点内，**不得暴露到公网**（与 `POST /api/v1/ota` 的告警相同）。
-
-令牌只在**镜像成功写入 inactive 槽并切换启动分区后**才被核销：失败的上传不消耗令牌，
-可在剩余有效期内直接重试，无需重新发送 `ota.authorize`。同一时刻只允许一个 OTA 上传会话。
+`http://192.168.4.1/log` 和 `/status` 与 OTA 的 `proof` 接口一样无鉴权，仅通过设备热点提供。没有开关记录时，须先通过 BLE 开启热点；热点关闭后，这些 HTTP 接口均不可用。不得通过转发等方式将接口暴露到公网。
 
 ### 蓝牙 OTA
 
@@ -148,5 +243,4 @@ OTA 服务的响应约定（手机端只依据 HTTP 状态码判定，响应体�
 
 ## UART0 救援
 
-UART0 115200、8N1，接受 ASCII 行命令（CR、LF 或 CRLF 结束）。合法 `DOWNLOAD` 命令执行成功时，复位前准确应答为 `OK DOWNLOAD GPIO9=LOW RESET\r\n`；该应答仅表示已发送复位前确认，不代表芯片已进入 ROM 下载模式或 ROM 握手成功，必须另行验证 ROM 握手。合法命令执行失败返回 `ERR EXECUTION\r\n`；语法或字符错误返回 `ERR COMMAND\r\n`，空行忽略。进入 ROM 后由外部 3.3 V TTL 工具经 J5 RX/TX 烧录；J5 VCC 保持空置。
-
+UART0 115200、8N1，接受 ASCII 行命令（CR、LF 或 CRLF 结束）。合法 `DOWNLOAD` 命令执行成功时，复位前准确应答为 `OK DOWNLOAD GPIO9=LOW RESET\r\n`；该应答仅表示已发送复位前确认，不代表芯片已进入 ROM 下载模式或 ROM 握手成功，必须在实机上另行验证 ROM 握手。合法命令执行失败返回 `ERR EXECUTION\r\n`；语法或字符错误返回 `ERR COMMAND\r\n`，空行忽略。进入 ROM 后由外部 3.3 V TTL 工具经 J5 RX/TX 烧录；J5 VCC 保持空置。

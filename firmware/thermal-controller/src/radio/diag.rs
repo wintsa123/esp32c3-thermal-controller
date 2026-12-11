@@ -25,6 +25,7 @@ struct Entry {
     /// 全局自增序号，用于区分"是否已打印过"。
     seq: u32,
     line: String<LINE_CAP>,
+    printed: bool,
 }
 
 struct Ring {
@@ -54,7 +55,7 @@ pub fn push(args: core::fmt::Arguments<'_>) {
 /// 推入一行日志（**已经打印到 UART**，不再补打）。
 ///
 /// 供 `App::log` / 启动期日志使用：它们自己写串口，若再走 [`pop_for_uart`]
-/// 会在串口上出现两次（而且第二次会被冠以 `ble: ` 前缀）。
+/// 会在串口上出现两次。
 pub fn push_printed(args: core::fmt::Arguments<'_>) {
     push_inner(args, true);
 }
@@ -72,15 +73,8 @@ fn push_inner(args: core::fmt::Arguments<'_>, printed: bool) {
         let seq = ring.next_seq;
         ring.next_seq = ring.next_seq.wrapping_add(1);
         let slot = (ring.written as usize) % RING_CAP;
-        ring.entries[slot] = Some(Entry { seq, line });
+        ring.entries[slot] = Some(Entry { seq, line, printed });
         ring.written = ring.written.wrapping_add(1);
-        if printed {
-            // 已经打印过：把串口游标推到本行之后。
-            let next = seq.wrapping_add(1);
-            if next.wrapping_sub(ring.uart_seq) < RING_CAP as u32 {
-                ring.uart_seq = next;
-            }
-        }
     });
 }
 
@@ -93,13 +87,18 @@ pub fn pop_for_uart() -> Option<String<LINE_CAP>> {
             // 串口落后太多：跳过已被覆盖的行，只保证不重复打印。
             ring.uart_seq = oldest;
         }
-        if ring.uart_seq >= ring.written {
-            return None;
+        while ring.uart_seq < ring.written {
+            let seq = ring.uart_seq;
+            ring.uart_seq = seq.wrapping_add(1);
+            let slot = (seq as usize) % RING_CAP;
+            if let Some(entry) = ring.entries[slot].as_ref() {
+                // 主循环直打的日志只跳过自身，前面的无线事件仍要补打。
+                if entry.seq == seq && !entry.printed {
+                    return Some(entry.line.clone());
+                }
+            }
         }
-        let seq = ring.uart_seq;
-        ring.uart_seq = seq.wrapping_add(1);
-        let slot = (seq as usize) % RING_CAP;
-        ring.entries[slot].as_ref().map(|entry| entry.line.clone())
+        None
     })
 }
 

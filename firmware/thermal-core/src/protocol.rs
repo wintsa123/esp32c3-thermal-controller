@@ -3,7 +3,8 @@
 //! 所有外部输入都不 panic：长度、顺序、类型错误一律返回 [`FrameError`]，
 //! 任何错误都会清空未完成事务（协议要求「发生错误后应从头重试」）。
 
-use crate::config::ConfigError;
+use crate::config::{ConfigError, OutputId};
+use crate::fan_test::FanMode;
 use crate::{CONTROL_MAX_BYTES, SCHEMA_VERSION, WIFI_MAX_BYTES};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -260,54 +261,77 @@ const PASSWORD_MAX_BYTES: usize = 63;
 /// CONTROL 特征对象（`protocol/README.md` 第「控制对象」节）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlOp {
-    /// `{"schemaVersion":1,"op":"rename","name":"温控器"}`
     Rename(String),
-    /// `{"schemaVersion":1,"op":"ota.authorize"}`
     OtaAuthorize,
+    WifiSetEnabled(bool),
+    FanStart(FanMode, OutputId),
+    FanStop,
 }
 
-/// CONTROL 对象 JSON 形状：字段必须齐全、不允许未知字段与重复字段。
+/// 以 op 选择严格信封，拒绝缺失、重复与多余字段。
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ControlWire {
-    #[serde(rename = "schemaVersion")]
-    schema_version: u32,
-    op: String,
-    #[serde(default)]
-    name: Option<String>,
+#[serde(tag = "op", deny_unknown_fields, rename_all_fields = "camelCase")]
+enum ControlWire {
+    #[serde(rename = "rename")]
+    Rename { schema_version: u32, name: String },
+    #[serde(rename = "ota.authorize")]
+    OtaAuthorize { schema_version: u32 },
+    #[serde(rename = "wifi.setEnabled")]
+    WifiSetEnabled { schema_version: u32, enabled: bool },
+    #[serde(rename = "fan.selfTest")]
+    FanSelfTest {
+        schema_version: u32,
+        output: OutputId,
+    },
+    #[serde(rename = "fan.fullSpeed")]
+    FanFullSpeed {
+        schema_version: u32,
+        output: OutputId,
+    },
+    #[serde(rename = "fan.stop")]
+    FanStop { schema_version: u32 },
 }
 
-/// 解析 CONTROL 对象。
-///
-/// 未知 `op`、缺失字段、多余字段、重复字段、`schemaVersion != 1`、名称长度不在
-/// 1..=24 个 UTF-8 字符、超过 [`CONTROL_MAX_BYTES`] 一律整体拒绝，不做部分应用。
+/// 解析并完整校验 CONTROL 命令。
 pub fn parse_control(json: &str) -> Result<ControlOp, ConfigError> {
     if json.len() > CONTROL_MAX_BYTES {
         return Err(ConfigError::ControlOp);
     }
-    let wire: ControlWire = serde_json::from_str(json).map_err(|_| ConfigError::ControlOp)?;
-    if wire.schema_version != SCHEMA_VERSION {
-        // CONTROL 对象版本不符：按契约把 CONTROL 对象的版本问题归入 ControlOp。
+    let (version, op) = match serde_json::from_str(json).map_err(|_| ConfigError::ControlOp)? {
+        ControlWire::Rename {
+            schema_version,
+            name,
+        } => (schema_version, ControlOp::Rename(name)),
+        ControlWire::OtaAuthorize { schema_version } => (schema_version, ControlOp::OtaAuthorize),
+        ControlWire::WifiSetEnabled {
+            schema_version,
+            enabled,
+        } => (schema_version, ControlOp::WifiSetEnabled(enabled)),
+        ControlWire::FanSelfTest {
+            schema_version,
+            output,
+        } => (
+            schema_version,
+            ControlOp::FanStart(FanMode::SelfTest, output),
+        ),
+        ControlWire::FanFullSpeed {
+            schema_version,
+            output,
+        } => (
+            schema_version,
+            ControlOp::FanStart(FanMode::FullSpeed, output),
+        ),
+        ControlWire::FanStop { schema_version } => (schema_version, ControlOp::FanStop),
+    };
+    if version != SCHEMA_VERSION || matches!(op, ControlOp::FanStart(_, OutputId::Pump)) {
         return Err(ConfigError::ControlOp);
     }
-    match wire.op.as_str() {
-        "rename" => {
-            let name = wire.name.ok_or(ConfigError::ControlOp)?;
-            let chars = name.chars().count();
-            if chars == 0 || chars > CONTROL_NAME_MAX_CHARS {
-                return Err(ConfigError::DeviceName);
-            }
-            Ok(ControlOp::Rename(name))
+    if let ControlOp::Rename(name) = &op {
+        if !(1..=CONTROL_NAME_MAX_CHARS).contains(&name.chars().count()) {
+            return Err(ConfigError::DeviceName);
         }
-        "ota.authorize" => {
-            if wire.name.is_some() {
-                // 多余字段整体拒绝。
-                return Err(ConfigError::ControlOp);
-            }
-            Ok(ControlOp::OtaAuthorize)
-        }
-        _ => Err(ConfigError::ControlOp),
     }
+    Ok(op)
 }
 
 /// Wi-Fi 凭据对象：`{"ssid":"...","password":"..."}`，无 `schemaVersion`。

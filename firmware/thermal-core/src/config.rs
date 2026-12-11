@@ -3,10 +3,10 @@
 //! 全部结构体启用 `deny_unknown_fields`，字段名按协议用 camelCase 序列化；
 //! 解析失败一律映射为 [`ConfigError::Json`]，不做部分应用。
 
+use crate::SCHEMA_VERSION;
 use crate::curve::{self, Node};
 use crate::ntc::{OPERATING_TEMP_MAX_C, OPERATING_TEMP_MIN_C, SUPPLY_MV_MAX, SUPPLY_MV_MIN};
 use crate::num;
-use crate::SCHEMA_VERSION;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
@@ -45,15 +45,32 @@ impl OutputId {
 }
 
 /// 负载接线模式。
+///
+/// 第 2 脚才是供电（`Rev I 固件交接.md` 第 20、43 行），因此：
+/// - `four_wire` / `independent_pwm` 走 J*.4 的**反相开漏控制脚**调速；
+/// - `two_wire` / `three_wire` 没有控制脚可用，调速由固件在 EN（供电开关）线上
+///   **斩波**实现（见 `crate::channel`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputMode {
-    /// 两线负载：只用电源启停，忽略 PWM 中间占空比。
+    /// 两线负载：无控制脚，速度由共用 EN 斩波调节。
     TwoWire,
+    /// 三线风扇：FG 测速 + 共用 EN 斩波调速（不调制自己的供电档位）。
+    ThreeWire,
     /// 四线负载：反相开漏 PWM + 电源。
     FourWire,
     /// 独立 PWM 信号输出。
     IndependentPwm,
+}
+
+impl OutputMode {
+    /// 是否为 2 线/3 线：没有第 4 脚控制脚，速度只能由 EN 斩波调节。
+    ///
+    /// 也是"没有独立 PWM 调速通道"的判据（`fan_test` 的单口满速能力、`control` 的
+    /// `pwm_active`）。
+    pub const fn chopped(self) -> bool {
+        matches!(self, Self::TwoWire | Self::ThreeWire)
+    }
 }
 
 /// 单路输出配置。
@@ -216,7 +233,11 @@ impl DeviceConfig {
             return Err(ConfigError::Outputs);
         }
         for required in OutputId::ALL {
-            let count = self.outputs.iter().filter(|item| item.id == required).count();
+            let count = self
+                .outputs
+                .iter()
+                .filter(|item| item.id == required)
+                .count();
             if count != 1 {
                 return Err(ConfigError::Outputs);
             }
@@ -227,6 +248,9 @@ impl DeviceConfig {
             }
             if output.min_start_percent > 100 {
                 return Err(ConfigError::MinStart);
+            }
+            if output.id == OutputId::Pump && output.mode == OutputMode::ThreeWire {
+                return Err(ConfigError::Outputs);
             }
             if output.ppr == 0 || output.ppr > MAX_PPR {
                 return Err(ConfigError::Ppr);
@@ -253,7 +277,12 @@ impl DeviceConfig {
                 return Err(ConfigError::Groups);
             }
             for (position, id) in group.outputs.iter().enumerate() {
-                if group.outputs.iter().take(position).any(|earlier| earlier == id) {
+                if group
+                    .outputs
+                    .iter()
+                    .take(position)
+                    .any(|earlier| earlier == id)
+                {
                     return Err(ConfigError::Groups);
                 }
                 if self.output(*id).is_none() {
@@ -275,7 +304,7 @@ impl DeviceConfig {
                 match frequency {
                     None => frequency = Some(output.frequency_hz),
                     Some(expected) if expected != output.frequency_hz => {
-                        return Err(ConfigError::Frequency)
+                        return Err(ConfigError::Frequency);
                     }
                     Some(_) => {}
                 }
@@ -294,6 +323,24 @@ impl DeviceConfig {
             }
         }
 
+        // 共用 FAN_EN 的斩波约束（`crate::channel`）：两只风扇共用 GPIO6 与同一路受控
+        // 12 V，只能有**一个**斩波占空比。任一只风扇走 EN 斩波（two_wire/three_wire）时，
+        // 两只风扇必须同组（同曲线、同频率），否则硬件无法同时满足两个要求 → fail-closed。
+        // 泵有自己的 EN（GPIO5），不受此限。
+        if [OutputId::FanA, OutputId::FanB]
+            .iter()
+            .any(|id| self.output(*id).is_some_and(|output| output.mode.chopped()))
+        {
+            match (
+                self.group_of(OutputId::FanA),
+                self.group_of(OutputId::FanB),
+            ) {
+                (Some(fan_a), Some(fan_b)) if fan_a.id == fan_b.id => {}
+                // 上面的组校验已保证每个输出恰好属于一个组，这里只是 fail-closed 兜底。
+                _ => return Err(ConfigError::FanEnGroup),
+            }
+        }
+
         Ok(())
     }
 
@@ -304,15 +351,87 @@ impl DeviceConfig {
 
     /// 查询某输出所属的组。
     pub fn group_of(&self, id: OutputId) -> Option<&GroupConfig> {
-        self.groups
-            .iter()
-            .find(|group| group.outputs.contains(&id))
+        self.groups.iter().find(|group| group.outputs.contains(&id))
     }
 
     /// 按组 ID 查询组。
     pub fn group(&self, group_id: &str) -> Option<&GroupConfig> {
         self.groups.iter().find(|group| group.id == group_id)
     }
+}
+
+/// 曲线写入使用当前设备配置，其他参数不由客户端回传或覆盖。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CurvePatch {
+    schema_version: u32,
+    op: CurveOp,
+    groups: Vec<CurveReplacement>,
+}
+
+#[derive(Deserialize)]
+enum CurveOp {
+    #[serde(rename = "curves.replace")]
+    Replace,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CurveReplacement {
+    id: String,
+    outputs: Vec<OutputId>,
+    curve: Vec<[f64; 2]>,
+}
+
+/// 验证整个事务并建立候选配置；失败不改变原配置。
+pub fn replace_curves(current: &DeviceConfig, json: &str) -> Result<DeviceConfig, ConfigError> {
+    if json.len() > crate::CONFIG_MAX_BYTES {
+        return Err(ConfigError::Json);
+    }
+    let CurvePatch {
+        schema_version,
+        op: CurveOp::Replace,
+        groups,
+    } = serde_json::from_str(json).map_err(|_| ConfigError::Json)?;
+    if schema_version != SCHEMA_VERSION {
+        return Err(ConfigError::SchemaVersion);
+    }
+    if groups.is_empty() || groups.len() > current.groups.len() {
+        return Err(ConfigError::Groups);
+    }
+
+    let mut next = current.clone();
+    for (index, patch) in groups.iter().enumerate() {
+        if groups[..index].iter().any(|earlier| earlier.id == patch.id) {
+            return Err(ConfigError::Groups);
+        }
+        let group = next
+            .groups
+            .iter_mut()
+            .find(|group| group.id == patch.id)
+            .ok_or(ConfigError::Groups)?;
+        if group.outputs.len() != patch.outputs.len()
+            || group.outputs.iter().any(|id| !patch.outputs.contains(id))
+        {
+            return Err(ConfigError::Groups);
+        }
+        let curve = patch
+            .curve
+            .iter()
+            .map(|&[temp, duty]| {
+                if !(f64::from(OPERATING_TEMP_MIN_C)..=f64::from(OPERATING_TEMP_MAX_C))
+                    .contains(&temp)
+                    || !(0.0..=100.0).contains(&duty)
+                {
+                    return Err(ConfigError::Curve);
+                }
+                Ok(Node::new(temp as f32, duty as f32))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        group.curve = curve;
+    }
+    next.validate()?;
+    Ok(next)
 }
 
 /// 配置错误（协议要求的拒绝类别）。
@@ -330,6 +449,8 @@ pub enum ConfigError {
     TachOutput,
     /// 频率 0 或 > 40000，或组内频率不一致。
     Frequency,
+    /// 任一风扇为 `two_wire`/`three_wire`（EN 斩波）时，两只风扇不在同一个组。
+    FanEnGroup,
     /// 最小启动占空比 > 100。
     MinStart,
     /// PPR 0 或 > 16。
@@ -358,6 +479,7 @@ impl ConfigError {
             ConfigError::Groups => "groups",
             ConfigError::TachOutput => "tach_output",
             ConfigError::Frequency => "frequency",
+            ConfigError::FanEnGroup => "fan_en_group",
             ConfigError::MinStart => "min_start",
             ConfigError::Ppr => "ppr",
             ConfigError::Curve => "curve",

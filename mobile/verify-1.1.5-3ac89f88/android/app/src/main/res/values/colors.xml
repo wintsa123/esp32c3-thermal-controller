@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 与 web/styles.css 的页面底色一致；加载期窗口与 WebView 都用它，避免顶部闪出无关的浅色或黑色块。 -->
+    <color name="window_background">#0b1014</color>
+</resources>

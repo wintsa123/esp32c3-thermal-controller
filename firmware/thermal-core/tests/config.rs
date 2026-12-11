@@ -248,6 +248,39 @@ fn rejects_inconsistent_group_frequency() {
 }
 
 #[test]
+fn rejects_chopped_fans_that_are_not_in_the_same_group() {
+    // 两只风扇共用 FAN_EN（GPIO6）与同一路 12 V，只能有一个斩波档位：
+    // 任一只风扇为 2/3 线时，两只风扇必须同组（同曲线、同频率）。
+    let mut value = base();
+    value["outputs"][0]["mode"] = json!("two_wire");
+    value["groups"][0]["outputs"] = json!(["fan_a"]);
+    value["groups"][1]["outputs"] = json!(["pump", "fan_b"]);
+    assert_eq!(parse(&value), Err(ConfigError::FanEnGroup));
+
+    // 同样分组但两只风扇都是 4 线：各自的第 4 脚独立，允许。
+    let mut value = base();
+    value["groups"][0]["outputs"] = json!(["fan_a"]);
+    value["groups"][1]["outputs"] = json!(["pump", "fan_b"]);
+    assert!(parse(&value).is_ok());
+
+    // 泵走 EN 斩波不受此限：泵有自己的 PUMP_EN（GPIO5）。
+    let mut value = base();
+    value["outputs"][2]["mode"] = json!("two_wire");
+    value["groups"][0]["outputs"] = json!(["fan_a"]);
+    value["groups"][1]["outputs"] = json!(["pump", "fan_b"]);
+    assert!(parse(&value).is_ok());
+
+    // 同组的两只 2/3 线风扇合法；一只是 2/3 线、另一只 4 线也合法（共用供电仍可用）。
+    let mut value = base();
+    value["outputs"][0]["mode"] = json!("three_wire");
+    value["outputs"][1]["mode"] = json!("three_wire");
+    assert!(parse(&value).is_ok());
+    let mut value = base();
+    value["outputs"][1]["mode"] = json!("three_wire");
+    assert!(parse(&value).is_ok());
+}
+
+#[test]
 fn accepts_curve_at_ntc_operating_bounds() {
     let mut value = base();
     value["groups"][0]["curve"] = Value::from(vec![vec![0, 0], vec![90, 100]]);
@@ -494,6 +527,7 @@ fn error_codes_are_stable() {
         (ConfigError::Groups, "groups"),
         (ConfigError::TachOutput, "tach_output"),
         (ConfigError::Frequency, "frequency"),
+        (ConfigError::FanEnGroup, "fan_en_group"),
         (ConfigError::MinStart, "min_start"),
         (ConfigError::Ppr, "ppr"),
         (ConfigError::Curve, "curve"),

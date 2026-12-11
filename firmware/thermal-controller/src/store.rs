@@ -24,11 +24,10 @@
 //! 写入时写到 **另一个槽**（seq 较小或空的那个）并写入 `seq + 1`。这样任何时刻掉电
 //! 最多丢最后一次写入，旧记录仍然完整。
 //!
-//! # 凭据
+//! # 热点开关与旧数据
 //!
-//! Wi-Fi 凭据（SSID/密码）单独一条记录，读取只交给无线模块；
-//! **本模块不打印、不放进状态对象、也不出现在任何错误信息里**。
-//! （明文存储与未加密的 NVS 等价；上板后若要真正保护凭据需启用 flash encryption。）
+//! 旧的两份路由器凭据记录保留原样（回滚可用）；新固件既不读取也不覆盖。
+//! 热点只持久化一个布尔值，密码与 SSID 后缀只存在于运行内存。
 //!
 //! # 为什么按 label 查找分区
 //!
@@ -36,27 +35,29 @@
 //! `unwrap!` panic（例如旧的 `storage, data, 0x40`）。所以这里只比较 `label_as_str()`，
 //! 完全不触碰 `partition_type()`，避免任何分区表取值路径上的 panic。
 
-// 写入 Wi-Fi 凭据与配置的接口由无线（`feature = "radio"`）路径调用；
+// 写入热点开关与配置的接口由无线（`feature = "radio"`）路径调用；
 // 默认（无无线）构建只用到读取与 `save_*` 之外的少数路径，因此允许 dead_code。
 #![allow(dead_code)]
 
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 
 use esp_bootloader_esp_idf::partitions::{
-    PartitionEntry, PARTITION_TABLE_MAX_LEN, FlashStorage, read_partition_table,
+    read_partition_table, FlashStorage, PartitionEntry, PARTITION_TABLE_MAX_LEN,
 };
-use thermal_core::{CONFIG_MAX_BYTES, WIFI_MAX_BYTES, config::DeviceConfig, store as core_store};
+use thermal_core::{config::DeviceConfig, store as core_store, CONFIG_MAX_BYTES};
 
 /// 分区表中持久化区的 label。
 const STORAGE_LABEL: &str = "storage";
 
 /// config 的 A/B 槽起始偏移（分区内相对偏移）。
 const CONFIG_SLOTS: [u32; 2] = [0x0000, 0x2000];
-/// Wi-Fi 凭据的 A/B 槽起始偏移。
-const WIFI_SLOTS: [u32; 2] = [0x4000, 0x6000];
+// 0x4000 与 0x6000 留给旧版路由器凭据，不再使用。
 /// BLE 配对记录独占后续两槽，不覆盖配置或 STA 凭据。
 #[cfg(feature = "radio")]
 const BLE_BOND_SLOTS: [u32; 2] = [0x8000, 0xA000];
+/// 独立双槽，配置、旧凭据、BLE 配对槽及分区表均不迁移。
+#[cfg(feature = "radio")]
+const HOTSPOT_SLOTS: [u32; 2] = [0xC000, 0xE000];
 /// 单槽容量（8 KiB，含记录头尾）。
 const SLOT_SIZE: u32 = 0x2000;
 /// 记录头：`"TCFG"`(4) + version(1) + payload_len u16 LE(2)。
@@ -77,8 +78,6 @@ pub enum StoreError {
     TooLarge,
     /// 配置序列化失败。
     Json,
-    /// Wi-Fi 凭据不是合法 UTF-8。
-    Encoding,
 }
 
 /// `storage` 分区的访问器。只保存一个 32 字节的分区表条目，不借用 flash。
@@ -92,7 +91,8 @@ impl Storage {
     /// 分区表缓冲区（`PARTITION_TABLE_MAX_LEN` = 0xC00）放在栈上，函数返回后即可复用。
     pub fn new(flash: &mut FlashStorage<'_>) -> Result<Self, StoreError> {
         let mut buffer = [0u8; PARTITION_TABLE_MAX_LEN];
-        let table = read_partition_table(flash, &mut buffer).map_err(|_| StoreError::NoPartition)?;
+        let table =
+            read_partition_table(flash, &mut buffer).map_err(|_| StoreError::NoPartition)?;
 
         let mut entry = None;
         for candidate in table.iter() {
@@ -101,7 +101,9 @@ impl Storage {
                 break;
             }
         }
-        entry.map(|entry| Self { entry }).ok_or(StoreError::NoPartition)
+        entry
+            .map(|entry| Self { entry })
+            .ok_or(StoreError::NoPartition)
     }
 
     /// 返回最新的有效配置；新槽不通过记录或内容校验时回退到旧槽。
@@ -132,42 +134,53 @@ impl Storage {
         self.write_next(flash, &CONFIG_SLOTS, json.as_bytes())
     }
 
-    /// 读取 Wi-Fi 凭据（协议 JSON 原文，≤ 256 字节）。调用方不得把它写进日志或状态。
-    pub fn load_wifi(&self, flash: &mut FlashStorage<'_>) -> Option<String> {
-        let slot = self.best_slot(flash, &WIFI_SLOTS, WIFI_MAX_BYTES)?;
-        let text = core::str::from_utf8(&slot.body).ok()?;
-        Some(String::from(text))
+    /// 返回最后保存的热点开关；首次运行或两个槽均无有效记录时默认关闭。
+    #[cfg(feature = "radio")]
+    pub fn load_hotspot_enabled(&self, flash: &mut FlashStorage<'_>) -> bool {
+        let [a, b] = HOTSPOT_SLOTS.map(|base| self.read_slot(flash, base, 1));
+        let slots = if a.as_ref().map(|slot| slot.seq) >= b.as_ref().map(|slot| slot.seq) {
+            [a, b]
+        } else {
+            [b, a]
+        };
+        slots
+            .into_iter()
+            .flatten()
+            .find_map(|slot| match slot.body.as_slice() {
+                [0] => Some(false),
+                [1] => Some(true),
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
-    /// 保存 Wi-Fi 凭据（协议 JSON 原文）。只校验长度与 UTF-8，内容由无线模块校验。
-    pub fn save_wifi(
+    #[cfg(feature = "radio")]
+    pub fn save_hotspot_enabled(
         &self,
         flash: &mut FlashStorage<'_>,
-        json: &[u8],
+        enabled: bool,
     ) -> Result<(), StoreError> {
-        if json.len() > WIFI_MAX_BYTES {
-            return Err(StoreError::TooLarge);
-        }
-        if core::str::from_utf8(json).is_err() {
-            return Err(StoreError::Encoding);
-        }
-        self.write_next(flash, &WIFI_SLOTS, json)
-    }
-
-    /// 清空 Wi-Fi 凭据（两个槽都写成空记录，等价于未配网）。
-    pub fn clear_wifi(&self, flash: &mut FlashStorage<'_>) -> Result<(), StoreError> {
-        self.write_next(flash, &WIFI_SLOTS, b"")
+        self.write_next(flash, &HOTSPOT_SLOTS, &[u8::from(enabled)])
     }
 
     /// 读取加密配对的二进制密钥记录；只交给 BLE 安全管理器，不得输出到日志或协议。
     #[cfg(feature = "radio")]
-    pub fn load_ble_bonds(&self, flash: &mut FlashStorage<'_>, max_bytes: usize) -> Option<Vec<u8>> {
-        self.best_slot(flash, &BLE_BOND_SLOTS, max_bytes).map(|slot| slot.body)
+    pub fn load_ble_bonds(
+        &self,
+        flash: &mut FlashStorage<'_>,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        self.best_slot(flash, &BLE_BOND_SLOTS, max_bytes)
+            .map(|slot| slot.body)
     }
 
     /// 复用双槽＋CRC 的写入策略；由无线层检查记录形状及大小。
     #[cfg(feature = "radio")]
-    pub fn save_ble_bonds(&self, flash: &mut FlashStorage<'_>, bonds: &[u8]) -> Result<(), StoreError> {
+    pub fn save_ble_bonds(
+        &self,
+        flash: &mut FlashStorage<'_>,
+        bonds: &[u8],
+    ) -> Result<(), StoreError> {
         self.write_next(flash, &BLE_BOND_SLOTS, bonds)
     }
 
@@ -282,7 +295,9 @@ impl Storage {
         }
 
         let mut region = self.entry.as_flash_region(flash);
-        region.write(base, &record).map_err(|_| StoreError::Storage)?;
+        region
+            .write(base, &record)
+            .map_err(|_| StoreError::Storage)?;
         Ok(())
     }
 }

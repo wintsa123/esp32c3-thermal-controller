@@ -12,9 +12,13 @@ extern crate alloc;
 mod num;
 
 pub mod boot;
+pub mod channel;
 pub mod config;
 pub mod control;
 pub mod curve;
+pub mod dhcp;
+pub mod fan_test;
+pub mod history;
 pub mod ntc;
 pub mod ota;
 pub mod protocol;
@@ -22,6 +26,7 @@ pub mod status;
 pub mod store;
 
 pub use boot::{BootAction, OtaImageState, SelfCheck};
+pub use channel::{fan_en_duty_percent, ChannelPlan, ChannelRoute};
 pub use config::{ConfigError, DeviceConfig, GroupConfig, OutputConfig, OutputId, OutputMode};
 pub use control::{Faults, OutputCommand};
 pub use curve::Node;

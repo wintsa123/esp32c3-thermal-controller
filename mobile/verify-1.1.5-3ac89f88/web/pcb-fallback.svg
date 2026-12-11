@@ -1,0 +1,199 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 400" role="img" aria-labelledby="title desc">
+  <title id="title">温控器 Rev I PCB 产品示意</title>
+  <desc id="desc">深绿色电路板的斜视图。测温接口在左上，水泵接口在右侧，两个风扇接口沿底边排列。不是接线图。</desc>
+  <defs>
+    <linearGradient id="mask" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#266c56"/><stop offset=".43" stop-color="#175044"/><stop offset="1" stop-color="#0e3430"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#092c26"/><stop offset=".62" stop-color="#183d31"/><stop offset=".70" stop-color="#657a5b"/><stop offset=".77" stop-color="#1b3c33"/><stop offset="1" stop-color="#0b2521"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2=".78" y2="1">
+      <stop stop-color="#fff0b9"/><stop offset=".33" stop-color="#e7bc70"/><stop offset=".68" stop-color="#966039"/><stop offset="1" stop-color="#e0b071"/>
+    </linearGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#f0f8f5"/><stop offset=".30" stop-color="#c0d4d6"/><stop offset=".64" stop-color="#99acb4"/><stop offset="1" stop-color="#6d8490"/>
+    </linearGradient>
+    <linearGradient id="metalWall" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#78909a"/><stop offset=".36" stop-color="#afc1c5"/><stop offset=".59" stop-color="#78909a"/><stop offset="1" stop-color="#354752"/>
+    </linearGradient>
+    <linearGradient id="chip" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#465154"/><stop offset=".50" stop-color="#2b363c"/><stop offset="1" stop-color="#182327"/>
+    </linearGradient>
+    <radialGradient id="shadow">
+      <stop offset=".22" stop-color="#051715" stop-opacity=".46"/><stop offset=".63" stop-color="#051715" stop-opacity=".33"/><stop offset="1" stop-color="#051715" stop-opacity="0"/>
+    </radialGradient>
+    <path id="outline" d="M-6.60-3.43l.42-.42h4.84l.26.73h2.57l.26-.73h4.43l.42.42V3.4l-.45.45h-12.3l-.45-.45Z"/>
+    <clipPath id="boardClip"><use href="#outline"/></clipPath>
+    <pattern id="grain" width=".25" height=".25" patternUnits="userSpaceOnUse">
+      <circle cx=".045" cy=".05" r=".014" fill="#b3e7c0" opacity=".19"/>
+      <circle cx=".17" cy=".17" r=".013" fill="#061e23" opacity=".45"/>
+    </pattern>
+    <g id="socket">
+      <circle r=".211" fill="#102e28"/>
+      <circle r=".185" fill="url(#gold)"/>
+      <circle r=".102" fill="#4d3750"/>
+      <circle cy=".021" r=".079" fill="#0b1a1e"/>
+    </g>
+    <g id="uart">
+      <circle r=".178" fill="url(#metalWall)"/>
+      <circle cy=".008" r=".091" fill="#0b1a1e"/>
+    </g>
+    <g id="input">
+      <circle r=".47" fill="#12342a"/>
+      <circle r=".407" fill="url(#gold)" stroke="#f8d991" stroke-width=".023"/>
+      <circle r=".221" fill="#724a3a"/>
+      <circle cy=".048" r=".170" fill="#0b171a"/>
+    </g>
+    <g id="mount">
+      <circle r=".413" fill="#102f2a"/>
+      <circle r=".355" fill="url(#metalWall)"/>
+      <circle r=".228" fill="#263b3e"/>
+      <circle cy=".035" r=".192" fill="#101f22"/>
+    </g>
+    <g id="via"><circle r=".065" fill="#b7945d"/><circle r=".027" fill="#203e32"/></g>
+    <g id="routeA" fill="none" stroke="#4a9177" stroke-width=".040" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0 0h.57l.51.51h1.4M.18.15h.57l.51.51h1.4M.36.30h.57l.51.51h1.4M.54.45h.57l.51.51h1.4"/>
+    </g>
+    <g id="routeB" fill="none" stroke="#519781" stroke-width=".039" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0 0h.91l.53.53h1.41M.17.13h.91l.53.53h1.41M.34.26h.91l.53.53h1.41M.51.39h.91l.53.53h1.41M.68.52h.91l.53.53h1.41"/>
+    </g>
+    <g id="smd">
+      <rect x="-.223" y="-.093" width=".446" height=".186" rx=".022" fill="#bd985e"/>
+      <rect x="-.202" y="-.107" width=".360" height=".163" rx=".021" fill="url(#metal)"/>
+      <rect x="-.127" y="-.121" width=".215" height=".159" rx=".017" fill="currentColor"/>
+    </g>
+    <g id="ic">
+      <rect x="-.78" y="-.44" width="1.56" height=".88" rx=".055" fill="#16322d"/>
+      <path d="M-.79-.31h1.58m-1.58.17h1.58m-1.58.17h1.58m-1.58.17h1.58m-1.58.17h1.58" stroke="url(#metalWall)" stroke-width=".076"/>
+      <rect x="-.61" y="-.41" width="1.22" height=".82" rx=".060" fill="#121c20"/>
+      <g transform="translate(-.13 -.40)">
+        <rect x="-.61" y="-.41" width="1.22" height=".82" rx=".06" fill="url(#chip)" stroke="#697674" stroke-width=".018"/>
+        <circle cx="-.355" cy="-.231" r=".052" fill="#758582"/>
+        <path d="M-.245.04h.68m-.68.105h.44" stroke="#8a9993" stroke-opacity=".47" stroke-width=".024"/>
+      </g>
+    </g>
+    <g id="cap">
+      <circle r=".616" fill="url(#gold)"/>
+      <circle r=".565" fill="#172526"/>
+      <path d="M-.55 0v-1.00a.55.55 0 0 1 1.10 0V0a.55.55 0 0 1-1.10 0Z" fill="url(#metalWall)" transform="translate(-.04 -.09) skewX(16)"/>
+      <circle cx="-.378" cy="-1.134" r=".55" fill="url(#metalWall)"/>
+      <circle cx="-.378" cy="-1.134" r=".505" fill="url(#metal)" stroke="#e0eaed" stroke-width=".024"/>
+      <path d="M-.645-1.134h.534m-.267-.268v.536" fill="none" stroke="#576c72" stroke-width=".024"/>
+    </g>
+  </defs>
+
+  <ellipse cx="300" cy="233" rx="284" ry="152" fill="url(#shadow)" transform="rotate(7 300 233)"/>
+  <g transform="matrix(32.526285 6.723983 -10.842095 20.171949 300 205.379185)">
+    <use href="#outline" transform="translate(.140 .420)" fill="#0b251f" stroke="#0b221f" stroke-width=".04"/>
+    <path d="M-6.60 3.4l.45.45h12.3l.45-.45v-6.83l.14.42v6.83l-.45.45H-6.01l-.45-.45Z" fill="url(#edge)"/>
+    <path d="M-6.51 3.67l.45.45h12.3l.45-.45v-6.83" fill="none" stroke="#819475" stroke-opacity=".55" stroke-width=".027"/>
+    <use href="#outline" fill="url(#mask)" stroke="#709879" stroke-width=".028"/>
+    <g clip-path="url(#boardClip)">
+      <path d="M-7-4h14v8h-14Z" fill="url(#grain)" opacity=".54"/>
+      <path d="M-6.31-2.73v5.23m1.01 1.04H5.29m.97-1.10v-4.86m-11.51-1.08h3.66m3.38 0h3.64" fill="none" stroke="#b0d8b6" stroke-opacity=".60" stroke-width=".022"/>
+      <g opacity=".67">
+        <use href="#routeA" x="-5.03" y="-1.89"/>
+        <use href="#routeA" x="1.48" y="-2.79"/>
+        <use href="#routeB" x=".54" y=".61"/>
+        <path d="M-5.06 1.62h.54l.51-.51h1.30M-4.89 1.79h.54l.51-.51h1.30m-1.78.68h.65l.51-.51h1.12M1.01-.12l.55-.55h1.55l.5.5h1.12m-3.55.19.55-.55h1.55l.5.5h.67M-4.84 2.65h1l.58-.58h.77m-2.18.73h1l.58-.58h.77m-2.18.73h1l.58-.58h.77" fill="none" stroke="#48967a" stroke-width=".041" stroke-linecap="round" stroke-linejoin="round"/>
+      </g>
+      <g>
+        <use href="#via" x="-5.03" y="-1.89"/><use href="#via" x="-4.85" y="-1.74"/><use href="#via" x="-4.67" y="-1.59"/>
+        <use href="#via" x="-4.92" y="2.12"/><use href="#via" x="-4.72" y="2.12"/><use href="#via" x="-4.52" y="2.12"/>
+        <use href="#via" x="-4.84" y="2.65"/><use href="#via" x="-4.67" y="2.80"/><use href="#via" x="-4.50" y="2.95"/>
+        <use href="#via" x="3.16" y="-1.02"/><use href="#via" x="3.38" y="-1.02"/><use href="#via" x="3.60" y="-1.02"/>
+        <use href="#via" x="4.80" y="2.06"/><use href="#via" x="5.02" y="2.06"/><use href="#via" x="5.24" y="2.06"/>
+        <use href="#via" x="1.22" y="1.13"/><use href="#via" x="1.05" y="1.00"/><use href="#via" x=".88" y=".87"/>
+        <use href="#via" x="1.63" y=".57"/><use href="#via" x="4.73" y="-.17"/><use href="#via" x="4.98" y=".03"/>
+      </g>
+    </g>
+
+    <use href="#mount" x="-5.94" y="-3.18"/><use href="#mount" x="5.95" y="-3.22"/>
+    <use href="#mount" x="-5.95" y="3.14"/><use href="#mount" x="6" y="3.18"/>
+    <g fill="#10382d" fill-opacity=".66" stroke="#9ec1a3" stroke-opacity=".75" stroke-width=".025">
+      <rect x="-6.165" y="-1.22" width="1.07" height="2.63" rx=".085"/>
+      <rect x="-5.085" y="-2.99" width="1.67" height=".68" rx=".065"/>
+      <rect x="5.33" y="-1.71" width=".64" height="2.42" rx=".065"/>
+      <rect x="-1.57" y="2.54" width="2.42" height=".68" rx=".065"/>
+      <rect x="2.40" y="2.54" width="2.42" height=".68" rx=".065"/>
+      <rect x="3.285" y="-3.16" width="2.03" height=".68" rx=".065"/>
+    </g>
+    <use href="#input" x="-5.63" y="-.72"/><use href="#input" x="-5.63" y=".91"/>
+    <g transform="translate(-4.25 -2.65)">
+      <use href="#socket" x="-.51"/><use href="#socket"/><use href="#socket" x=".51"/>
+    </g>
+    <g transform="translate(5.65 -.50)">
+      <use href="#socket" y="-.885"/><use href="#socket" y="-.295"/><use href="#socket" y=".295"/><use href="#socket" y=".885"/>
+    </g>
+    <g transform="translate(-.36 2.88)">
+      <use href="#socket" x="-.885"/><use href="#socket" x="-.295"/><use href="#socket" x=".295"/><use href="#socket" x=".885"/>
+    </g>
+    <g transform="translate(3.61 2.88)">
+      <use href="#socket" x="-.885"/><use href="#socket" x="-.295"/><use href="#socket" x=".295"/><use href="#socket" x=".885"/>
+    </g>
+    <g transform="translate(4.30 -2.82)">
+      <use href="#uart" x="-.69"/><use href="#uart" x="-.23"/><use href="#uart" x=".23"/><use href="#uart" x=".69"/>
+    </g>
+    <g font-family="monospace" font-weight="600" font-size=".235" fill="#acceb2">
+      <text x="-6.16" y="-1.34">J1</text><text x="-5.085" y="-3.095">J4</text>
+      <text x="5.33" y="-1.815">J2</text><text x="3.285" y="-3.265">J5</text>
+      <text x="-1.57" y="2.435">J3</text><text x="2.40" y="2.435">J6</text>
+      <text x="-4.99" y="3.28" font-size=".29" letter-spacing=".016" fill="#c6dfcb">THERMO / CONTROL</text>
+      <text x=".69" y="3.33" fill="#e0bf7d">REV I</text>
+      <text x="-1.42" y="-2.80">U2</text><text x="-2.92" y="-1.99" font-size=".2">U4</text>
+      <text x="-4.57" y="1.49" font-size=".2">BZ1</text><text x="-1.81" y="2.06" font-size=".2">Q1</text><text x="1.46" y="2.06" font-size=".2">Q2</text>
+    </g>
+
+    <g>
+      <use href="#cap" x="-4.23" y="-.84"/>
+      <use href="#cap" transform="translate(-4.15 .64) scale(.8)"/>
+      <use href="#cap" transform="translate(4.34 -1) scale(.71 .67)"/>
+      <use href="#ic" transform="translate(-2.36 -1.35) scale(.72 1.04)"/>
+      <use href="#ic" x="-.99" y="1.44"/><use href="#ic" x="2.29" y="1.45"/>
+      <use href="#ic" transform="translate(4.29 .84) scale(.60 .83)"/>
+      <use href="#ic" transform="translate(2.56 -1.45) scale(.50 .76)"/>
+    </g>
+    <g transform="translate(-2.46 .35)">
+      <rect x="-.755" y="-.625" width="1.51" height="1.25" rx=".075" fill="url(#metalWall)"/>
+      <path d="M-.645.56V-.56l-.276-.828h1.29l.276.828V.56Z" fill="#151f22"/>
+      <rect x="-.921" y="-1.388" width="1.29" height="1.12" rx=".068" fill="url(#chip)" stroke="#6a7672" stroke-width=".025"/>
+      <text x="-.52" y="-.741" font-family="monospace" font-weight="700" font-size=".24" fill="#b9c4c1">4R7</text>
+    </g>
+    <g transform="translate(-4.11 2.03)">
+      <circle r=".411" fill="url(#gold)"/>
+      <path d="M-.36 0v-.59a.36.36 0 0 1 .72 0V0a.36.36 0 0 1-.72 0Z" transform="skewX(18)" fill="#162225"/>
+      <circle cx="-.222" cy="-.666" r=".36" fill="url(#chip)" stroke="#657672" stroke-width=".025"/>
+      <circle cx="-.222" cy="-.666" r=".087" fill="#0b161a"/>
+    </g>
+    <g>
+      <rect x="-1.115" y="-3.52" width="2.63" height="2.72" rx=".07" fill="#111e23"/>
+      <rect x="-1.203" y="-3.784" width="2.63" height="2.72" rx=".07" fill="#273437" stroke="#899789" stroke-width=".022"/>
+      <g stroke="url(#gold)" stroke-width=".111">
+        <path d="M-1.28-2.80h.25m-.25.272h.25m-.25.272h.25m-.25.272h.25m-.25.272h.25m-.25.272h.25m-.25.272h.25M1.28-2.80h.25m-.25.272h.25m-.25.272h.25m-.25.272h.25m-.25.272h.25m-.25.272h.25m-.25.272h.25"/>
+      </g>
+      <rect x="-1.094" y="-3.676" width="2.39" height=".70" rx=".045" fill="#131f23"/>
+      <path d="M-.85-3.46h.19v.28h.27v-.37h.30v.37h.30v-.37h.30v.37h.36" fill="none" stroke="#bf905c" stroke-width=".041" stroke-linejoin="round"/>
+      <rect x="-.98" y="-2.81" width="2.19" height="1.57" rx=".09" fill="#52656e"/>
+      <rect x="-1.011" y="-3.045" width="2.03" height="1.43" rx=".068" fill="url(#metal)" stroke="#edf5ed" stroke-width=".030"/>
+      <g fill="#405659" font-family="monospace" font-weight="700">
+        <text x="-.674" y="-2.40" font-size=".235">ESP-C3</text>
+        <text x="-.674" y="-2.13" font-size=".16" letter-spacing=".013">RF MODULE</text>
+        <path d="M-.658-1.96H.56m-1.218.075h.81" fill="none" stroke="#536970" stroke-width=".028"/>
+      </g>
+    </g>
+    <g color="#b3906e">
+      <use href="#smd" transform="translate(-3.65 -1.78) rotate(90)"/><use href="#smd" transform="translate(-3.30 -1.78) rotate(90)" color="#363539"/>
+      <use href="#smd" transform="translate(-2.95 -1.78) rotate(90)" color="#82615c"/><use href="#smd" transform="translate(-2.60 -1.78) rotate(90)"/>
+      <use href="#smd" x="-2.82" y="-.62"/><use href="#smd" x="-2.82" y="-.37" color="#413b3b"/>
+      <use href="#smd" transform="translate(-1.46 -.49) rotate(90)"/><use href="#smd" transform="translate(-1.12 -.49) rotate(90)" color="#363539"/>
+      <use href="#smd" transform="translate(-.78 -.49) rotate(90)" color="#82615c"/><use href="#smd" transform="translate(-.44 -.49) rotate(90)"/>
+      <use href="#smd" x="1.63" y="-.94"/><use href="#smd" x="1.63" y="-.70" color="#3b383d"/><use href="#smd" x="1.63" y="-.46" color="#82615c"/>
+      <use href="#smd" transform="translate(2.77 -2.60) rotate(90)"/><use href="#smd" transform="translate(3.09 -2.60) rotate(90)" color="#34363a"/>
+      <use href="#smd" x="3.33" y=".34"/><use href="#smd" x="3.33" y=".60" color="#35383c"/><use href="#smd" x="3.33" y=".86" color="#845b50"/>
+      <use href="#smd" x="2.73" y=".34" color="#a5dec0"/><use href="#smd" x=".26" y="1.28"/><use href="#smd" x=".26" y="1.50" color="#43383e"/>
+      <use href="#smd" transform="translate(-2.80 1.72) rotate(90)"/><use href="#smd" transform="translate(-2.46 1.72) rotate(90)" color="#413839"/>
+      <use href="#smd" transform="translate(4.81 1.70) rotate(90)"/><use href="#smd" transform="translate(5.12 1.70) rotate(90)" color="#36343a"/>
+    </g>
+  </g>
+</svg>

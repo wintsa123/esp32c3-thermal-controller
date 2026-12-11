@@ -3,12 +3,29 @@
 //! 语义（`Rev I 固件交接.md` / `protocol/README.md`）：
 //! - 探头短路/断线/ADC 失败/超温时报警并**请求风扇全速**；水泵保留自身缺液、干转、堵转保护。
 //! - 温度不可用且无故障时（例如启动初期）安全默认：风扇 100%、水泵关闭。
-//! - `two_wire` 只用 GPIO 电源启停（0 为关、非零为开），忽略曲线的中间占空比。
-//! - 其余模式走反相开漏 PWM；`duty_percent` 是**接口释放比例**，MCU 侧 GPIO 高电平比例 = 100 − duty。
+//! - 曲线给出的 `duty_percent` 是**占空比**：4 线模式下即第 4 脚控制脚的接口释放比例
+//!   （反相开漏，MCU 侧 GPIO 高电平比例 = 100 − duty）；2 线/3 线模式下即 **EN 斩波占空比**
+//!   （非反相，0 = 断电、100 = 恒高）。
+//! - `min_start_percent` 对**所有**模式生效：2 线/3 线低占空比同样可能无法起转。
+//! - 通道挂载（哪一路挂到哪个脚）由 `crate::channel` 在开机时决定，本模块只管数值。
 
-use crate::config::{DeviceConfig, GroupConfig, OutputId, OutputMode};
+use crate::config::{DeviceConfig, GroupConfig, OutputId};
 use crate::curve;
 use heapless;
+
+/// 配置提交、临时控制和 OTA 的共同互斥条件。
+#[derive(Default)]
+pub struct OperationInterlock {
+    pub ota: bool,
+    pub temporary_fan: bool,
+    pub config_pending: bool,
+}
+
+impl OperationInterlock {
+    pub fn idle(&self) -> bool {
+        !self.ota && !self.temporary_fan && !self.config_pending
+    }
+}
 
 /// 本地故障标志。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,11 +73,11 @@ impl Faults {
 /// 单组输出命令。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputCommand {
-    /// 经最小启动占空比修正后的接口释放比例（%）。
+    /// 经最小启动占空比修正后的占空比（%）：4 线 = 接口释放比例，2/3 线 = EN 斩波占空比。
     pub duty_percent: f32,
-    /// `false` 表示只做电源启停（two_wire）。
+    /// `false` 表示组内输出都没有独立的第 4 脚 PWM 通道（全部走共用 EN 斩波）。
     pub pwm_active: bool,
-    /// 电源 EN 状态。
+    /// 电源/供电是否请求上电（2/3 线即斩波占空比 > 0）。
     pub power: bool,
 }
 
@@ -98,7 +115,7 @@ pub fn group_command(
     let duty = apply_min_start(release, group_min_start(config, group));
     OutputCommand {
         duty_percent: duty,
-        pwm_active: !group_is_power_only(config, group),
+        pwm_active: !group_is_chopped(config, group),
         power: duty > 0.0,
     }
 }
@@ -152,20 +169,16 @@ pub fn apply_min_start(duty_percent: f32, min_start_percent: u8) -> f32 {
     } else {
         min_start_percent as f32
     };
-    if duty < threshold {
-        threshold
-    } else {
-        duty
-    }
+    if duty < threshold { threshold } else { duty }
 }
 
-/// 组内输出是否全部为 `two_wire`（只做电源启停）。
-fn group_is_power_only(config: &DeviceConfig, group: &GroupConfig) -> bool {
+/// 组内输出是否全部为 2 线/3 线（没有独立控制脚，只能靠共用 EN 斩波调速）。
+fn group_is_chopped(config: &DeviceConfig, group: &GroupConfig) -> bool {
     !group.outputs.is_empty()
         && group.outputs.iter().all(|id| {
             config
                 .output(*id)
-                .map(|output| output.mode == OutputMode::TwoWire)
+                .map(|output| output.mode.chopped())
                 .unwrap_or(false)
         })
 }
