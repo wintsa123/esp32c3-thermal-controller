@@ -10,13 +10,6 @@
   const exactKeys = (value, keys) => !!value && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).length === keys.length && keys.every(key => Object.prototype.hasOwnProperty.call(value, key));
 
-  // 原生 <select> 被本模块直接改写值后，通知 app.js 同步自定义下拉的显示。
-  // Node 单测（无 window）或缺少该接口的旧壳里静默跳过。
-  const syncCustomSelects = () => {
-    if (typeof window === 'undefined') return;
-    window.thermoSelects?.sync?.();
-  };
-
   // 先用 JSON.parse 校验语法，再检查原文中会被 JSON.parse 静默覆盖的同名键（含转义键）。
   function parseImport(text) {
     if (typeof text !== 'string' || text.length > MAX_IMPORT_BYTES || new TextEncoder().encode(text).length > MAX_IMPORT_BYTES) {
@@ -493,7 +486,7 @@
 
   function createUi({
     document, state, request, updateConfig, refresh, onCapability, isOutputConfigured, hasCurveDraft, acceptCurves, showToast, available,
-    recordsAvailable, wifiEndpoint
+    recordsAvailable, wifiEndpoint, copyText, fillCurveDraft
   }) {
     if (!available) return null;
     const $ = id => document.getElementById(id);
@@ -509,9 +502,9 @@
     let operation = null;
     let temporaryCommand = null;
     let schemes = null;
+    let chipsSignature = '';
+    let copyFeedbackTimer = null;
     let preview = null;
-    let deleteIndex = null;
-    let fileRead = 0;
     // 设备记录列表与详情都来自一次性的 HTTP 请求；用 token 丢弃换页/换连接后才到达的回执。
     let records = null;
     let recordsMessage = '';
@@ -529,42 +522,34 @@
     const temporary = () => supported() ? state.status?.temporaryFan : null;
     const hasTemporaryControl = () => !!temporaryCommand || temporary()?.state === 'running';
     const canOperate = () => supported() && !state.disconnecting && !state.configBusy && !state.authPending && !operation;
-    const selected = () => $('thermal-scheme-select').value === '' ? -1 : Number($('thermal-scheme-select').value);
     const setMessage = (id, message) => {
       const target = $(id);
       if (target.textContent !== message) target.textContent = message;
       target.hidden = !message;
     };
+    // 本机方案与导入在调速曲线页，风扇工具在运行统计页：错误显示到当前页面可见的位置。
     const reportError = message => {
-      setMessage('thermal-error', message);
-      if (message && state.detail === 'thermal') $('thermal-error').scrollIntoView({ block: 'nearest' });
+      const curves = state.detail === 'curves';
+      setMessage(curves ? 'curve-error' : 'thermal-error', message);
+      setMessage(curves ? 'thermal-error' : 'curve-error', '');
+      const target = $(curves ? 'curve-error' : 'thermal-error');
+      if (message) target.scrollIntoView?.({ block: 'nearest' });
     };
     const fmt = value => Number.isFinite(value) ? String(Number(value.toPrecision(9))) : '—';
 
     function render() {
       const ready = supported();
-      const free = canOperate();
-      const writable = free && !hasTemporaryControl();
-      const local = !!state.connected?.id && schemes !== null;
+      const writable = canOperate() && !hasTemporaryControl();
       $('thermal-tools').hidden = !ready;
       setMessage('thermal-capability', ready ? '' : !state.connected ? '请先在设置页连接设备。'
         : capability === false ? '当前固件不支持运行统计与风扇工具，请升级固件。原有连接和调速功能仍可用。'
         : capability === 'error' ? '未能确认设备是否支持运行统计，请重试。' : '正在检查固件支持情况…');
       $('thermal-retry-capabilities').hidden = capability !== 'error';
       for (const id of ['thermal-copy', 'thermal-save-file']) $(id).disabled = !writable;
-      for (const id of ['thermal-import-text', 'thermal-import-file', 'thermal-import-preview']) $(id).disabled = !writable;
-      $('thermal-scheme-select').disabled = !free || !local || !schemes.length;
-      $('thermal-scheme-name').disabled = !free || !local;
-      $('thermal-scheme-save').disabled = !free || !local || schemes.length >= MAX_SCHEMES;
-      for (const id of ['thermal-scheme-rename', 'thermal-scheme-delete']) $(id).disabled = !free || !local || !schemes[selected()];
-      $('thermal-scheme-apply').disabled = !writable || !local || !schemes[selected()];
-      $('thermal-scheme-reload').disabled = !free || !state.connected?.id;
       $('thermal-confirm').disabled = !writable || !preview;
       $('thermal-preview-cancel').disabled = !!operation;
-      $('thermal-scheme-delete-confirm').disabled = !free || !local || !schemes[deleteIndex];
-      $('thermal-scheme-delete-box').hidden = deleteIndex === null;
-      setMessage('thermal-scheme-status', !state.connected?.id ? '当前连接没有可用于区分设备的本机标识。'
-        : schemes ? `${schemes.length} / ${MAX_SCHEMES} 套 · 仅保存在本机` : '等待读取本机方案。');
+      renderSchemeChips();
+      renderImportControls();
       renderRecords();
       renderTemporary(ready);
     }
@@ -632,7 +617,7 @@
       finally {
         if (detecting === connection) { detecting = null; render(); onCapability(); }
       }
-      if (active(connection) && supported() && state.detail === 'thermal') loadDetail();
+      if (active(connection) && supported() && (state.detail === 'thermal' || state.detail === 'curves')) loadDetail();
     }
 
     // ———— 设备记录：列表 / 详情（HTTP 经原生桥接，与 BLE 连接状态分开） ————
@@ -833,23 +818,68 @@
       renderRecords();
     }
 
-    function renderSchemes(index = 0) {
-      const picker = $('thermal-scheme-select');
-      picker.replaceChildren(...(schemes?.length ? schemes.map((scheme, i) => {
-        const option = node('option', scheme.name);
-        option.value = String(i);
-        return option;
-      }) : [Object.assign(node('option', '暂无本机方案'), { value: '' })]));
-      if (schemes?.[index]) picker.value = String(index);
-      // 原生 select 的选中项是被程序改写的：通知自定义下拉同步显示。
-      syncCustomSelects();
-      render();
+    // ———— 本机方案 chips（调速曲线页顶部） ————
+    let chipsBuilt = [];
+    const schemeActive = index => {
+      if (!schemes?.[index] || !state.savedConfig) return false;
+      try { return matchesConfig(state.savedConfig, schemes[index].groups); } catch (_) { return false; }
+    };
+
+    function renderSchemeChips() {
+      const chips = $('curve-scheme-chips');
+      const add = $('curve-scheme-add');
+      const create = $('curve-scheme-create');
+      const ready = supported();
+      const free = canOperate();
+      const local = !!state.connected?.id && schemes !== null;
+      const active = (schemes || []).map((_, index) => schemeActive(index));
+      const signature = JSON.stringify({
+        names: (schemes || []).map(scheme => scheme.name), active, ready, free, local
+      });
+      add.disabled = !free || !local || (schemes?.length || 0) >= MAX_SCHEMES;
+      if (create.hidden === false && (!free || !local)) create.hidden = true;
+      setMessage('curve-scheme-status', !state.connected ? '请先连接设备。'
+        : capability === false ? '当前固件不支持本机方案。'
+        : schemes === null ? '正在读取本机方案…'
+        : schemes.length ? `${schemes.length} / ${MAX_SCHEMES} 套 · 仅保存在本机${active.some(Boolean) ? ' · 当前生效已高亮' : ''}`
+        : `暂无本机方案；点「+」把设备当前曲线保存为一套。`);
+      if (signature === chipsSignature && chipsBuilt.length === (schemes?.length || 0)) return;
+      chipsSignature = signature;
+      chipsBuilt = schemes || [];
+      chips.replaceChildren(...(schemes || []).map((scheme, index) => {
+        const item = node('span');
+        item.className = `scheme-chip${active[index] ? ' is-active' : ''}`;
+        item.setAttribute('role', 'listitem');
+        const main = node('button', scheme.name);
+        main.type = 'button';
+        main.className = 'scheme-chip-main';
+        main.setAttribute('aria-pressed', String(!!active[index]));
+        main.title = active[index] ? '当前生效的方案' : '预览切换到此方案';
+        main.disabled = !free || !ready;
+        main.addEventListener('click', () => {
+          if (main.disabled) return;
+          clearPreview();
+          prepare('scheme', () => schemes[index].groups);
+        });
+        const remove = node('button', '×');
+        remove.type = 'button';
+        remove.className = 'scheme-chip-delete';
+        remove.setAttribute('aria-label', `删除本机方案 ${scheme.name}`);
+        remove.disabled = !free || !local;
+        remove.addEventListener('click', () => {
+          if (remove.disabled) return;
+          void deleteScheme(index);
+        });
+        item.append(main, remove);
+        return item;
+      }));
     }
 
     async function loadSchemes(scoped, connection) {
       if (!connection.id) return;
       schemes = validateSchemes(await scoped('loadThermalSchemes', { deviceId: connection.id }));
-      renderSchemes();
+      chipsSignature = '';
+      renderSchemeChips();
     }
 
     function loadDetail() {
@@ -857,6 +887,118 @@
       if (!supported() || !canOperate()) return;
       void run(async (scoped, connection) => {
         if (schemes === null) await loadSchemes(scoped, connection);
+      });
+    }
+
+    // ———— 导入弹窗 ————
+    function importDialog() { return $('curve-import-dialog'); }
+
+    function closeImportDialog() {
+      const dialog = importDialog();
+      if (typeof dialog.close === 'function') dialog.close();
+      else dialog.open = false;
+      setMessage('curve-import-error', '');
+    }
+
+    function openImportDialog() {
+      if (!canOperate() || hasTemporaryControl()) return;
+      clearPreview();
+      $('curve-import-text').value = '';
+      setMessage('curve-import-error', '');
+      const dialog = importDialog();
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.open = true;
+      $('curve-import-text').focus?.({ preventScroll: true });
+    }
+
+    function renderImportControls() {
+      const button = $('curve-import-open');
+      button.disabled = !canOperate() || !state.savedConfig;
+    }
+
+    function aiFormatText() {
+      const groups = (state.savedConfig?.groups || []).map(group => ({
+        id: group.id, outputs: group.outputs, tachOutput: group.tachOutput ?? null, curve: group.curve
+      }));
+      return [
+        '请按下面的分组结构改写曲线，只回传 id 与 curve（outputs/tachOutput 仅供理解现有分组，导入时不能修改）：',
+        JSON.stringify({ schemaVersion: 1, groups }, null, 2),
+        '',
+        '取值说明：',
+        '- curve 为 [温度 °C, 输出百分比]；每组 2–16 个点。',
+        '- 温度 0–90 °C 且严格递增（转 f32 后不能重合）；百分比 0–100。',
+        '- 只替换列出的现有分组；不要回传接线方式、频率、成员、保护阈值等配置。'
+      ].join('\n');
+    }
+
+    async function copyAiFormat() {
+      const button = $('curve-import-copy');
+      try {
+        await copyText?.(aiFormatText());
+        if (typeof copyText !== 'function') throw new Error('当前环境不支持自动复制。');
+        button.textContent = '已复制';
+        clearTimeout(copyFeedbackTimer);
+        copyFeedbackTimer = setTimeout(() => { button.textContent = '复制格式给 AI'; }, 2000);
+      } catch (error) {
+        setMessage('curve-import-error', `无法复制：${error.message}`);
+      }
+    }
+
+    function importCurves() {
+      setMessage('curve-import-error', '');
+      try {
+        const groups = parseImport($('curve-import-text').value);
+        if (typeof fillCurveDraft !== 'function') throw new Error('当前应用不支持导入到曲线编辑器。');
+        fillCurveDraft(groups);
+        closeImportDialog();
+        showToast(`已导入 ${groups.length} 个分组的曲线，保存后写入设备。`);
+      } catch (error) {
+        setMessage('curve-import-error', error.message);
+      }
+    }
+
+    async function deleteScheme(index) {
+      const scheme = schemes?.[index];
+      if (!scheme) return;
+      void run(async (scoped, connection) => {
+        const next = schemes.filter((_, position) => position !== index);
+        await scoped('saveThermalSchemes', { deviceId: connection.id, schemes: next });
+        schemes = next;
+        chipsSignature = '';
+        clearPreview();
+        renderSchemeChips();
+        showToast(`已删除本机方案「${scheme.name}」。`);
+      });
+    }
+
+    function showSchemeCreate() {
+      if (!canOperate()) return;
+      $('curve-scheme-create').hidden = false;
+      $('curve-scheme-name').value = '';
+      $('curve-scheme-name').focus?.();
+    }
+
+    function hideSchemeCreate() {
+      $('curve-scheme-create').hidden = true;
+      $('curve-scheme-name').value = '';
+    }
+
+    function createScheme() {
+      if (!schemes || !canOperate()) return;
+      const name = schemeName($('curve-scheme-name').value);
+      if (schemes.some(scheme => scheme.name === name)) throw new Error('已有同名本机方案，请使用其他名称。');
+      if (schemes.length >= MAX_SCHEMES) throw new Error('每台设备最多保存 8 套本机方案。');
+      void run(async (scoped, connection) => {
+        let groups;
+        await updateConfig(async () => { groups = configGroups(await scoped('readConfig')); }, false, true);
+        const next = [...schemes, { name, groups }];
+        await scoped('saveThermalSchemes', { deviceId: connection.id, schemes: next });
+        schemes = next;
+        chipsSignature = '';
+        hideSchemeCreate();
+        clearPreview();
+        renderSchemeChips();
+        showToast('已保存设备当前曲线为本机方案。');
       });
     }
 
@@ -892,11 +1034,12 @@
     function prepare(source, proposal) {
       if (hasTemporaryControl()) return;
       clearPreview();
+      reportError('');
       void run(async (scoped, connection) => {
         const proposed = proposal();
         await updateConfig(async () => {
           const result = makePreview(await scoped('readConfig'), proposed);
-          if (state.detail === 'thermal') renderPreview(result, source, connection);
+          if (active(connection)) renderPreview(result, source, connection);
         }, false, true);
       });
     }
@@ -933,43 +1076,6 @@
       });
     }
 
-    async function storeSchemes(scoped, connection, next, index, message) {
-      await scoped('saveThermalSchemes', { deviceId: connection.id, schemes: next });
-      schemes = next;
-      deleteIndex = null;
-      clearPreview();
-      renderSchemes(index);
-      showToast(message);
-    }
-
-    function editSchemes(action) {
-      const index = action === 'delete' ? deleteIndex : selected();
-      if (!schemes || (action !== 'save' && !schemes[index])) return;
-      void run(async (scoped, connection) => {
-        const next = [...schemes];
-        if (action === 'delete') {
-          next.splice(index, 1);
-          await storeSchemes(scoped, connection, next, Math.max(0, index - 1), '已删除本机方案。');
-          return;
-        }
-        const name = schemeName($('thermal-scheme-name').value);
-        if (next.some((scheme, i) => scheme.name === name && (action === 'save' || i !== index))) {
-          throw new Error('已有同名本机方案，请使用其他名称。');
-        }
-        if (action === 'rename') {
-          next[index] = { ...next[index], name };
-          await storeSchemes(scoped, connection, next, index, '本机方案已改名。');
-        } else {
-          if (next.length >= MAX_SCHEMES) throw new Error('每台设备最多保存 8 套本机方案。');
-          let groups;
-          await updateConfig(async () => { groups = configGroups(await scoped('readConfig')); }, false, true);
-          next.push({ name, groups });
-          await storeSchemes(scoped, connection, next, next.length - 1, '已保存设备当前曲线为本机方案。');
-        }
-        $('thermal-scheme-name').value = '';
-      });
-    }
-
     async function commandFan(mode, output) {
       const button = mode === 'stop' ? 'thermal-stop' : `thermal-${mode === 'self_test' ? 'test' : 'full'}-${output}`;
       if ($(button).disabled) return;
@@ -996,43 +1102,25 @@
     onClick('thermal-record-retry', () => { if (currentRecord) void openRecord(currentRecord); });
     onClick('thermal-copy', () => exportJson('copyThermalJson'));
     onClick('thermal-save-file', () => exportJson('saveThermalJson'));
-    on('thermal-import-text', 'input', () => { fileRead++; if (preview?.source === 'import') clearPreview(); });
-    on('thermal-import-file', 'change', async event => {
-      const file = event.currentTarget.files?.[0];
-      event.currentTarget.value = '';
-      if (!file || !canOperate() || hasTemporaryControl()) return;
-      const connection = state.connected;
-      const token = ++fileRead;
-      if (preview?.source === 'import') clearPreview();
-      reportError('');
-      try {
-        if (file.size > MAX_IMPORT_BYTES) throw new Error('曲线 JSON 文件不能超过 16 KiB。');
-        const bytes = await file.arrayBuffer();
-        if (!active(connection) || token !== fileRead || state.detail !== 'thermal') return;
-        try { $('thermal-import-text').value = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-        catch (_) { throw new Error('曲线 JSON 文件须为 UTF-8 编码。'); }
-        prepare('import', () => parseImport($('thermal-import-text').value));
-      } catch (error) { if (active(connection) && token === fileRead) reportError(error.message); }
-    });
-    onClick('thermal-import-preview', () => prepare('import', () => parseImport($('thermal-import-text').value)));
-    onClick('thermal-scheme-reload', () => { void run(loadSchemes); });
-    on('thermal-scheme-select', 'change', () => {
-      deleteIndex = null;
-      if (preview?.source === 'scheme') clearPreview();
-      render();
-    });
-    onClick('thermal-scheme-save', () => editSchemes('save'));
-    onClick('thermal-scheme-rename', () => editSchemes('rename'));
-    onClick('thermal-scheme-delete', () => {
-      deleteIndex = selected();
-      setMessage('thermal-scheme-delete-label', `删除本机方案「${schemes[deleteIndex].name}」？不会修改设备。`);
-      render();
-    });
-    onClick('thermal-scheme-delete-cancel', () => { deleteIndex = null; render(); });
-    onClick('thermal-scheme-delete-confirm', () => editSchemes('delete'));
-    onClick('thermal-scheme-apply', () => prepare('scheme', () => schemes[selected()].groups));
     onClick('thermal-preview-cancel', clearPreview);
     onClick('thermal-confirm', applyPreview);
+    // 本机方案：芯片切换（= 原“预览切换”）、删除、＋新建。
+    onClick('curve-scheme-add', showSchemeCreate);
+    onClick('curve-scheme-create-cancel', hideSchemeCreate);
+    onClick('curve-scheme-create-confirm', () => {
+      try { createScheme(); } catch (error) { reportError(error.message); }
+    });
+    on('curve-scheme-name', 'keydown', event => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault?.();
+      try { createScheme(); } catch (error) { reportError(error.message); }
+    });
+    // 导入弹窗：只把解析后的曲线填进编辑器，保存后由既有“保存调速曲线”写入设备。
+    onClick('curve-import-open', openImportDialog);
+    onClick('curve-import-cancel', closeImportDialog);
+    onClick('curve-import-confirm', importCurves);
+    onClick('curve-import-copy', () => { void copyAiFormat(); });
+    on('curve-import-dialog', 'close', () => setMessage('curve-import-error', ''));
     for (const id of ['fan_a', 'fan_b']) {
       onClick(`thermal-test-${id}`, () => { void commandFan('self_test', id); });
       onClick(`thermal-full-${id}`, () => { void commandFan('full_speed', id); });
@@ -1042,20 +1130,21 @@
     return Object.freeze({
       render, hasTemporaryControl, supportsThreeWire: supported,
       onConnectionChange() {
-        capability = detecting = operation = temporaryCommand = schemes = deleteIndex = null;
-        fileRead++;
+        capability = detecting = operation = temporaryCommand = schemes = null;
+        chipsSignature = '';
         autoLoadRecords = false;
         recordsToken++;
         records = null;
         recordsMessage = '';
         recordsLoading = false;
         resetRecordDetail();
-        $('thermal-import-text').value = '';
-        $('thermal-scheme-name').value = '';
+        hideSchemeCreate();
+        closeImportDialog();
+        $('curve-import-text').value = '';
         clearPreview();
         reportError('');
         renderRecordList();
-        renderSchemes();
+        renderSchemeChips();
         if (state.connected) void detect();
       },
       enter() {
@@ -1063,19 +1152,26 @@
         if (supported()) loadDetail(); else void detect();
         render();
       },
+      // 调速曲线页进入时也要加载本机方案并探测固件能力（曲线页不再依赖运行统计页）。
+      onCurvesEnter() {
+        render();
+        if (!state.connected) return;
+        if (typeof capability !== 'boolean' && !detecting) { void detect(); return; }
+        if (supported()) loadDetail();
+      },
       leave() {
-        fileRead++;
         recordsToken++;
         recordsLoading = false;
         autoLoadRecords = false;
         closeRecord();
         clearPreview();
-        deleteIndex = null;
+        hideSchemeCreate();
+        closeImportDialog();
         reportError('');
         render();
       },
       onConfigAvailable() {
-        if (state.detail === 'thermal' && supported()) loadDetail();
+        if ((state.detail === 'thermal' || state.detail === 'curves') && supported()) loadDetail();
       }
     });
   }

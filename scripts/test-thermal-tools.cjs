@@ -304,7 +304,7 @@ test('fan eligibility distinguishes FG from independent PWM and shared power mod
 const html = readFileSync(join(__dirname, '../mobile/web/index.html'), 'utf8');
 class Element {
   constructor(tag) {
-    this.tag = tag; this.events = {}; this.children = []; this.value = ''; this.disabled = false; this.dataset = {}; this.attributes = {};
+    this.tag = tag; this.events = {}; this.children = []; this.value = ''; this.disabled = false; this.dataset = {}; this.attributes = {}; this.open = false;
     this.classList = { add() {}, remove() {}, toggle() {} };
   }
   set textContent(value) { this.text = String(value); }
@@ -317,12 +317,15 @@ class Element {
   }
   replaceChildren(...children) { this.children = children; if (this.tag === 'select') this.value = children[0]?.value ?? ''; }
   focus() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; this.events.close?.({ target: this }); }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   dispatchEvent() { return true; }
   querySelectorAll() { return []; }
   get valueAsNumber() { return Number(this.value); }
   scrollIntoView() {}
-  fire(event = 'click') { return !this.disabled && this.events[event]?.({ currentTarget: this }); }
+  fire(event = 'click') { return !this.disabled && this.events[event]?.({ currentTarget: this, target: this }); }
+  keydown(key) { return this.events.keydown?.({ key, preventDefault() {} }); }
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -343,17 +346,21 @@ function mount(supported = true, overrides = {}) {
     getElementById: $, querySelectorAll: () => entries, createElement: tag => new Element(tag),
     createElementNS: (namespace, tag) => new Element(tag)
   };
-  const state = { connected: { id: 'device-a' }, detail: 'thermal', savedConfig: savedConfig(),
+  const state = { connected: { id: 'device-a' }, detail: overrides.detail || 'thermal', savedConfig: savedConfig(),
     status: { faults: [], temporaryFan: { state: 'idle' } } };
   const requests = [];
   const toasts = [];
+  const copied = [];
+  const filled = [];
   const file = recordFile();
   let persistentConfig = savedConfig();
-  let stored = [];
+  let stored = overrides.schemes ? overrides.schemes.map(scheme => ({ ...scheme })) : [];
   let recordFailures = overrides.recordError ? 1 : 0;
   const ui = createUi({ document, state, available: overrides.available ?? true,
     recordsAvailable: overrides.recordsAvailable ?? true,
     wifiEndpoint: overrides.wifiEndpoint === undefined ? () => '192.168.4.1' : overrides.wifiEndpoint,
+    copyText: async text => { copied.push(text); },
+    fillCurveDraft: groups => { filled.push(groups); },
     onCapability() {}, refresh: () => ui.render(), hasCurveDraft: () => false,
     isOutputConfigured: overrides.isOutputConfigured || (() => true),
     acceptCurves: config => { state.savedConfig = config; }, showToast: message => toasts.push(message),
@@ -382,7 +389,7 @@ function mount(supported = true, overrides = {}) {
     }
   });
   ui?.onConnectionChange();
-  return { $, ui, entries, state, requests, toasts, stored: () => stored,
+  return { $, ui, entries, state, requests, toasts, copied, filled, stored: () => stored,
     setConfig: config => { persistentConfig = config; } };
 }
 
@@ -482,20 +489,95 @@ test('record panel guides hotspot setup, shows an empty list, and hides for old 
   assert.equal(legacy.$('thermal-records-panel').hidden, true);
 });
 
-test('UI imports files with an explicit preview and exports via the Android actions', async () => {
-  const { $, requests, state, toasts } = mount();
+const storedScheme = (name = '夏季静音') => ({
+  name,
+  groups: savedConfig().groups.map(group => ({ id: group.id, outputs: [...group.outputs], curve: group.curve.map(point => [...point]) }))
+});
+
+test('curve toolbar chips create, highlight, preview-switch and delete local schemes', async () => {
+  const { $, setConfig, stored, requests, state } = mount(true, { detail: 'curves', schemes: [storedScheme()] });
   await tick();
-  const bytes = new TextEncoder().encode(valid);
-  $('thermal-import-file').files = [{ size: bytes.length, arrayBuffer: async () => bytes.buffer }];
-  await $('thermal-import-file').fire('change');
+  // 已保存方案渲染成 chip；与设备曲线一致时高亮为当前生效。
+  assert.equal($('curve-scheme-chips').children.length, 1);
+  assert.match($('curve-scheme-chips').children[0].className, /is-active/);
+  assert.match($('curve-scheme-status').textContent, /1 \/ 8/);
+  const chipMain = $('curve-scheme-chips').children[0].children[0];
+  assert.equal(chipMain.textContent, '夏季静音');
+  chipMain.fire();
   await tick();
+  // 点击 chip = 原“预览切换”：读配置 → 显示新旧曲线对比，确认后才写入。
   assert.equal($('thermal-preview').hidden, false);
   assert.ok(!requests.some(item => item.action === 'replaceThermalCurves'));
   $('thermal-confirm').fire();
   await tick();
   assert.deepEqual(requests.slice(-3).map(item => item.action), ['readConfig', 'replaceThermalCurves', 'readConfig']);
-  assert.match(toasts.at(-1), /回读已确认/);
-  assert.ok(matchesConfig(state.savedConfig, [{ ...parseImport(valid)[0], outputs: ['fan_a', 'fan_b'] }]));
+  assert.ok(matchesConfig(state.savedConfig, storedScheme().groups));
+
+  // ＋ 新建：输入名称后把设备当前曲线保存为第二套方案。
+  $('curve-scheme-add').fire();
+  assert.equal($('curve-scheme-create').hidden, false);
+  $('curve-scheme-name').value = '夜间';
+  $('curve-scheme-create-confirm').fire();
+  await tick();
+  assert.equal(stored().length, 2);
+  assert.equal(stored()[1].name, '夜间');
+  assert.equal($('curve-scheme-create').hidden, true);
+  assert.equal($('curve-scheme-chips').children.length, 2);
+
+  // 删除 chip：直接删除本机方案，不改设备。
+  $('curve-scheme-chips').children[1].children[1].fire();
+  await tick();
+  assert.equal(stored().length, 1);
+  assert.equal($('curve-scheme-chips').children.length, 1);
+
+  // 分组成员已变化时拒绝套用，错误显示在曲线页。
+  const repartitioned = savedConfig();
+  repartitioned.groups[0].outputs = ['fan_a'];
+  repartitioned.groups[1].outputs = ['fan_b', 'pump'];
+  setConfig(repartitioned);
+  $('curve-scheme-chips').children[0].children[0].fire();
+  await tick();
+  assert.equal($('thermal-preview').hidden, true);
+  assert.match($('curve-error').textContent, /接口成员已变化/);
+});
+
+test('import dialog validates JSON, fills the curve editor draft, and copies the AI format', async () => {
+  const { $, copied, filled, toasts } = mount(true, { detail: 'curves' });
+  await tick();
+  $('curve-import-open').fire();
+  assert.equal($('curve-import-dialog').open, true);
+  $('curve-import-text').value = valid;
+  $('curve-import-confirm').fire();
+  assert.equal(filled.length, 1);
+  assert.deepEqual(filled[0], parseImport(valid));
+  assert.equal($('curve-import-dialog').open, false);
+  assert.match(toasts.at(-1), /已导入 1 个分组的曲线/);
+
+  // 非法 JSON：弹窗保持打开并在弹窗内显示错误。
+  $('curve-import-open').fire();
+  $('curve-import-text').value = '{"schemaVersion":1,"groups":[]}';
+  $('curve-import-confirm').fire();
+  assert.equal(filled.length, 1);
+  assert.equal($('curve-import-dialog').open, true);
+  assert.match($('curve-import-error').textContent, /1–3 个分组/);
+  $('curve-import-cancel').fire();
+  assert.equal($('curve-import-dialog').open, false);
+
+  // “复制格式给 AI”包含分组结构、curve 与取值范围说明，并给出已复制反馈。
+  $('curve-import-open').fire();
+  $('curve-import-copy').fire();
+  await tick();
+  assert.equal(copied.length, 1);
+  assert.match(copied[0], /"outputs"/);
+  assert.match(copied[0], /"tachOutput"/);
+  assert.match(copied[0], /"curve"/);
+  assert.match(copied[0], /0–90 °C/);
+  assert.equal($('curve-import-copy').textContent, '已复制');
+});
+
+test('export panel still copies thermal JSON via the Android actions', async () => {
+  const { $, requests, toasts } = mount();
+  await tick();
   $('thermal-copy').fire();
   await tick();
   assert.equal(requests.at(-1).action, 'copyThermalJson');
@@ -505,36 +587,6 @@ test('UI imports files with an explicit preview and exports via the Android acti
   await tick();
   assert.equal(requests.at(-1).action, 'saveThermalJson');
   assert.equal(toasts.length, count, 'picker cancellation is not a successful save');
-});
-
-test('scheme UI persists up to eight sets for the current device and refuses repartitioned groups', async () => {
-  const { $, setConfig, stored, requests } = mount();
-  await tick();
-  for (let i = 0; i < 8; i++) {
-    $('thermal-scheme-name').value = `Preset ${i}`;
-    $('thermal-scheme-save').fire();
-    await tick();
-  }
-  assert.equal(stored().length, 8);
-  assert.equal($('thermal-scheme-save').disabled, true);
-  $('thermal-scheme-name').value = 'Renamed';
-  $('thermal-scheme-rename').fire();
-  await tick();
-  assert.equal(stored()[7].name, 'Renamed');
-  const repartitioned = savedConfig();
-  repartitioned.groups[0].outputs = ['fan_a'];
-  repartitioned.groups[1].outputs = ['fan_b', 'pump'];
-  setConfig(repartitioned);
-  $('thermal-scheme-apply').fire();
-  await tick();
-  assert.equal($('thermal-preview').hidden, true);
-  assert.match($('thermal-error').textContent, /接口成员已变化/);
-  assert.ok(!requests.some(item => item.action === 'replaceThermalCurves'));
-  $('thermal-scheme-delete').fire();
-  assert.equal(stored().length, 8);
-  $('thermal-scheme-delete-confirm').fire();
-  await tick();
-  assert.equal(stored().length, 7);
 });
 
 test('temporary UI shows shared power, target countdown, restoration, and null self-test result', async () => {
@@ -664,8 +716,8 @@ test('Android v1 checks port setup records before allowing an otherwise eligible
   event('status', { schemaVersion: 1, temperatureC: 40, outputs: { fan_a: { rpm: null, dutyPercent: 40 } },
     faults: [], ota: { state: 'idle' }, temporaryFan: { state: 'idle' } });
   link.fire();
-  assert.equal($('thermal-temperature-value').textContent, '40.0');
-  assert.equal($('thermal-fan-a-rpm').textContent, '无测速');
+  // 运行统计页不再有实时读数卡；风扇自检状态与入口仍保留。
+  assert.equal($('thermal-tools').hidden, false);
   assert.match($('thermal-fan-note-fan_a').textContent, /先在调速页确认/);
   assert.equal($('thermal-test-fan_a').disabled, true);
   assert.equal($('thermal-full-fan_a').disabled, true);

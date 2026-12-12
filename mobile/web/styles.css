@@ -23,19 +23,13 @@ button:disabled{opacity:.45;cursor:not-allowed}
 @keyframes pulse{50%{opacity:.35}}
 /* 底部导航栏占位计入 main 的内边距，内容不会被导航栏遮住。position:relative 只为给离场视图提供定位基准，不改变布局。 */
 main{position:relative;width:min(100%,1160px);margin-inline:auto;padding:34px 20px calc(26px + var(--tabbar) + var(--safe-bottom))}
-.view,.detail-page{animation:view-in .18s ease-out}
+.detail-page{animation:view-in .18s ease-out}
 @keyframes view-in{from{opacity:0}to{opacity:1}}
-/* 视图切换过渡（220ms）：新视图按手势方向滑入并淡入，旧视图淡出并向反方向轻移。
-   离场视图脱离文档流覆盖在内容区顶部，避免两个视图同时占据文档流造成跳动。 */
-@keyframes view-enter-next{from{opacity:0;transform:translate3d(26px,0,0)}to{opacity:1;transform:none}}
-@keyframes view-enter-prev{from{opacity:0;transform:translate3d(-26px,0,0)}to{opacity:1;transform:none}}
-@keyframes view-leave-next{from{opacity:1;transform:none}to{opacity:0;transform:translate3d(-26px,0,0)}}
-@keyframes view-leave-prev{from{opacity:1;transform:none}to{opacity:0;transform:translate3d(26px,0,0)}}
-.view.view-enter-next{animation:view-enter-next .22s ease-out both}
-.view.view-enter-prev{animation:view-enter-prev .22s ease-out both}
-.view.view-leave-next,.view.view-leave-prev{position:absolute;inset:0 0 auto;pointer-events:none}
-.view.view-leave-next{animation:view-leave-next .22s ease-out both}
-.view.view-leave-prev{animation:view-leave-prev .22s ease-out both}
+/* 根视图切换：拖动期间只改 transform（见 app.js 的 beginViewSlide）。收尾时给 main 加
+   .view-settling 关闭过渡与动画，在同一帧清 transform、切 hidden，避免切换完成时闪一下。 */
+.view.view-sliding{animation:none}
+main.view-dragging .view{will-change:transform}
+main.view-settling .view{transition:none!important;animation:none!important}
 .intro{margin-bottom:24px}
 .eyebrow{margin:0 0 9px;color:#83c9a8;font:10px var(--mono);letter-spacing:.16em}
 .intro h1{font-size:clamp(28px,5vw,42px);line-height:1.12;letter-spacing:-.045em;margin:0 0 10px}
@@ -91,11 +85,24 @@ main{position:relative;width:min(100%,1160px);margin-inline:auto;padding:34px 20
 .inline-field .button{white-space:nowrap}
 .form-grid input,.form-field input,.group-card input,.group-card select,.output-card input,.output-card select{width:100%;min-width:0;background:#0d1519;color:#e8f0f1;border:1px solid #2c3b41;border-radius:9px;padding:10px 11px;outline:none}
 .form-grid input:focus,.form-field input:focus,.group-card input:focus,.group-card select:focus,.output-card input:focus,.output-card select:focus{border-color:#82cda7;box-shadow:0 0 0 3px #96ebc414}
-/* 字段帮助文本（numberField 的可选 hint），沿用 muted 风格。 */
-.field-hint{color:var(--muted);font-size:11px;font-weight:400;line-height:1.55;overflow-wrap:anywhere}
-/* 共用 FAN_EN 的分组约束提示；违反时（fan_en_group）用告警配色。 */
+/* 字段标题行 + 右侧圆形「?」：长说明收进气泡，不再内联占版面。 */
+.field-head{display:flex;align-items:center;justify-content:space-between;gap:8px;color:#adbbc0;font-size:12px}
+.field-label{min-width:0;overflow-wrap:anywhere}
+.hint-button{flex:none;display:grid;place-items:center;width:32px;height:32px;min-width:32px;border:1px solid #3a5560;border-radius:50%;background:#15252e;color:#a9c8d0;font:700 13px/1 var(--mono);cursor:pointer}
+.hint-button:hover{background:#1d343d;border-color:#4a756e;color:var(--mint)}
+.hint-button[aria-expanded="true"]{background:#96ebc41f;border-color:#4a756e;color:var(--mint)}
+.hint-bubble{position:absolute;z-index:40;top:calc(100% + 6px);right:0;width:min(300px,calc(100vw - 56px));padding:11px 13px;border:1px solid #35525c;border-radius:11px;background:#101b23;color:#c9d8dc;font:12px/1.65 Manrope,"Noto Sans SC",system-ui,sans-serif;text-align:left;white-space:normal;box-shadow:0 18px 38px #00000080;overflow-wrap:anywhere}
+.hint-bubble:focus{outline:2px solid var(--mint);outline-offset:2px}
+/* 数字字段：输入框仍是第一个 DOM 子节点，标题行用 order 排到上方。 */
+.number-field{position:relative;display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
+.number-field>.field-head{order:1}
+.number-field>input{order:2}
+.panel-heading-tools{position:relative;display:flex;align-items:center;gap:8px;flex:none}
+/* 共用 FAN_EN 的分组约束提示：正常状态不内联占位，只有“未同组”错误显示。 */
 .fan-en-hint{margin:0 0 12px}
+.fan-en-hint[hidden]{display:none!important}
 .fan-en-hint.fan-en-warn{padding:9px 12px;border:1px solid #73433e;border-radius:10px;background:#2a1918;color:#ffc0b6}
+.fan-en-hint:not(.fan-en-warn){margin:0}
 /* 自定义下拉：原生 <select> 仍是唯一数据源，这里只做视觉隐藏（不能用 display:none，否则表单与无障碍语义会变）。 */
 .select-native{position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;clip:rect(0 0 0 0);clip-path:inset(50%);overflow:hidden;white-space:nowrap}
 .select-field,.select-host{position:relative;min-width:0}
@@ -126,8 +133,17 @@ main{position:relative;width:min(100%,1160px);margin-inline:auto;padding:34px 20
 .panel-actions-end{justify-content:flex-end}
 .panel-actions .muted{line-height:1.5}
 .network-state{color:#93b8a4;font:10px var(--mono)}
-.wifi-switch{display:inline-flex;align-items:center;gap:8px;min-height:44px;cursor:pointer;font-size:13px}
-.wifi-switch input{width:18px;height:18px;margin:0;accent-color:var(--mint)}
+/* 热点标题行：状态文字 + 最右侧 iOS 风格滑块；#wifi-toggle 仍是唯一状态源。 */
+.wifi-control{display:flex;align-items:center;gap:14px;flex:none;margin-left:auto}
+.switch{position:relative;display:inline-flex;flex:none;width:52px;height:32px;border-radius:99px;cursor:pointer;touch-action:manipulation}
+.switch input{position:absolute;inset:0;z-index:1;width:100%;height:100%;margin:0;opacity:0;cursor:inherit}
+.switch-track{position:relative;display:block;width:100%;height:100%;border:1px solid #3b505a;border-radius:99px;background:#2a3a42;transition:background .18s ease,border-color .18s ease}
+.switch-knob{position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#e8f0f1;box-shadow:0 2px 6px #0008;transition:transform .18s ease,background .18s ease}
+.switch input:checked+.switch-track{background:var(--mint);border-color:var(--mint)}
+.switch input:checked+.switch-track .switch-knob{transform:translateX(20px);background:#10241c}
+.switch input:focus-visible+.switch-track{outline:2px solid var(--mint);outline-offset:3px}
+.switch input:disabled{cursor:not-allowed}
+.switch input:disabled+.switch-track{opacity:.4}
 .network-block{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
 .network-block h3{margin:0 0 6px;font-size:14px}
 .network-block .panel-copy{margin-bottom:12px}
@@ -165,6 +181,11 @@ progress::-moz-progress-bar{background:var(--mint);border-radius:99px}
 .update-entry h3{margin:0 0 6px;font-size:14px}
 .update-row-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
 .update-row-head h3{margin:0}
+.update-entry[aria-busy="true"] .update-actions{opacity:.6}
+/* 更新检查按钮的纯 CSS 转圈；prefers-reduced-motion 时只保留“检查中…”文案。 */
+.button-spinner{display:none;width:13px;height:13px;margin-right:7px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-2px;animation:spin .7s linear infinite}
+.button.is-loading .button-spinner{display:inline-block}
+@keyframes spin{to{transform:rotate(360deg)}}
 .update-note{margin-top:6px}
 .update-entry .panel-copy+.panel-copy{margin-top:4px}
 .update-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
@@ -203,11 +224,15 @@ progress::-moz-progress-bar{background:var(--mint);border-radius:99px}
 .metric-value{font-size:29px}
 .device-row{align-items:flex-start;gap:10px}
 .device-row .button{white-space:nowrap}}
-@media(prefers-reduced-motion:reduce){.view,.detail-page{animation:none}
-/* 视图切换动画在 JS 侧已跳过；这里再兜底一次，保证关闭动画时直接切换。 */
-.view.view-enter-next,.view.view-enter-prev,.view.view-leave-next,.view.view-leave-prev{animation:none;position:static}
+@media(prefers-reduced-motion:reduce){.detail-page{animation:none}
+/* 关闭动态效果时根视图直接切换；这里兜底清掉滑动动画与补间。 */
+.view.view-sliding,main.view-settling .view{animation:none}
+main.view-settling .view{transition:none!important}
 .select-trigger,.select-caret{transition:none}
-.button,.tab,.record-row{transition:none}}
+.button,.tab,.record-row{transition:none}
+/* 检查更新时只显示静态“检查中…”文案，不转圈；开关状态直接跳变。 */
+.button.is-loading .button-spinner{display:none}
+.switch-track,.switch-knob{transition:none}}
 
 
 /* 二级页与根内容并列，由导航统一切换 hidden。 */
@@ -304,9 +329,31 @@ progress::-moz-progress-bar{background:var(--mint);border-radius:99px}
 .thermal-comparison{color:#d8e8eb;font-size:12px}
 .thermal-comparison ol{padding-left:1.4em;margin:6px 0;line-height:1.6;overflow-wrap:anywhere}
 .thermal-mode-note{margin-top:10px}
-.thermal-no-rpm{font-size:.55em;letter-spacing:0}
-.thermal-no-rpm+small{display:none}
 #thermal-error{scroll-margin-top:calc(75px + var(--safe-top))}
+
+/* 调速曲线页顶部：本机方案 chips（点击=预览切换）与导入按钮。 */
+.curve-toolbar{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 10px}
+.scheme-strip{display:flex;align-items:center;gap:8px;flex:1 1 240px;min-width:0;flex-wrap:wrap}
+.scheme-chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.scheme-chip{display:inline-flex;align-items:center;max-width:100%;border:1px solid #35525c;border-radius:99px;background:#13262d;color:#cfe8dc;overflow:hidden}
+.scheme-chip.is-active{border-color:var(--mint);background:#96ebc41f;color:var(--mint)}
+.scheme-chip-main{min-height:40px;max-width:190px;padding:6px 11px;border:0;background:transparent;color:inherit;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+.scheme-chip-main:disabled{cursor:not-allowed}
+.scheme-chip-delete{flex:none;min-width:34px;min-height:40px;padding:0 9px;border:0;border-left:1px solid #ffffff14;background:transparent;color:#9fb3ba;font-size:15px;line-height:1;cursor:pointer}
+.scheme-chip-delete:hover:not(:disabled){background:#542b28;color:#ffc4bb}
+.scheme-add{flex:none;display:grid;place-items:center;width:40px;height:40px;border:1px dashed #3a5560;border-radius:50%;background:transparent;color:#a9c8d0;font-size:19px;line-height:1;cursor:pointer}
+.scheme-add:hover:not(:disabled){border-color:var(--mint);color:var(--mint)}
+.curve-scheme-create{position:relative;padding:12px;border:1px solid var(--line);border-radius:12px;background:#101a22}
+.curve-scheme-create .form-field{max-width:320px}
+.curve-gap{margin-top:10px}
+/* 导入曲线弹窗（与 HTML 更新弹窗同一套深色卡片风格）。 */
+.import-dialog{width:min(calc(100% - 24px),560px);max-height:calc(100dvh - 48px);overflow:auto;padding:20px;border:1px solid var(--line);border-radius:16px;background:var(--surface);color:inherit}
+.import-dialog:not([open]){display:none}
+.import-dialog::backdrop{background:#000b}
+.import-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.import-dialog-head h2{margin:0;font-size:18px}
+.import-dialog .thermal-input{font-family:var(--mono);font-size:12px;min-height:140px;resize:vertical}
+.import-dialog .thermal-actions{margin-top:14px;justify-content:flex-end}
 
 /* 设备记录列表：整行是一个 ≥58px 的点击目标，右侧固定显示时长。 */
 .record-list{display:grid;gap:8px}

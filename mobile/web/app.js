@@ -56,13 +56,15 @@
     file: null, authPending: false, wifiBusy: false, configBusy: false, savedConfig: null,
     bridgeAvailable: false, updateApiAvailable: false, updateState: null,
     updateCheckPromise: null, updateReadyPromise: null, updateOperations: new Set(),
+    // 每行独立加载阶段：'check' | 'download' | 'install' | 'apply' | 'defer'；互不影响。
+    updateRowPhase: { apk: null, html: null, firmware: null },
     updateBusy: false, htmlChoicePending: false, htmlPromptKey: null, htmlDeferredKey: null,
     uploadedFirmwareKey: null,
     lastFirmwareVersion: null, lastCheckedFirmwareVersion: null,
     toastTimer: null, statusPollTimer: null, statusRequestPending: false,
     view: 'device', detail: null, detailOrigin: null, outputId: null,
-    // 视图过渡：token 让过期计时器失效，避免连续切换时把新视图误隐藏。
-    viewTransitionTimer: null, viewTransitionToken: 0, copyTimers: new Map(),
+    // 跟手滑动：拖动期间只改 transform，松手后要么补完、要么回弹。
+    viewSlide: null, viewSlideToken: 0, copyTimers: new Map(),
     outputSetup: {}, curveGroups: [], logsText: '', logsBusy: false, otaAppLogs: [],
     // 传输阶段：idle（无传输）/ transfer（正在发送字节，可中止）/ flushing（字节已发完，设备校验并切槽，不可中止）。
     uploadPhase: 'idle', uploadCancelled: false
@@ -70,11 +72,12 @@
   let thermal = null;
   const HOME_VIEW = 'device';
   const VIEWS = [HOME_VIEW, 'control', 'settings'];
-  // 视图切换动画时长，必须与 styles.css 中 .view-enter-*/view-leave-* 的 .22s 保持一致。
+  // 跟手滑动补完动画时长（ms）；回弹与导航点击共用同一套收尾，只是不播放位移动画。
   const VIEW_SWITCH_MS = 220;
-  const VIEW_ANIMATION_CLASSES = ['view-enter-next', 'view-enter-prev', 'view-leave-next', 'view-leave-prev'];
-  // 滑动翻页：横向位移需超过阈值且明显大于纵向位移，避免与页面纵向滚动抢手势。
-  const SWIPE_MIN_DISTANCE = 60;
+  // 松手判定：位移超过面板宽度的 28%，或速度超过 0.45 px/ms 且方向一致，就补完到相邻页。
+  const SWIPE_COMMIT_RATIO = 0.28;
+  const SWIPE_COMMIT_VELOCITY = 0.45;
+  // 滑动翻页：横向位移需明显大于纵向位移，避免与页面纵向滚动抢手势。
   const SWIPE_AXIS_LOCK = 12;
   const SWIPE_DIRECTION_RATIO = 1.5;
   // 这些元素上的拖动属于交互本身（输入、滑块、曲线编辑、3D 看板、可滚动区域、导航栏），不参与翻页。
@@ -173,82 +176,127 @@
     node.hidden = !visible;
   }
 
-  function renderUpdateState(updateState) {
+  // APK / HTML 两行各自维护加载阶段；原生 checkUpdates 一次返回两边，但只重绘被点击的那一行。
+  function updateRowBusy(kind) {
+    return !!state.updateRowPhase[kind] || state.updateOperations.has(kind);
+  }
+
+  function applyUpdateSnapshot(updateState) {
     state.updateState = updateState && typeof updateState === 'object' ? updateState : null;
+  }
+
+  // 两行之外的公共部分：支持状态、版本区可见性与全局提示。
+  function renderUpdateChrome() {
     const supported = state.updateApiAvailable;
     const ready = supported && !!state.updateState;
-    const versions = document.getElementById('update-versions');
-    // APK 与 HTML 各自一枚"检查更新"按钮：外观与状态分开，底层共用同一个 checkUpdates 回执。
-    for (const id of ['apk-check', 'html-check']) {
-      const button = document.getElementById(id);
-      button.hidden = !supported;
-      button.disabled = !supported || state.updateBusy;
-    }
-    // 支持在线更新时两行始终可见：快照尚未到达或读取失败时，用户仍能手动重试检查。
-    versions.hidden = !supported;
-
+    document.getElementById('update-versions').hidden = !supported;
+    for (const id of ['apk-check', 'html-check']) document.getElementById(id).hidden = !supported;
     if (!supported) {
       updateMessage('updates-status', state.bridgeAvailable
         ? '当前应用不支持在线更新，请升级 Android 应用后重试。'
         : '在线更新仅在支持更新桥接的 Android 应用中可用。');
       document.getElementById('online-firmware').hidden = true;
-      renderOnlineFirmware();
       return;
     }
     if (!ready) {
       updateMessage('updates-status', '正在读取更新状态…');
-      document.getElementById('apk-current-version').textContent = '当前版本 —';
-      document.getElementById('html-current-version').textContent = '当前页面 —';
-      for (const id of ['apk-update-summary', 'html-update-summary']) {
-        document.getElementById(id).textContent = '正在读取更新状态…';
-      }
-      document.getElementById('apk-download').hidden = true;
-      document.getElementById('apk-install').hidden = true;
-      document.getElementById('html-update-actions').hidden = true;
-      renderOnlineFirmware();
       return;
     }
-
-    const snapshot = state.updateState;
-    document.getElementById('apk-current-version').textContent =
-      `当前版本 ${snapshot.apkVersion || '—'}（${snapshot.apkCode ?? '—'}）`;
-    document.getElementById('html-current-version').textContent =
-      `当前页面 ${snapshot.htmlVersion || '—'}（修订 ${snapshot.htmlRevision ?? '—'}）`;
-    updateMessage('updates-status', snapshot.configured === false
+    updateMessage('updates-status', state.updateState.configured === false
       ? '此版本尚未配置在线更新源。' : '已读取应用和页面版本。');
-    renderUpdateArtifact('apk', snapshot.apk, snapshot);
-    renderUpdateArtifact('html', snapshot.html, snapshot);
+  }
+
+  function renderUpdateState(updateState) {
+    applyUpdateSnapshot(updateState);
+    renderUpdateChrome();
+    renderUpdateRow('apk');
+    renderUpdateRow('html');
     renderHtmlUpdatePrompt();
     renderOnlineFirmware();
   }
 
-  function renderUpdateArtifact(kind, artifact, snapshot) {
-    const label = kind;
-    const current = kind === 'apk'
-      ? `${snapshot.apkVersion || '—'}（${snapshot.apkCode ?? '—'}）`
-      : `${snapshot.htmlVersion || '—'}（修订 ${snapshot.htmlRevision ?? '—'}）`;
-    const summary = document.getElementById(`${label}-update-summary`);
-    const message = document.getElementById(`${label}-update-message`);
-    const download = kind === 'apk' ? document.getElementById('apk-download') : null;
-    const install = kind === 'apk' ? document.getElementById('apk-install') : null;
-    document.getElementById(`${label}-current-version`).textContent =
-      `${kind === 'apk' ? '当前版本' : '当前页面'} ${current}`;
-    const busy = state.updateOperations.has(kind);
-    // 检查进行中：本行只显示"正在检查更新…"，按钮保持禁用，回执到达后再整体重绘。
-    if (state.updateBusy) {
-      summary.textContent = '正在检查更新…';
-      if (download) download.disabled = true;
-      if (install) install.disabled = true;
+  // 只重绘一行；另一行的 DOM 完全不碰，避免一次检查把两行一起闪一下。
+  function renderUpdateRow(kind) {
+    const supported = state.updateApiAvailable;
+    const snapshot = state.updateState;
+    const ready = supported && !!snapshot;
+    const phase = state.updateRowPhase[kind] || null;
+    const checking = phase === 'check';
+    const check = document.getElementById(`${kind}-check`);
+    const label = document.getElementById(`${kind}-check-label`);
+    const row = document.getElementById(`${kind}-update-row`);
+    const current = document.getElementById(`${kind}-current-version`);
+    const summary = document.getElementById(`${kind}-update-summary`);
+    const message = document.getElementById(`${kind}-update-message`);
+    check.hidden = !supported;
+    // 本行正在检查/下载/安装时禁用本行检查按钮；另一行的按钮不受影响。
+    check.disabled = !supported || !!state.updateRowPhase[kind] || state.updateOperations.has(kind);
+    check.classList.toggle('is-loading', checking);
+    check.setAttribute('aria-busy', String(checking));
+    if (label) label.textContent = checking ? '检查中…' : kind === 'apk' ? '检查 APK 更新' : '检查页面更新';
+    row?.setAttribute('aria-busy', String(!!phase));
+    const loadingText = checking ? (kind === 'apk' ? '正在检查 APK 更新…' : '正在检查页面更新…')
+      : phase === 'download' ? (kind === 'apk' ? '正在下载 APK…' : '正在下载页面更新…')
+        : phase === 'install' ? '正在启动安装程序…'
+          : phase === 'apply' ? '正在刷新页面…'
+            : phase === 'defer' ? '正在安排下次打开…' : '';
+    // 行尚未就绪：保留占位文案，不展示动作按钮。
+    if (!ready) {
+      current.textContent = kind === 'apk' ? '当前版本 —' : '当前页面 —';
+      summary.textContent = loadingText || (supported ? '正在读取更新状态…' : '');
+      if (kind === 'apk') {
+        document.getElementById('apk-download').hidden = true;
+        document.getElementById('apk-install').hidden = true;
+      } else {
+        document.getElementById('html-update-actions').hidden = true;
+      }
+      return;
+    }
+    current.textContent = kind === 'apk'
+      ? `当前版本 ${snapshot.apkVersion || '—'}（${snapshot.apkCode ?? '—'}）`
+      : `当前页面 ${snapshot.htmlVersion || '—'}（修订 ${snapshot.htmlRevision ?? '—'}）`;
+    const artifact = snapshot[kind] || null;
+    if (kind === 'apk') {
+      const download = document.getElementById('apk-download');
+      const install = document.getElementById('apk-install');
+      if (loadingText) {
+        summary.textContent = loadingText;
+        download.disabled = true;
+        install.disabled = true;
+        return;
+      }
+      if (!artifact) {
+        summary.textContent = '当前没有可用更新。';
+        download.hidden = true;
+        install.hidden = true;
+        message.hidden = true;
+        return;
+      }
+      const compatible = artifact.compatible === true;
+      const downloaded = artifact.downloaded === true;
+      const size = Number.isFinite(Number(artifact.size)) ? ` · ${(artifact.size / 1024).toFixed(1)} KiB` : '';
+      summary.textContent = !compatible
+        ? `发现 ${artifact.version}，与当前版本或设备不兼容。`
+        : downloaded ? `版本 ${artifact.version}${size} · 已下载`
+          : `发现版本 ${artifact.version}${size} · 可更新`;
+      download.hidden = downloaded || !compatible;
+      download.disabled = updateRowBusy(kind);
+      install.hidden = !downloaded || !compatible;
+      install.disabled = updateRowBusy(kind);
+      return;
+    }
+    // HTML 行：动作按钮是否出现由 renderHtmlUpdatePrompt 统一决定，这里只负责加载态与禁用。
+    if (loadingText) {
+      summary.textContent = loadingText;
+      for (const id of ['html-update-apply', 'html-update-defer']) document.getElementById(id).disabled = true;
       return;
     }
     if (!artifact) {
       summary.textContent = '当前没有可用更新。';
-      if (download) download.hidden = true;
-      if (install) install.hidden = true;
+      for (const id of ['html-update-apply', 'html-update-defer']) document.getElementById(id).disabled = true;
       message.hidden = true;
       return;
     }
-
     const compatible = artifact.compatible === true;
     const downloaded = artifact.downloaded === true;
     const size = Number.isFinite(Number(artifact.size)) ? ` · ${(artifact.size / 1024).toFixed(1)} KiB` : '';
@@ -256,14 +304,6 @@
       ? `发现 ${artifact.version}，与当前版本或设备不兼容。`
       : downloaded ? `版本 ${artifact.version}${size} · 已下载`
         : `发现版本 ${artifact.version}${size} · 可更新`;
-    if (download) {
-      download.hidden = downloaded || !compatible;
-      download.disabled = busy || state.updateBusy;
-    }
-    if (install) {
-      install.hidden = !downloaded || !compatible;
-      install.disabled = busy || state.updateBusy;
-    }
   }
 
   function pendingHtmlUpdateKey() {
@@ -364,35 +404,67 @@
     }
   }
 
-  async function checkOnlineUpdates() {
+  // kind 为 null 表示后台/全局检查（两行都进入加载）；点击某行的“检查”只挂起该行。
+  async function checkOnlineUpdates(kind = null) {
     if (!state.updateApiAvailable) return null;
-    if (state.updateCheckPromise) return state.updateCheckPromise;
+    const rows = kind ? [kind] : ['apk', 'html'];
+    if (state.updateCheckPromise) {
+      // 已有一次原生检查在飞：本次点击只把这行加入等待，不再发第二次请求，另一行保持原样。
+      if (!kind) return state.updateCheckPromise;
+      state.updateRowPhase[kind] = 'check';
+      renderUpdateRow(kind);
+      try { await state.updateCheckPromise; } catch (_) { /* 发起者已提示错误。 */ }
+      if (state.updateRowPhase[kind] === 'check') {
+        state.updateRowPhase[kind] = null;
+        renderUpdateRow(kind);
+      }
+      return null;
+    }
     state.updateBusy = true;
-    renderUpdateState(state.updateState);
+    for (const row of rows) state.updateRowPhase[row] = 'check';
+    for (const row of rows) renderUpdateRow(row);
     state.updateCheckPromise = (async () => {
       try {
         const firmwareVersion = currentFirmwareVersion();
         const result = await updateRequest('checkUpdates', { firmwareVersion });
         state.lastCheckedFirmwareVersion = firmwareVersion;
-        renderUpdateState(result);
-        void downloadAvailableUpdates(result);
+        applyUpdateSnapshot(result);
+        renderUpdateChrome();
+        for (const row of rows) state.updateRowPhase[row] = null;
+        for (const row of rows) renderUpdateRow(row);
+        // 点 APK 检查时不碰 HTML 行的动作区；只有全局检查或 HTML 行自己点击才刷新提示。
+        if (!kind || kind === 'html') renderHtmlUpdatePrompt();
+        renderOnlineFirmware();
+        // 点击单行检查时只自动下载该行的更新，另一行保持既有显示。
+        void downloadAvailableUpdates(result, kind ? [kind] : ['apk', 'html']);
         return result;
       } catch (error) {
+        for (const row of rows) {
+          state.updateRowPhase[row] = null;
+          updateMessage(`${row}-update-message`, `检查更新失败：${error.message}`);
+          renderUpdateRow(row);
+        }
         updateMessage('updates-status', `更新检查失败：${error.message}`);
         throw error;
       } finally {
         state.updateBusy = false;
         state.updateCheckPromise = null;
-        renderUpdateState(state.updateState);
+        for (const row of rows) {
+          // 只清掉本行的“检查中”；自动下载可能已经把该行切到“下载中”，不能覆盖。
+          if (state.updateRowPhase[row] === 'check') state.updateRowPhase[row] = null;
+          renderUpdateRow(row);
+        }
+        if (!kind || kind === 'html') renderHtmlUpdatePrompt();
+        renderOnlineFirmware();
         updateNetworkAvailability();
       }
     })();
     return state.updateCheckPromise;
   }
 
-  async function downloadAvailableUpdates(snapshot) {
+  async function downloadAvailableUpdates(snapshot, kinds = ['apk', 'html']) {
     // APK 自带页面资源；独立 HTML 仍单独下载，用户不安装 APK 时也能更新页面。
-    for (const kind of ['apk', 'html']) {
+    for (const kind of kinds) {
       const artifact = state.updateState?.[kind] || snapshot?.[kind];
       if (artifact?.compatible === true && artifact.downloaded !== true) {
         await downloadOnlineUpdate(kind, artifact);
@@ -419,14 +491,22 @@
       updateMessage('firmware-update-message', '请先连接设备并读取 BLE 固件版本。');
       return;
     }
+    const rowKind = kind === 'apk' || kind === 'html' ? kind : null;
     state.updateOperations.add(kind);
+    state.updateRowPhase[kind] = 'download';
     const messageId = kind === 'firmware' ? 'firmware-update-message' : `${kind}-update-message`;
     updateMessage(messageId, '', false);
-    renderUpdateState(state.updateState);
+    if (rowKind) renderUpdateRow(rowKind);
+    if (kind !== 'apk') renderHtmlUpdatePrompt();
+    renderOnlineFirmware();
     renderUpdateProgress(kind, { percent: 0 });
     try {
       const result = await updateRequest('downloadUpdate', updatePayload(kind, artifact));
-      renderUpdateState(result);
+      applyUpdateSnapshot(result);
+      renderUpdateChrome();
+      if (rowKind) renderUpdateRow(rowKind);
+      if (kind !== 'apk') renderHtmlUpdatePrompt();
+      renderOnlineFirmware();
       const downloaded = result?.[kind]?.downloaded === true;
       if (downloaded && kind === 'firmware') {
         updateMessage('firmware-update-message', '固件已安全下载到手机。连接设备热点后可上传；无需保持外网。');
@@ -437,30 +517,42 @@
       showToast(kind === 'html' ? '页面更新已下载' : kind === 'apk' ? 'APK 已下载，请到更新中心安装' : '固件已下载');
     } catch (error) {
       updateMessage(messageId, `下载失败：${error.message}`);
+      if (rowKind) renderUpdateRow(rowKind);
     } finally {
       state.updateOperations.delete(kind);
-      renderUpdateState(state.updateState);
+      state.updateRowPhase[kind] = null;
+      if (rowKind) renderUpdateRow(rowKind);
+      if (kind !== 'apk') renderHtmlUpdatePrompt();
+      renderOnlineFirmware();
       updateNetworkAvailability();
     }
   }
 
   async function installDownloadedApk() {
-    if (!state.updateApiAvailable || state.updateOperations.has('apk')) return;
+    if (!state.updateApiAvailable || state.updateOperations.has('apk') || state.updateRowPhase.apk) return;
+    state.updateRowPhase.apk = 'install';
+    renderUpdateRow('apk');
     try {
       const result = await updateRequest('installDownloadedApk');
       updateMessage('apk-update-message', result?.permissionRequired
         ? '请在系统设置中允许此应用安装未知来源应用，返回后再次点击“安装 APK”。'
         : '已打开系统安装程序，请按提示完成安装。');
     } catch (error) { updateMessage('apk-update-message', `无法启动安装：${error.message}`); }
+    finally {
+      state.updateRowPhase.apk = null;
+      renderUpdateRow('apk');
+    }
   }
 
   async function chooseHtmlUpdate(action) {
     const key = pendingHtmlUpdateKey();
     if (!key || key === state.htmlDeferredKey || state.htmlChoicePending || state.authPending ||
-        state.updateBusy || state.updateOperations.size) return;
+        state.updateBusy || state.updateOperations.size || state.updateRowPhase.html) return;
     const defer = action === 'deferHtmlUpdate';
     state.htmlChoicePending = true;
+    state.updateRowPhase.html = defer ? 'defer' : 'apply';
     renderHtmlUpdatePrompt();
+    renderUpdateRow('html');
     setHtmlUpdateMessage('');
     try {
       const result = await updateRequest(action);
@@ -468,16 +560,21 @@
         if (result?.pending === false) throw new Error('没有可应用的 HTML 更新。');
         state.htmlDeferredKey = key;
         state.htmlChoicePending = false;
+        state.updateRowPhase.html = null;
         renderHtmlUpdatePrompt();
+        renderUpdateRow('html');
         setHtmlUpdateMessage('已安排在下次打开时应用页面更新。');
         showToast('将在下次打开时更新页面');
       } else {
-        // 原生切换页面；等待切换期间防止重复提交。
+        // 原生切换页面；保持本行加载态，直到页面被替换。
         setHtmlUpdateMessage('正在刷新页面…');
+        renderUpdateRow('html');
       }
     } catch (error) {
       state.htmlChoicePending = false;
+      state.updateRowPhase.html = null;
       renderHtmlUpdatePrompt();
+      renderUpdateRow('html');
       setHtmlUpdateMessage(`无法${defer ? '安排' : '应用'}页面更新：${error.message}`);
     }
   }
@@ -561,55 +658,151 @@
     catch (_) { return false; }
   }
 
-  // 过渡收尾：清掉动画类，并让离场视图恢复 hidden。可重复调用（幂等）。
-  function settleViewTransition() {
-    if (state.viewTransitionTimer != null) clearTimeout(state.viewTransitionTimer);
-    state.viewTransitionTimer = null;
+  // ———— 跟手滑动与视图收尾 ————
+  // 松手后的补完/回弹只用 CSS transition 改 transform；真正切状态放在同一帧的收尾函数里完成，
+  // 先给 <main> 加 .view-settling（过渡与淡入全部关闭），再清 transform/定位、切 hidden，避免闪屏。
+
+  const VIEW_SETTLE_CLASS = 'view-settling';
+  const VIEW_SLIDING_CLASS = 'view-sliding';
+  const VIEW_DRAGGING_CLASS = 'view-dragging';
+  const VIEW_INLINE_PROPERTIES = ['transform', 'transition', 'position', 'top', 'left', 'width', 'zIndex', 'pointerEvents', 'willChange'];
+
+  function viewPanel(view) { return document.getElementById(`view-${view}`); }
+
+  function clearViewPanelStyles(panel) {
+    if (!panel?.style) return;
+    for (const property of VIEW_INLINE_PROPERTIES) panel.style[property] = '';
+  }
+
+  // 把当前视图留在文档流中，把目标视图绝对定位到完全相同的位置；拖动期间两页同时可见。
+  function beginViewSlide(target, direction) {
+    const previous = state.view;
+    const from = viewPanel(previous);
+    const to = viewPanel(target);
+    const surface = document.getElementById('top');
+    if (!from || !to || !surface) return null;
+    const fromRect = from.getBoundingClientRect();
+    const surfaceRect = surface.getBoundingClientRect();
+    const width = Math.max(1, Math.round(fromRect.width));
+    to.hidden = false;
+    if (to.style) {
+      to.style.position = 'absolute';
+      to.style.top = `${Math.round(fromRect.top - surfaceRect.top)}px`;
+      to.style.left = `${Math.round(fromRect.left - surfaceRect.left)}px`;
+      to.style.width = `${width}px`;
+      to.style.transition = 'none';
+    }
+    if (from.style) from.style.transition = 'none';
+    from.classList.add(VIEW_SLIDING_CLASS);
+    to.classList.add(VIEW_SLIDING_CLASS);
+    surface.classList.add(VIEW_DRAGGING_CLASS);
+    // direction > 0 表示下一视图从右侧进入，delta 是其初始横向偏移。
+    return { token: ++state.viewSlideToken, target, from, to, width, delta: direction > 0 ? width : -width, timer: null, done: false };
+  }
+
+  function offsetViewSlide(slide, offset) {
+    if (!slide || slide.done) return;
+    if (slide.from.style) slide.from.style.transform = `translate3d(${offset}px,0,0)`;
+    if (slide.to.style) slide.to.style.transform = `translate3d(${offset + slide.delta}px,0,0)`;
+  }
+
+  // 同一帧收尾：清 transform/定位、切换 hidden、恢复导航状态。先加“无动画”类，再清理。
+  function finishViewSlide(slide, target, options = {}) {
+    if (!slide || slide.done) return;
+    slide.done = true;
+    state.viewSlide = null;
+    if (slide.timer != null) clearTimeout(slide.timer);
+    const surface = document.getElementById('top');
+    surface.classList.add(VIEW_SETTLE_CLASS);
+    surface.classList.remove(VIEW_DRAGGING_CLASS);
+    clearViewPanelStyles(slide.from);
+    clearViewPanelStyles(slide.to);
+    for (const panel of [slide.from, slide.to]) panel.classList.remove(VIEW_SLIDING_CLASS);
+    if (target) applyViewState(target, options);
+    else for (const view of VIEWS) viewPanel(view).hidden = view !== state.view;
+    // 强制同一帧完成样式计算，再移除“无动画”类，避免清理动作被 transition 捕捉到而闪屏。
+    void surface.offsetWidth;
+    surface.classList.remove(VIEW_SETTLE_CLASS);
+  }
+
+  function restoreViewStyles() {
+    const surface = document.getElementById('top');
+    surface?.classList.remove(VIEW_SETTLE_CLASS, VIEW_DRAGGING_CLASS);
     for (const view of VIEWS) {
-      const panel = document.getElementById(`view-${view}`);
-      for (const className of VIEW_ANIMATION_CLASSES) panel.classList.remove(className);
+      const panel = viewPanel(view);
+      clearViewPanelStyles(panel);
+      panel.classList.remove(VIEW_SLIDING_CLASS);
       panel.hidden = view !== state.view;
     }
   }
 
-  function scheduleViewSettle() {
-    const token = ++state.viewTransitionToken;
-    if (state.viewTransitionTimer != null) clearTimeout(state.viewTransitionTimer);
-    state.viewTransitionTimer = setTimeout(() => {
-      // 连续切换时上一次的计时器已过期，只有最新一次负责收尾。
-      if (token !== state.viewTransitionToken) return;
-      state.viewTransitionTimer = null;
-      settleViewTransition();
-    }, VIEW_SWITCH_MS);
+  function cancelViewSlide() {
+    const slide = state.viewSlide;
+    if (!slide) return;
+    slide.done = true;
+    state.viewSlide = null;
+    if (slide.timer != null) clearTimeout(slide.timer);
+    restoreViewStyles();
   }
 
-  // 返回二级页面的入口时恢复原来的焦点和滚动位置。
-  // options.direction：滑动方向 1=向左滑（下一个视图从右侧进入）/ -1=向右滑；缺省时按导航顺序推导。
-  function showView(name, options = {}) {
-    const target = VIEWS.includes(name) ? name : HOME_VIEW;
-    const previous = state.view;
+  // 补完到相邻页：先播完位移动画，再在同一帧收尾切状态。
+  function commitViewSlide(slide, options = {}) {
+    if (!slide || slide.done) return;
+    const token = slide.token;
+    const easing = `transform ${VIEW_SWITCH_MS}ms cubic-bezier(.22,.61,.36,1)`;
+    if (slide.from.style) slide.from.style.transition = easing;
+    if (slide.to.style) slide.to.style.transition = easing;
+    void slide.from.offsetWidth;
+    if (slide.from.style) slide.from.style.transform = `translate3d(${-slide.delta}px,0,0)`;
+    if (slide.to.style) slide.to.style.transform = 'translate3d(0,0,0)';
+    const finish = () => {
+      if (token !== state.viewSlideToken || slide.done) return;
+      finishViewSlide(slide, slide.target, options);
+    };
+    slide.timer = setTimeout(finish, VIEW_SWITCH_MS + 50);
+    slide.to.addEventListener?.('transitionend', function onEnd(event) {
+      if (event?.target !== slide.to || event?.propertyName !== 'transform') return;
+      slide.to.removeEventListener?.('transitionend', onEnd);
+      finish();
+    });
+  }
+
+  // 未达阈值：回弹到原位，不切换视图，导航高亮与状态都不变。
+  function springBackViewSlide(slide) {
+    if (!slide || slide.done) return;
+    const token = slide.token;
+    const easing = `transform ${VIEW_SWITCH_MS}ms cubic-bezier(.22,.61,.36,1)`;
+    if (slide.from.style) slide.from.style.transition = easing;
+    if (slide.to.style) slide.to.style.transition = easing;
+    void slide.from.offsetWidth;
+    if (slide.from.style) slide.from.style.transform = 'translate3d(0,0,0)';
+    if (slide.to.style) slide.to.style.transform = `translate3d(${slide.delta}px,0,0)`;
+    const finish = () => {
+      if (token !== state.viewSlideToken || slide.done) return;
+      finishViewSlide(slide, null);
+    };
+    slide.timer = setTimeout(finish, VIEW_SWITCH_MS + 50);
+    slide.from.addEventListener?.('transitionend', function onEnd(event) {
+      if (event?.target !== slide.from || event?.propertyName !== 'transform') return;
+      slide.from.removeEventListener?.('transitionend', onEnd);
+      finish();
+    });
+  }
+
+  // 真正切换状态与 DOM（不播放动画）。detail 页与根视图共用；调用方负责清理过渡样式。
+  function applyViewState(target, options = {}) {
     clearError();
     const detail = options.detail && document.querySelector(`#view-${target} [data-detail="${options.detail}"]`);
     const leavingThermal = state.detail === 'thermal';
-    const step = Number.isFinite(options.direction) ? options.direction
-      : VIEWS.indexOf(target) - VIEWS.indexOf(previous);
-    // 只有根视图之间切换才播放过渡；同一视图内的二级页沿用原有的淡入动画。
-    const animate = step !== 0 && !prefersReducedMotion();
     state.view = target;
     state.detail = detail?.dataset.detail || null;
     if (leavingThermal && state.detail !== 'thermal') thermal?.leave();
     state.detailOrigin = detail ? options.origin || null : null;
     for (const view of VIEWS) {
-      const panel = document.getElementById(`view-${view}`);
+      const panel = viewPanel(view);
       const tab = document.getElementById(`tab-${view}`);
       const selected = view === target;
-      // 离场视图先留在屏幕上播放淡出，由收尾计时器统一 hidden；其余视图立即切换。
-      const leaving = animate && view === previous;
-      if (!leaving) panel.hidden = !selected;
-      panel.classList.toggle('view-enter-next', animate && selected && step > 0);
-      panel.classList.toggle('view-enter-prev', animate && selected && step < 0);
-      panel.classList.toggle('view-leave-next', leaving && step > 0);
-      panel.classList.toggle('view-leave-prev', leaving && step < 0);
+      panel.hidden = !selected;
       tab.setAttribute('aria-selected', String(selected));
       tab.tabIndex = selected ? 0 : -1;
       for (const root of panel.querySelectorAll('[data-view-root]')) root.hidden = selected && !!detail;
@@ -625,16 +818,24 @@
       void refreshUpdateState();
     }
     // 自定义下拉的显示只在需要时同步（原生 select 可能被其他模块改写）；换页时收起未关闭的浮层。
-    if (step !== 0) closeAllCustomSelects();
+    closeAllCustomSelects();
     syncRegisteredSelects();
     detail?.focus({ preventScroll: true });
     window.scrollTo({ top: 0, behavior: 'auto' });
     updateConfigAvailability();
     updateNetworkAvailability();
     if (state.detail === 'thermal') thermal?.enter();
-    // 过渡期间不隐藏离场视图；结束后（或未播放动画时）立即收尾，避免残留动画类。
-    if (animate) scheduleViewSettle();
-    else settleViewTransition();
+    if (state.detail === 'curves') thermal?.onCurvesEnter?.();
+  }
+
+  // 返回二级页面的入口时恢复原来的焦点和滚动位置。
+  // 导航按钮、home 链接与 drag 补完都走 applyViewState/收尾这一套。
+  function showView(name, options = {}) {
+    const target = VIEWS.includes(name) ? name : HOME_VIEW;
+    cancelViewSlide();
+    applyViewState(target, options);
+    // 直接切换没有位移动画，但仍走同一收尾，清掉可能残留的 transform/类。
+    restoreViewStyles();
   }
 
   function openDetail(button, view, detail, output) {
@@ -717,6 +918,8 @@
     const wifiSwitch = document.getElementById('wifi-toggle');
     // 开关回显 ESP 的设定；实际启停以 apActive 为准，不能用点击结果代替回读。
     wifiSwitch.checked = wifi?.enabled === true;
+    // 旧 WebView 对 role=switch 的原生态映射不完整时，显式同步 aria-checked。
+    wifiSwitch.setAttribute('aria-checked', String(wifiSwitch.checked));
     wifiSwitch.disabled = !wifi || state.wifiBusy || state.authPending || state.disconnecting ||
       !!thermal?.hasTemporaryControl();
     document.getElementById('wifi-hotspot').hidden = !hasCredentials;
@@ -879,25 +1082,23 @@
     }
   }
 
-  function renderLiveMetrics(status, prefix = '') {
+  function renderLiveMetrics(status) {
     const temperature = status?.temperatureC;
     const reading = Number.isFinite(temperature) ? temperature.toFixed(1) : '—';
-    document.getElementById(`${prefix}temperature-value`).textContent = reading;
-    document.getElementById(`${prefix}temperature-foot`).textContent = status ? (temperature == null ? '温度不可用' : '设备本地实时采样') : '等待设备状态';
+    document.getElementById('temperature-value').textContent = reading;
+    document.getElementById('temperature-foot').textContent = status ? (temperature == null ? '温度不可用' : '设备本地实时采样') : '等待设备状态';
     for (const { id } of OUTPUTS) {
       const row = status?.outputs?.[id] || {};
-      const port = `${prefix}${id.replace('_', '-')}`;
+      const port = id.replace('_', '-');
       const rpm = document.getElementById(`${port}-rpm`);
       const available = Number.isFinite(row.rpm);
-      rpm.textContent = available ? String(row.rpm) : prefix && status ? '无测速' : '—';
-      rpm.classList.toggle('thermal-no-rpm', !!prefix && !!status && !available);
+      rpm.textContent = available ? String(row.rpm) : '—';
       document.getElementById(`${port}-duty`).textContent = Number.isFinite(row.dutyPercent) ? `${row.dutyPercent}%` : '—';
     }
   }
 
   function renderStatus(status) {
     renderLiveMetrics(status);
-    if (thermal) renderLiveMetrics(status, 'thermal-');
     document.getElementById('firmware-label').textContent = `固件 ${status?.firmwareVersion || '—'}`;
     const faults = Array.isArray(status?.faults) ? status.faults : [];
     const panel = document.getElementById('fault-panel');
@@ -1095,11 +1296,18 @@
     return new Set(owners).size > 1 ? 'split' : 'shared';
   }
 
+  // 共用 FAN_EN 的原理性说明收进标题旁的「?」气泡；只有“未同组”错误内联醒目显示。
+  function fanEnHintText() {
+    const status = fanEnGroupStatus();
+    return status === 'shared' ? FAN_EN_HINT_SHARED : status === 'split' ? FAN_EN_GROUP_HINT : FAN_EN_HINT_IDLE;
+  }
+
   function updateFanEnHint() {
     const node = document.getElementById('fan-en-hint');
     const status = fanEnGroupStatus();
-    node.textContent = status === 'split' ? FAN_EN_GROUP_ERROR
-      : status === 'shared' ? FAN_EN_HINT_SHARED : FAN_EN_HINT_IDLE;
+    const inline = status === 'split' ? FAN_EN_GROUP_ERROR : '';
+    node.textContent = inline;
+    node.hidden = !inline;
     node.classList.toggle('fan-en-warn', status === 'split');
   }
 
@@ -1195,17 +1403,94 @@
     input.addEventListener('input', () => onChange(input.value)); label.append(input); return label;
   }
 
-  // 帮助文本统一由 numberField 的可选 hint 参数承载，其他调用点不传就保持原样。
+  // 帮助文本统一由 numberField 的可选 hint 参数承载；hint 不再内联，而是字段标题右侧的「?」气泡。
+  let infoSeq = 0;
+  const infoBubbles = new Set();
+  let infoDismissersReady = false;
+
+  function closeInfoBubble(entry) {
+    if (!entry.open) return;
+    entry.open = false;
+    entry.bubble.hidden = true;
+    entry.button.setAttribute('aria-expanded', 'false');
+  }
+
+  function ensureInfoDismissers() {
+    if (infoDismissersReady || typeof document.addEventListener !== 'function') return;
+    infoDismissersReady = true;
+    document.addEventListener('pointerdown', event => {
+      for (const entry of infoBubbles) {
+        if (entry.open && !entry.host.contains?.(event.target)) closeInfoBubble(entry);
+      }
+    }, true);
+    document.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' && event.key !== 'Esc') return;
+      for (const entry of infoBubbles) {
+        if (!entry.open) continue;
+        closeInfoBubble(entry);
+        entry.button.focus?.({ preventScroll: true });
+      }
+    }, true);
+  }
+
+  function openInfoBubble(entry) {
+    for (const other of infoBubbles) if (other !== entry) closeInfoBubble(other);
+    entry.open = true;
+    entry.bubble.textContent = entry.text();
+    entry.bubble.hidden = false;
+    entry.button.setAttribute('aria-expanded', 'true');
+    ensureInfoDismissers();
+    entry.bubble.focus?.({ preventScroll: true });
+  }
+
+  // 圆形「?」按钮：点击开合气泡；外部点击 / Esc 关闭，aria-expanded 与 aria-controls 都补齐。
+  function enhanceInfoButton(button, host, text) {
+    if (!button || !host) return null;
+    const bubble = document.createElement('div');
+    bubble.className = 'hint-bubble';
+    bubble.id = `hint-bubble-${++infoSeq}`;
+    bubble.setAttribute('role', 'note');
+    bubble.tabIndex = -1;
+    bubble.hidden = true;
+    host.append(bubble);
+    button.setAttribute('aria-controls', bubble.id);
+    button.setAttribute('aria-expanded', 'false');
+    const entry = { button, host, bubble, open: false, text };
+    button.addEventListener('click', event => {
+      event?.stopPropagation?.();
+      if (entry.open) closeInfoBubble(entry);
+      else openInfoBubble(entry);
+    });
+    infoBubbles.add(entry);
+    return entry;
+  }
+
   function numberField(labelText, value, min, max, onChange, hint) {
-    const label = document.createElement('label'); label.textContent = labelText;
-    const input = document.createElement('input'); input.type = 'number'; input.value = value; input.min = min; input.max = max; input.step = 'any';
+    // 输入框仍是第一个子节点（既有模拟测试依赖 children[0]）；字段标题行用 order 排到上方。
+    const wrapper = document.createElement('div');
+    wrapper.className = 'form-field number-field';
+    const input = document.createElement('input');
+    input.type = 'number'; input.value = value; input.min = min; input.max = max; input.step = 'any';
+    const head = document.createElement('span');
+    head.className = 'field-head';
+    const label = document.createElement('span');
+    label.className = 'field-label';
+    label.textContent = labelText;
+    label.id = `field-label-${++infoSeq}`;
+    head.append(label);
+    input.setAttribute('aria-labelledby', label.id);
     input.addEventListener('input', () => onChange(input.valueAsNumber));
-    label.append(input);
+    wrapper.append(input, head);
     if (hint) {
-      const note = document.createElement('small'); note.className = 'field-hint'; note.textContent = hint;
-      label.append(note);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'hint-button';
+      button.textContent = '?';
+      button.setAttribute('aria-label', `${labelText}说明`);
+      head.append(button);
+      enhanceInfoButton(button, wrapper, () => hint);
     }
-    return label;
+    return wrapper;
   }
 
   // ---------- 自定义下拉 ----------
@@ -1831,15 +2116,20 @@
     state.curveGroups.push({ id, outputs: [], tachOutput: null, curve: [[25, 0], [60, 100]] });
     renderGroups();
   });
+  // 输出分组标题右侧的「?」：两线/三线共用供电与分组约束的原理性说明。
+  const fanEnInfoButton = document.getElementById('fan-en-info');
+  if (fanEnInfoButton) enhanceInfoButton(fanEnInfoButton, fanEnInfoButton.parentElement, fanEnHintText);
   document.getElementById('wifi-toggle').addEventListener('change', event => setWifiHotspot(event.currentTarget.checked));
   document.getElementById('refresh-logs').addEventListener('click', loadLogs);
   document.getElementById('export-logs').addEventListener('click', exportLogs);
   document.getElementById('firmware-file').addEventListener('change', event => setSelectedFile(event.target.files?.[0] || null));
   document.getElementById('ota-button').addEventListener('click', authorizeAndUpload);
   document.getElementById('ota-cancel-button').addEventListener('click', () => { void requestCancelUpload(); });
-  // APK 与 HTML 两行各自一枚"检查更新"，都走同一个原生 checkUpdates，只是各自渲染状态。
-  for (const id of ['apk-check', 'html-check']) {
-    document.getElementById(id).addEventListener('click', () => { void checkOnlineUpdates().catch(() => {}); });
+  // APK 与 HTML 各自检查、各自加载态；原生只发一次 checkUpdates，但只重绘被点击的行。
+  for (const kind of ['apk', 'html']) {
+    document.getElementById(`${kind}-check`).addEventListener('click', () => {
+      void checkOnlineUpdates(kind).catch(() => {});
+    });
   }
   document.getElementById('apk-download').addEventListener('click', () => {
     void downloadOnlineUpdate('apk', state.updateState?.apk);
@@ -1887,8 +2177,8 @@
     button.addEventListener('click', () => { void copyCredential(button); });
   }
 
-  // 左右滑动切换相邻视图：与导航按钮、showView 复用同一套状态，不额外维护视图状态。
-  // 全程不调用 preventDefault，纵向滚动照常交给浏览器；轴锁定为纵向后整段手势都不再参与翻页。
+  // 左右滑动切换相邻视图：拖动期间两页跟手，松手后补完或回弹。
+  // 轴锁定前不 preventDefault（纵向滚动优先）；锁定为横向后才阻止滚动，并开始跟手位移动画。
   let swipeGesture = null;
 
   function swipeIgnored(target) {
@@ -1896,58 +2186,99 @@
     return !!target?.closest?.(SWIPE_IGNORE_SELECTOR);
   }
 
-  // 返回 1=向左滑（下一个视图）/ -1=向右滑（上一个视图）/ 0=不构成翻页。
-  function swipeStep(dx, dy) {
-    if (Math.abs(dx) < SWIPE_MIN_DISTANCE) return 0;
-    if (Math.abs(dx) < Math.abs(dy) * SWIPE_DIRECTION_RATIO) return 0;
-    return dx < 0 ? 1 : -1;
+  function gestureNow() {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+  }
+
+  // 记录横向速度，松手时用于“快速轻扫”判定（px/ms，负值表示向左）。
+  // 忽略间隔过短的采样：真实触摸事件约 8–16 ms 一次，这样可避免单帧噪声把轻点误判成甩动。
+  function sampleSwipeVelocity(gesture, clientX) {
+    const now = gestureNow();
+    const elapsed = now - gesture.lastTime;
+    if (elapsed >= 8) gesture.velocity = (clientX - gesture.lastX) / elapsed;
+    gesture.lastX = clientX;
+    gesture.lastTime = now;
   }
 
   function onSwipeStart(event) {
+    cancelViewSlide();
     const touch = event.touches.length === 1 ? event.touches[0] : null;
-    swipeGesture = touch
-      ? { x: touch.clientX, y: touch.clientY, axis: null, ignored: swipeIgnored(event.target) }
-      : null;
+    swipeGesture = touch ? {
+      x: touch.clientX, y: touch.clientY, lastX: touch.clientX, lastTime: gestureNow(), velocity: 0,
+      axis: null, ignored: swipeIgnored(event.target), slide: null, offset: 0
+    } : null;
   }
 
   function onSwipeMove(event) {
     const gesture = swipeGesture;
-    if (!gesture || gesture.ignored || gesture.axis || event.touches.length !== 1) return;
-    const dx = event.touches[0].clientX - gesture.x;
-    const dy = event.touches[0].clientY - gesture.y;
-    if (Math.abs(dx) < SWIPE_AXIS_LOCK && Math.abs(dy) < SWIPE_AXIS_LOCK) return;
-    // 先锁轴：横向位移明显大于纵向才算翻页手势，否则这一段交给页面纵向滚动。
-    gesture.axis = Math.abs(dx) > Math.abs(dy) * SWIPE_DIRECTION_RATIO ? 'x' : 'y';
+    if (!gesture || gesture.ignored || event.touches.length !== 1) return;
+    if (gesture.axis === 'y') return;
+    const touch = event.touches[0];
+    const dx = touch.clientX - gesture.x;
+    const dy = touch.clientY - gesture.y;
+    if (!gesture.axis) {
+      if (Math.abs(dx) < SWIPE_AXIS_LOCK && Math.abs(dy) < SWIPE_AXIS_LOCK) return;
+      // 先锁轴：横向位移明显大于纵向才翻页，否则把整段手势交给纵向滚动。
+      gesture.axis = Math.abs(dx) > Math.abs(dy) * SWIPE_DIRECTION_RATIO ? 'x' : 'y';
+      if (gesture.axis !== 'x') return;
+      const step = dx < 0 ? 1 : -1;
+      const target = VIEWS[VIEWS.indexOf(state.view) + step];
+      gesture.slide = target ? beginViewSlide(target, step) : null;
+      if (gesture.slide) {
+        state.viewSlide = gesture.slide;
+        offsetViewSlide(gesture.slide, 0);
+      }
+    }
+    // 已锁定横向：阻止页面纵向滚动，让两页跟手。
+    if (event.cancelable) event.preventDefault();
+    sampleSwipeVelocity(gesture, touch.clientX);
+    if (gesture.slide) {
+      gesture.offset = Math.max(-gesture.slide.width, Math.min(gesture.slide.width, dx));
+      offsetViewSlide(gesture.slide, gesture.offset);
+    } else {
+      // 首末页：没有相邻视图，只做阻尼位移，不插入不存在的页面。
+      const from = viewPanel(state.view);
+      if (from?.style) {
+        from.style.transition = 'none';
+        from.style.transform = `translate3d(${dx * 0.3}px,0,0)`;
+      }
+      gesture.offset = dx * 0.3;
+    }
   }
 
   function onSwipeEnd(event) {
     const gesture = swipeGesture;
     swipeGesture = null;
-    if (!gesture || gesture.ignored || gesture.axis !== 'x') return;
+    if (!gesture || gesture.ignored || gesture.axis !== 'x') {
+      if (gesture?.slide) cancelViewSlide();
+      return;
+    }
     const touch = event.changedTouches?.[0];
-    if (!touch) return;
-    const step = swipeStep(touch.clientX - gesture.x, touch.clientY - gesture.y);
-    if (!step) return;
-    const next = VIEWS[VIEWS.indexOf(state.view) + step];
-    if (!next) return;   // 首尾视图不回弹、不循环
-    showView(next, { direction: step });
+    if (touch) sampleSwipeVelocity(gesture, touch.clientX);
+    const slide = gesture.slide;
+    if (!slide) { restoreViewStyles(); return; }
+    // 方向以总位移为准；位移或速度任一超过阈值就补完到相邻页。
+    const committed = Math.abs(gesture.offset) > slide.width * SWIPE_COMMIT_RATIO ||
+      (Math.abs(gesture.velocity) > SWIPE_COMMIT_VELOCITY && Math.sign(gesture.velocity) === Math.sign(gesture.offset));
+    if (!committed) { springBackViewSlide(slide); return; }
+    // 关闭动态效果时直接切页，不播放补齐动画。
+    const direction = slide.delta > 0 ? 1 : -1;
+    const target = VIEWS[VIEWS.indexOf(state.view) + direction];
+    if (prefersReducedMotion()) {
+      cancelViewSlide();
+      if (target) showView(target);
+      return;
+    }
+    commitViewSlide(slide);
   }
 
   // 监听挂在内容区（main#top）上：顶栏、底部导航栏上的拖动不参与翻页。
   const swipeSurface = document.getElementById('top');
   swipeSurface.addEventListener('touchstart', onSwipeStart, { passive: true });
-  swipeSurface.addEventListener('touchmove', onSwipeMove, { passive: true });
+  // touchmove 需要非 passive，才能在锁定横向后阻止纵向滚动；未锁轴时不做任何阻止。
+  swipeSurface.addEventListener('touchmove', onSwipeMove, { passive: false });
   swipeSurface.addEventListener('touchend', onSwipeEnd, { passive: true });
-  swipeSurface.addEventListener('touchcancel', () => { swipeGesture = null; }, { passive: true });
-
-  // 静态 <select>（本机曲线方案）在 HTML 里保留原生控件，这里挂上自定义浮层。
-  for (const [selectId, hostId, captionId] of [
-    ['thermal-scheme-select', 'thermal-scheme-select-host', 'thermal-scheme-select-caption']
-  ]) {
-    const select = document.getElementById(selectId);
-    const host = document.getElementById(hostId);
-    if (select && host) enhanceCustomSelect(select, { wrapper: host, ariaLabelledBy: captionId });
-  }
+  swipeSurface.addEventListener('touchcancel', () => { swipeGesture = null; cancelViewSlide(); }, { passive: true });
 
   state.bridgeAvailable = !!(window.AndroidBridge?.invoke || window.webkit?.messageHandlers?.thermo);
   try {
@@ -1965,11 +2296,21 @@
   } catch (_) { /* 旧 Android 壳没有记录接口，隐藏该面板。 */ }
   thermal = window.thermoThermalTools?.createUi({
     available: thermalApiAvailable, recordsAvailable: recordsApiAvailable, wifiEndpoint: () => wifiEndpoint(),
-    document, state, request: nativeRequest, updateConfig, showToast,
+    document, state, request: nativeRequest, updateConfig, showToast, copyText,
     refresh() { updateConfigAvailability(); updateNetworkAvailability(); },
     onCapability() { if (state.detail === 'outputs') renderOutputs(); },
     isOutputConfigured: id => configuredOutputs().some(output => output.id === id),
     hasCurveDraft: () => JSON.stringify(state.curveGroups) !== JSON.stringify(savedVisibleGroups()),
+    // 导入只填进曲线编辑器（草稿），保存由既有“保存调速曲线”完成。先整体校验分组 id，避免部分写入。
+    fillCurveDraft(groups) {
+      const targets = groups.map(group => {
+        const target = state.curveGroups.find(item => item.id === group.id);
+        if (!target) throw new Error(`当前曲线草稿没有分组 ${group.id}，无法导入。`);
+        return [target, group.curve];
+      });
+      for (const [target, curve] of targets) target.curve = curve.map(point => [...point]);
+      renderGroups();
+    },
     acceptCurves(config) {
       // 曲线回读只刷新曲线编辑器，不覆盖其他页面中尚未保存的接线或温度草稿。
       state.savedConfig = config;
@@ -1977,6 +2318,8 @@
       resetCurveEditor();
     }
   });
+  // 旧壳没有本机方案/导入所需的桥接动作时，隐藏曲线页工具条，避免留下点不动的按钮。
+  if (!thermal) document.getElementById('curve-toolbar').hidden = true;
   window.thermoNativeResult = onNativeResult;
   window.thermoNativeEvent = onNativeEvent;
   // 其它模块（如 thermal-tools.js）改写原生 select 后，用它同步自定义下拉的显示。

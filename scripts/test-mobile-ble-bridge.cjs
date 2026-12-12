@@ -23,8 +23,9 @@ function element(tag) {
   const handlers = new Map();
   return {
     tag, children: [], dataset: {}, hidden: false,
-    open: false,
+    open: false, style: {}, offsetWidth: 360, offsetHeight: 600,
     classList: { add: noop, remove: noop, toggle: noop },
+    getBoundingClientRect() { return { width: 360, height: 600, top: 100, left: 20 }; },
     append(...children) { this.children.push(...children); },
     replaceChildren(...children) { this.children = children; },
     setAttribute: noop,
@@ -558,4 +559,134 @@ test('Android：启动自动检查并串行下载 APK/HTML，选择下次打开�
   assert.equal(page.get('html-update-dialog').open, false);
   assert.equal(page.get('html-update-banner').hidden, true);
   assert.match(page.get('html-update-message').textContent, /下次打开/);
+});
+
+function touch(x, y) { return { clientX: x, clientY: y }; }
+function touchEvent(x, y, type = 'move') {
+  const point = touch(x, y);
+  const event = { cancelable: true, preventDefault: noop, isPrimary: true, button: 0, pointerType: 'touch' };
+  if (type === 'start') { event.touches = [point]; event.target = null; }
+  else if (type === 'end') { event.touches = []; event.changedTouches = [point]; }
+  else { event.touches = [point]; }
+  return event;
+}
+
+test('横向拖动跟手：两页同步平移，松手超阈值后补完切页且收尾无残留样式', async t => {
+  const page = boot(t, 'android');
+  const surface = page.get('top');
+  surface.dispatch('touchstart', touchEvent(320, 200, 'start'));
+  surface.dispatch('touchmove', touchEvent(200, 205));
+  // 拖动期间：目标页可见且从右侧同步进入，当前页跟手。
+  assert.equal(page.get('view-control').hidden, false);
+  assert.match(page.get('view-device').style.transform, /translate3d\(-120px,0,0\)/);
+  assert.match(page.get('view-control').style.transform, /translate3d\(240px,0,0\)/);
+  assert.equal(page.tabs.current(), 'device');
+  surface.dispatch('touchend', touchEvent(200, 205, 'end'));
+  await page.advance(400);
+  assert.equal(page.tabs.current(), 'control');
+  assert.equal(page.get('view-control').hidden, false);
+  assert.equal(page.get('view-device').hidden, true);
+  assert.equal(page.get('view-device').style.transform, '');
+  assert.equal(page.get('view-control').style.transform, '');
+});
+
+test('横向拖动未达阈值回弹且不切换视图；首末页不越界', async t => {
+  const page = boot(t, 'android');
+  const surface = page.get('top');
+  surface.dispatch('touchstart', touchEvent(320, 200, 'start'));
+  surface.dispatch('touchmove', touchEvent(290, 202));
+  assert.equal(page.get('view-control').hidden, false);
+  surface.dispatch('touchend', touchEvent(290, 202, 'end'));
+  await page.advance(400);
+  assert.equal(page.tabs.current(), 'device');
+  assert.equal(page.get('view-control').hidden, true);
+  assert.equal(page.get('view-device').style.transform, '');
+  // 首页向右滑：没有相邻页，只做阻尼并回弹。
+  surface.dispatch('touchstart', touchEvent(120, 200, 'start'));
+  surface.dispatch('touchmove', touchEvent(200, 201));
+  assert.match(page.get('view-device').style.transform, /translate3d\(24px,0,0\)/);
+  assert.equal(page.get('view-control').hidden, true);
+  surface.dispatch('touchend', touchEvent(200, 201, 'end'));
+  await page.advance(400);
+  assert.equal(page.tabs.current(), 'device');
+  assert.equal(page.get('view-device').style.transform, '');
+});
+
+test('热点标题行使用滑块开关，#wifi-toggle 仍是唯一状态源', () => {
+  assert.match(html, /id="wifi-state"[\s\S]*class="switch"[\s\S]*id="wifi-toggle"[^>]*role="switch"/);
+  assert.match(html, /class="switch-track"/);
+  assert.doesNotMatch(html, /class="wifi-switch"/);
+});
+
+test('APK 与 HTML 更新行互不影响：检查/下载只重绘被点击的行', async t => {
+  const page = boot(t, 'android', true);
+  const readyId = page.next('updatePageReady', { pageId: 'test-page' });
+  page.reply(readyId, true, {
+    configured: true, apkVersion: '1.1.12', apkCode: 13, htmlVersion: '1.1.12', htmlRevision: 13,
+    apk: null, html: null
+  });
+  await page.advance(0);
+  assert.equal(page.get('apk-update-summary').textContent, '当前没有可用更新。');
+  assert.equal(page.get('html-update-summary').textContent, '当前没有可用更新。');
+
+  page.get('apk-check').click();
+  assert.equal(page.get('apk-check-label').textContent, '检查中…');
+  assert.equal(page.get('html-check-label').textContent, '检查页面更新');
+  assert.match(page.get('apk-update-summary').textContent, /正在检查 APK 更新/);
+  assert.equal(page.get('html-update-summary').textContent, '当前没有可用更新。');
+  const checkId = page.next('checkUpdates', { pageId: 'test-page', firmwareVersion: null });
+  page.reply(checkId, true, {
+    configured: true, apkVersion: '1.1.12', apkCode: 13, htmlVersion: '1.1.12', htmlRevision: 13,
+    apk: { version: '1.1.13', revision: 14, size: 8192, compatible: true, downloaded: false },
+    html: { version: '1.1.13', revision: 14, size: 4096, compatible: true, downloaded: false }
+  });
+  await page.advance(0);
+  // 只自动下载被点击的 APK；HTML 行保持原显示，不闪成“发现版本”。
+  assert.equal(page.get('html-update-summary').textContent, '当前没有可用更新。');
+  assert.equal(page.get('html-check-label').textContent, '检查页面更新');
+  assert.match(page.get('apk-update-summary').textContent, /正在下载 APK/);
+  const downloadId = page.next('downloadUpdate', {
+    pageId: 'test-page', kind: 'apk', revision: 14, version: '1.1.13', firmwareVersion: null
+  });
+  page.reply(downloadId, true, {
+    configured: true, apkVersion: '1.1.12', apkCode: 13, htmlVersion: '1.1.12', htmlRevision: 13,
+    apk: { version: '1.1.13', revision: 14, size: 8192, compatible: true, downloaded: true },
+    html: { version: '1.1.13', revision: 14, size: 4096, compatible: true, downloaded: false }
+  });
+  await page.advance(0);
+  assert.match(page.get('apk-update-summary').textContent, /已下载/);
+  assert.equal(page.get('html-update-summary').textContent, '当前没有可用更新。');
+});
+
+test('风扇设置长说明收进标题「?」气泡，不再内联 field-hint', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, wifiOff);
+  page.tabs.show('control');
+  page.openPort('fan_a');
+  const card = page.get('outputs-editor').children[0];
+  const [grid] = card.children;
+  const frequency = grid.children[1];
+  // 输入框仍是第一个子节点，标题行与气泡排在后面。
+  assert.equal(frequency.children[0].tag, 'input');
+  const head = frequency.children[1];
+  assert.equal(head.children[1].className, 'hint-button');
+  const bubble = frequency.children[2];
+  assert.equal(bubble.className, 'hint-bubble');
+  assert.equal(bubble.hidden, true);
+  head.children[1].click();
+  assert.equal(bubble.hidden, false);
+  assert.match(bubble.textContent, /25 kHz/);
+  head.children[1].click();
+  assert.equal(bubble.hidden, true);
+  assert.doesNotMatch(html, /field-hint/);
+  assert.match(html, /id="fan-en-info"[^>]*>\?<\/button>/);
+});
+
+test('运行统计与曲线页结构：记录在前、实时卡/旧面板已删除、曲线页有标签与导入弹窗', () => {
+  assert.doesNotMatch(html, /thermal-temperature-value|thermal-fan-a-rpm|thermal-pump-rpm/);
+  assert.match(html, /id="thermal-capability"[\s\S]*id="thermal-records-panel"[\s\S]*id="thermal-fans-title"/);
+  assert.doesNotMatch(html, /thermal-import-file|thermal-scheme-select|thermal-scheme-apply|data-open-view/);
+  assert.match(html, /id="curve-scheme-chips"[\s\S]*id="curve-import-open"[^>]*>导入/);
+  assert.match(html, /id="curve-import-dialog"[\s\S]*id="curve-import-copy"/);
+  assert.match(html, /id="curve-scheme-add"/);
 });
