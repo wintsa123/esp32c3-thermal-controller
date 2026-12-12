@@ -1128,7 +1128,7 @@
     onClick('thermal-stop', () => { void commandFan('stop'); });
 
     return Object.freeze({
-      render, hasTemporaryControl, supportsThreeWire: supported,
+      render, hasTemporaryControl,
       onConnectionChange() {
         capability = detecting = operation = temporaryCommand = schemes = null;
         chipsSignature = '';

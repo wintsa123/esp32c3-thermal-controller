@@ -23,9 +23,9 @@ function element(tag) {
   const handlers = new Map();
   return {
     tag, children: [], dataset: {}, hidden: false,
-    open: false, style: {}, offsetWidth: 360, offsetHeight: 600,
+    open: false, style: {}, offsetWidth: 360, offsetHeight: 600, rect: null,
     classList: { add: noop, remove: noop, toggle: noop },
-    getBoundingClientRect() { return { width: 360, height: 600, top: 100, left: 20 }; },
+    getBoundingClientRect() { return this.rect || { width: 360, height: 600, top: 100, left: 20 }; },
     append(...children) { this.children.push(...children); },
     replaceChildren(...children) { this.children = children; },
     setAttribute: noop,
@@ -39,7 +39,7 @@ function element(tag) {
   };
 }
 
-function boot(t, platform, updateApi = false) {
+function boot(t, platform, updateApi = false, options = {}) {
   const clock = t.mock.timers;
   clock.enable({ apis: ['setTimeout', 'setInterval'] });
   const elements = new Map();
@@ -81,6 +81,8 @@ function boot(t, platform, updateApi = false) {
     }
   };
   const window = { location: { search: '?pageId=test-page' }, scrollTo: noop, thermoCurveEditor: { create: () => element('div') } };
+  // 自动连接在首帧后再启动；只有显式开启 rAF 的用例才模拟真实 WebView，避免启动扫描打乱既有断言。
+  if (options.autoConnect) window.requestAnimationFrame = callback => { callback(); return 1; };
   if (platform === 'android') {
     window.AndroidBridge = {
       updateApiVersion: () => updateApi ? 1 : 0,
@@ -96,7 +98,7 @@ function boot(t, platform, updateApi = false) {
     getComputedStyle: () => ({ getPropertyValue: () => '26px' })
   }, { filename: 'mobile/web/app.js' });
 
-  window.thermoNativeEvent('deviceFound', device);
+  if (!options.autoConnect) window.thermoNativeEvent('deviceFound', device);
   const get = document.getElementById;
   const [row] = get('device-list').children;
   const button = row.children.find(node => node.tag === 'button');
@@ -391,6 +393,7 @@ function outputField(page, index) {
   assert.equal(editor.children.length, 1);
   const [card] = editor.children;
   const [grid] = card.children;
+  // 顺序：负载接线、第三条线功能（三线时可见）、PWM 频率、最小启动占空比、测速 PPR。
   const [field] = grid.children[index].children;
   return field;
 }
@@ -411,7 +414,7 @@ test('曲线只显示设备确认的接口，保存单个接口不提交其他�
   page.tabs.back();
   page.openPort('fan_b');
   assert.equal(page.get('outputs-title').textContent, '风扇 B 设置');
-  const draft = outputField(page, 2);
+  const draft = outputField(page, 3);
   draft.valueAsNumber = 60;
   draft.dispatch('input');
   page.tabs.back();
@@ -452,7 +455,7 @@ test('单口 PWM 频率改变时单独分组，并保留原组其他接口及其
   await openConnection(page, wifiOff);
   page.tabs.show('control');
   page.openPort('fan_b');
-  const field = outputField(page, 1);
+  const field = outputField(page, 2);
   field.valueAsNumber = 18000;
   field.dispatch('input');
   const saving = page.get('save-config-button-bottom').click();
@@ -531,6 +534,10 @@ test('Android：启动自动检查并串行下载 APK/HTML，选择下次打开�
   const apkId = page.next('downloadUpdate', {
     pageId: 'test-page', kind: 'apk', revision: 8, version: '1.1.7', firmwareVersion: null
   });
+  page.emit('updateProgress', { kind: 'apk', percent: 40 });
+  // APK 的下载进度只出现在 APK 行内，不会落到下面的 HTML 行。
+  assert.equal(page.get('apk-update-progress').value, 40);
+  assert.equal(page.get('apk-update-progress-wrap').hidden, false);
   page.reply(apkId, true, {
     configured: true, apkVersion: '1.1.6', apkCode: 7,
     htmlVersion: '1.1.6', htmlRevision: 7,
@@ -538,12 +545,15 @@ test('Android：启动自动检查并串行下载 APK/HTML，选择下次打开�
     html: { version: '1.1.7', revision: 8, size: 4096, compatible: true, downloaded: false }
   });
   await page.advance(0);
+  // 下载结束后收起本行进度条，避免残留“正在下载 APK”。
+  assert.equal(page.get('apk-update-progress-wrap').hidden, true);
 
   const downloadId = page.next('downloadUpdate', {
     pageId: 'test-page', kind: 'html', revision: 8, version: '1.1.7', firmwareVersion: null
   });
   page.emit('updateProgress', { kind: 'html', percent: 40 });
-  assert.equal(page.get('app-update-progress').value, 40);
+  assert.equal(page.get('html-update-progress').value, 40);
+  assert.equal(page.get('html-update-progress-wrap').hidden, false);
   page.reply(downloadId, true, {
     configured: true, apkVersion: '1.1.6', apkCode: 7,
     htmlVersion: '1.1.6', htmlRevision: 7,
@@ -552,6 +562,8 @@ test('Android：启动自动检查并串行下载 APK/HTML，选择下次打开�
   await page.advance(0);
 
   assert.equal(page.get('html-update-dialog').open, true);
+  // 页面版本名不变、只递增修订号时也必须在摘要里显示修订，避免“同版本可更新”的困惑。
+  assert.match(page.get('html-update-summary').textContent, /修订 8/);
   page.get('html-dialog-defer').click();
   const deferId = page.next('deferHtmlUpdate', { pageId: 'test-page' });
   page.reply(deferId, true, {});
@@ -658,14 +670,14 @@ test('APK 与 HTML 更新行互不影响：检查/下载只重绘被点击的行
   assert.equal(page.get('html-update-summary').textContent, '当前没有可用更新。');
 });
 
-test('风扇设置长说明收进标题「?」气泡，不再内联 field-hint', async t => {
+test('风扇设置长说明收进标题「?」气泡，气泡位置夹在视口内，不再内联 field-hint', async t => {
   const page = boot(t, 'android');
   await openConnection(page, wifiOff);
   page.tabs.show('control');
   page.openPort('fan_a');
   const card = page.get('outputs-editor').children[0];
   const [grid] = card.children;
-  const frequency = grid.children[1];
+  const frequency = grid.children[2];
   // 输入框仍是第一个子节点，标题行与气泡排在后面。
   assert.equal(frequency.children[0].tag, 'input');
   const head = frequency.children[1];
@@ -673,13 +685,245 @@ test('风扇设置长说明收进标题「?」气泡，不再内联 field-hint',
   const bubble = frequency.children[2];
   assert.equal(bubble.className, 'hint-bubble');
   assert.equal(bubble.hidden, true);
+  // 模拟左列字段：按钮在屏幕左半区，300px 气泡若仍按 right:0 会向左越界；
+  // 断言换算回宿主的坐标等于把视口 left 夹到 8px 后的结果（8 - host.left 20 = -12）。
+  frequency.rect = { left: 20, right: 220, top: 300, bottom: 380, width: 200, height: 80 };
+  head.rect = { left: 20, right: 220, top: 300, bottom: 332, width: 200, height: 32 };
+  head.children[1].rect = { left: 150, right: 182, top: 300, bottom: 332, width: 32, height: 32 };
+  bubble.rect = { left: 0, right: 300, top: 0, bottom: 80, width: 300, height: 80 };
   head.children[1].click();
   assert.equal(bubble.hidden, false);
   assert.match(bubble.textContent, /25 kHz/);
+  // 气泡按视口夹取位置，不能只靠 right:0 贴着左列字段、跑到屏幕外。
+  assert.equal(bubble.style.right, 'auto');
+  assert.equal(bubble.style.left, '-12px');
+  assert.equal(bubble.style.top, '38px');
   head.children[1].click();
   assert.equal(bubble.hidden, true);
+  // 负载接线同样有「?」说明（三线时右侧再出现第三条线功能）。
+  const wiring = grid.children[0];
+  const wiringHead = wiring.children[1];
+  assert.equal(wiringHead.children[1].className, 'hint-button');
+  wiringHead.children[1].click();
+  const wiringBubble = wiring.children[2];
+  assert.equal(wiringBubble.hidden, false);
+  assert.match(wiringBubble.textContent, /两根线/);
+  assert.match(wiringBubble.textContent, /三根线/);
+  assert.match(wiringBubble.textContent, /四根线/);
   assert.doesNotMatch(html, /field-hint/);
   assert.match(html, /id="fan-en-info"[^>]*>\?<\/button>/);
+  assert.doesNotMatch(html, /id="device-name"|id="rename-button"/);
+});
+
+test('负载接线按线数选择：三线再选测速或 PWM，水泵三线只提供 PWM', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, wifiOff);
+  page.tabs.show('control');
+
+  // 风扇 A：两根线 / 三根线 / 四根线，选三线后右侧出现第三根线的用途。
+  page.openPort('fan_a');
+  let [grid] = page.get('outputs-editor').children[0].children;
+  let [lineField, thirdField] = grid.children;
+  const fanLine = lineField.children[0];
+  const fanThird = thirdField.children[0];
+  assert.deepEqual(fanLine.children.map(option => option.value), ['two', 'three', 'four']);
+  assert.equal(thirdField.hidden, true);
+  fanLine.value = 'three';
+  fanLine.dispatch('change');
+  assert.equal(thirdField.hidden, false);
+  assert.deepEqual(fanThird.children.map(option => option.value), ['tach', 'pwm']);
+  assert.equal(fanThird.value, 'tach');
+  fanThird.value = 'pwm';
+  fanThird.dispatch('change');
+  const wiringNote = page.get('outputs-editor').children[0].children[1];
+  assert.match(wiringNote.textContent, /三线·PWM/);
+  assert.match(wiringNote.textContent, /第 4 脚/);
+
+  // 水泵：三线没有 FG 测速通道，第三根线只能是 PWM。
+  page.tabs.back();
+  page.openPort('pump');
+  [grid] = page.get('outputs-editor').children[0].children;
+  [lineField, thirdField] = grid.children;
+  const pumpLine = lineField.children[0];
+  const pumpThird = thirdField.children[0];
+  assert.deepEqual(pumpLine.children.map(option => option.value), ['two', 'three', 'four']);
+  assert.equal(thirdField.hidden, true);
+  pumpLine.value = 'three';
+  pumpLine.dispatch('change');
+  assert.equal(thirdField.hidden, false);
+  assert.deepEqual(pumpThird.children.map(option => option.value), ['pwm']);
+  const saving = page.get('save-config-button-bottom').click();
+  const write = page.take('saveConfig');
+  assert.equal(write.payload.config.outputs[2].mode, 'independent_pwm');
+  page.reply(write.id, true, {});
+  await page.advance(0);
+  page.reply(page.next('saveOutputSetup', { deviceId: device.id, outputs: { pump: '["independent_pwm",25000,30,2]' } }), true, {});
+  page.reply(page.next('readConfig'), true, write.payload.config);
+  await saving;
+});
+
+// 原生 startScan() 内部会先 stopScan()：真实序列是先 scanning:false 再 scanning:true，
+// 自动连接不能把前一个 false 当成“扫描结束”，否则一启动就自我终止。
+function autoScanStarted(page) {
+  page.emit('scanState', { scanning: false });
+  page.emit('scanState', { scanning: true });
+}
+
+async function finishAutoConnect(page, connectedDevice = device) {
+  const connectId = expectConnect(page.take('connect'));
+  page.reply(connectId, true, {});
+  page.emit('connected', connectedDevice);
+  sendStatus(page, wifiOff);
+  page.reply(page.next('readConfig'), true, defaultConfig());
+  await page.advance(0);
+  page.reply(page.next('loadOutputSetup', { deviceId: connectedDevice.id }), true, { outputs: {} });
+  await page.advance(0);
+}
+
+test('App 打开后自动扫描并连接，成功后不再重复扫描', async t => {
+  const page = boot(t, 'android', false, { autoConnect: true });
+  // 首帧回调触发自动扫描；连接过程中显示“正在自动连接…”。
+  const scanId = page.next('scan', {});
+  assert.equal(page.label(), '正在自动连接…');
+  assert.equal(page.get('auto-connect-status').hidden, false);
+  page.reply(scanId, true, {});
+  await page.advance(0);
+  // 真实原生事件顺序：先 false 再 true；此时自动连接仍在进行，扫描按钮允许手动接管。
+  autoScanStarted(page);
+  assert.equal(page.label(), '正在自动连接…');
+  assert.equal(page.get('auto-connect-status').hidden, false);
+  assert.equal(page.get('scan-button').disabled, false);
+  page.emit('deviceFound', device);
+  // 只发现一台设备时也要等“收集窗口”结束再连，不能收到第一条广播就立刻连。
+  await page.advance(1199);
+  assert.equal(page.requests.filter(item => item.action === 'connect').length, 0);
+  await page.advance(1);
+  await finishAutoConnect(page);
+  assert.equal(page.label(), '蓝牙已连接');
+  assert.equal(page.get('auto-connect-status').hidden, true);
+  // 自动连接定时器已取消：跨过 15 秒超时点也不会再发扫描/停止扫描请求。
+  await page.advance(15_100);
+  assert.equal(page.requests.filter(item => item.action === 'scan' || item.action === 'stopScan').length, 0);
+});
+
+test('自动连接多设备时不擅自连接，提示用户在列表中选择', async t => {
+  const page = boot(t, 'android', false, { autoConnect: true });
+  const scanId = page.next('scan', {});
+  page.reply(scanId, true, {});
+  await page.advance(0);
+  autoScanStarted(page);
+  page.emit('deviceFound', device);
+  page.emit('deviceFound', { id: 'BB:CC:DD:EE:FF:00', name: '测试温控器 2' });
+  await page.advance(1200);
+  // 结束自动连接、停止自动扫描，不替用户挑设备。
+  page.reply(page.next('stopScan', {}), true, {});
+  await page.advance(0);
+  assert.equal(page.requests.filter(item => item.action === 'connect').length, 0);
+  assert.equal(page.get('auto-connect-status').hidden, false);
+  assert.match(page.get('auto-connect-status').textContent, /2 台温控器/);
+  assert.equal(page.label(), '未连接');
+});
+
+test('自动连接 15 秒未发现设备时停止扫描并提示手动重试', async t => {
+  const page = boot(t, 'android', false, { autoConnect: true });
+  const scanId = page.next('scan', {});
+  page.reply(scanId, true, {});
+  autoScanStarted(page);
+  await page.advance(15_000);
+  page.reply(page.next('stopScan', {}), true, {});
+  await page.advance(0);
+  assert.equal(page.label(), '未连接');
+  assert.equal(page.get('auto-connect-status').hidden, false);
+  assert.match(page.get('auto-connect-status').textContent, /自动连接未发现温控器/);
+});
+
+test('自动连接扫描失败不弹错误横幅，只保留手动重试提示', async t => {
+  const page = boot(t, 'android', false, { autoConnect: true });
+  const scanId = page.next('scan', {});
+  page.reply(scanId, false, '蓝牙权限未授予');
+  await page.advance(0);
+  assert.equal(page.label(), '未连接');
+  assert.equal(page.notice.hidden, true);
+  assert.match(page.get('auto-connect-status').textContent, /自动连接未开始/);
+  // 失败后已清掉超时定时器，不会再补发停止扫描。
+  await page.advance(15_100);
+  assert.equal(page.requests.some(item => item.action === 'stopScan'), false);
+});
+
+test('自动连接权限被拒（原生 error 事件）时在面板内收尾，不弹红色横幅', async t => {
+  const page = boot(t, 'android', false, { autoConnect: true });
+  page.next('scan', {});
+  // Android 权限拒绝不走桥接回执，只发 error 事件；scan Promise 会在兜底超时后才拒绝。
+  page.emit('error', { message: '蓝牙权限未授予，无法扫描或连接设备。' });
+  await page.advance(0);
+  assert.equal(page.label(), '未连接');
+  assert.equal(page.notice.hidden, true);
+  assert.match(page.get('auto-connect-status').textContent, /自动连接未开始/);
+  assert.match(page.get('auto-connect-status').textContent, /蓝牙权限未授予/);
+  page.reply(page.next('stopScan', {}), true, {});
+  await page.advance(15_100);
+  assert.equal(page.requests.some(item => item.action === 'stopScan'), false);
+});
+
+test('找到设备后连接慢于 15 秒也不误报“未发现设备”', async t => {
+  const page = boot(t, 'android', false, { autoConnect: true });
+  const scanId = page.next('scan', {});
+  page.reply(scanId, true, {});
+  await page.advance(0);
+  autoScanStarted(page);
+  page.emit('deviceFound', device);
+  await page.advance(1200);
+  const connectId = expectConnect(page.take('connect'));
+  // 系统配对/GATT 可能远超 15 秒；“未发现设备”超时必须已取消，连接中标签也不能被改成未连接。
+  await page.advance(15_100);
+  assert.equal(page.requests.some(item => item.action === 'stopScan'), false);
+  page.reply(connectId, true, {});
+  page.emit('connected', device);
+  sendStatus(page, wifiOff);
+  page.reply(page.next('readConfig'), true, defaultConfig());
+  await page.advance(0);
+  page.reply(page.next('loadOutputSetup', { deviceId: device.id }), true, { outputs: {} });
+  await page.advance(0);
+  assert.equal(page.label(), '蓝牙已连接');
+});
+
+test('手动断开后本次页面会话不再自动连接', async t => {
+  const page = boot(t, 'android', false, { autoConnect: true });
+  const scanId = page.next('scan', {});
+  page.reply(scanId, true, {});
+  await page.advance(0);
+  autoScanStarted(page);
+  page.emit('deviceFound', device);
+  await page.advance(1200);
+  await finishAutoConnect(page);
+  const disconnecting = page.get('disconnect-button').click();
+  page.reply(page.next('disconnect', {}), true, {});
+  await disconnecting;
+  page.emit('disconnected', {});
+  await page.advance(0);
+  page.emit('updateForeground', {});
+  await page.advance(0);
+  assert.equal(page.requests.filter(item => item.action === 'scan').length, 0);
+  assert.equal(page.label(), '未连接');
+});
+
+test('只把一只风扇改成两线/三线时本地拦截并提示先统一频率与接线', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, wifiOff);
+  page.tabs.show('control');
+  page.openPort('fan_a');
+  const [grid] = page.get('outputs-editor').children[0].children;
+  const line = grid.children[0].children[0];
+  line.value = 'three';
+  line.dispatch('change');
+  // 频率联动把风扇 A 改为 250 Hz；风扇 B 仍是 25000，保存会因频率不同被自动拆组，
+  // 而共用 FAN_EN 要求两只风扇同组——本地先拦下，不能等设备返回 fan_en_group。
+  page.get('save-config-button-bottom').click();
+  await page.advance(0);
+  assert.equal(page.requests.some(item => item.action === 'saveConfig'), false);
+  assert.equal(page.notice.hidden, false);
+  assert.match(page.notice.textContent, /共用同一路风扇电源/);
+  assert.match(page.notice.textContent, /改成一致后一起保存/);
 });
 
 test('运行统计与曲线页结构：记录在前、实时卡/旧面板已删除、曲线页有标签与导入弹窗', () => {

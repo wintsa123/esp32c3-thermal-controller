@@ -80,9 +80,6 @@ main.view-settling .view{transition:none!important;animation:none!important}
 .form-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
 .form-field,.form-grid label,.group-card label{display:grid;gap:7px;color:#adbbc0;font-size:12px}
 .form-field{min-width:0}
-.device-name-field{margin-top:16px}
-.inline-field{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:7px;align-items:center}
-.inline-field .button{white-space:nowrap}
 .form-grid input,.form-field input,.group-card input,.group-card select,.output-card input,.output-card select{width:100%;min-width:0;background:#0d1519;color:#e8f0f1;border:1px solid #2c3b41;border-radius:9px;padding:10px 11px;outline:none}
 .form-grid input:focus,.form-field input:focus,.group-card input:focus,.group-card select:focus,.output-card input:focus,.output-card select:focus{border-color:#82cda7;box-shadow:0 0 0 3px #96ebc414}
 /* 字段标题行 + 右侧圆形「?」：长说明收进气泡，不再内联占版面。 */
@@ -91,8 +88,12 @@ main.view-settling .view{transition:none!important;animation:none!important}
 .hint-button{flex:none;display:grid;place-items:center;width:32px;height:32px;min-width:32px;border:1px solid #3a5560;border-radius:50%;background:#15252e;color:#a9c8d0;font:700 13px/1 var(--mono);cursor:pointer}
 .hint-button:hover{background:#1d343d;border-color:#4a756e;color:var(--mint)}
 .hint-button[aria-expanded="true"]{background:#96ebc41f;border-color:#4a756e;color:var(--mint)}
-.hint-bubble{position:absolute;z-index:40;top:calc(100% + 6px);right:0;width:min(300px,calc(100vw - 56px));padding:11px 13px;border:1px solid #35525c;border-radius:11px;background:#101b23;color:#c9d8dc;font:12px/1.65 Manrope,"Noto Sans SC",system-ui,sans-serif;text-align:left;white-space:normal;box-shadow:0 18px 38px #00000080;overflow-wrap:anywhere}
+/* 字段气泡：位置由 app.js 按视口与按钮位置计算（left/top 内联），默认靠右只作兜底。 */
+.hint-bubble{position:absolute;z-index:40;top:calc(100% + 6px);right:0;width:min(300px,calc(100vw - 40px));max-height:calc(100vh - 24px);overflow:auto;padding:11px 13px;border:1px solid #35525c;border-radius:11px;background:#101b23;color:#c9d8dc;font:12px/1.65 Manrope,"Noto Sans SC",system-ui,sans-serif;text-align:left;white-space:normal;box-shadow:0 18px 38px #00000080;overflow-wrap:anywhere}
 .hint-bubble:focus{outline:2px solid var(--mint);outline-offset:2px}
+/* 选择字段标题行：标签 + 右侧「?」，与数字字段的 .field-head 同一套排布。 */
+.select-head{align-items:flex-start}
+.select-head .select-caption{flex:1;min-width:0;overflow-wrap:anywhere}
 /* 数字字段：输入框仍是第一个 DOM 子节点，标题行用 order 排到上方。 */
 .number-field{position:relative;display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
 .number-field>.field-head{order:1}
@@ -190,6 +191,9 @@ progress::-moz-progress-bar{background:var(--mint);border-radius:99px}
 .update-entry .panel-copy+.panel-copy{margin-top:4px}
 .update-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
 .update-entry .update-message{margin-top:8px}
+/* APK/HTML 各自的下载进度留在本行内，避免共用底部进度条时看起来属于另一行。 */
+.update-entry .update-progress{margin-top:12px}
+.auto-connect-status{margin:0 0 10px}
 .firmware-source{margin-top:14px}
 .firmware-source .file-picker{margin-top:10px}
 .app-footer{display:flex;flex-wrap:wrap;gap:6px 16px;justify-content:space-between;padding:18px 3px 4px;color:#73848a;font:10px var(--mono)}

@@ -23,19 +23,26 @@
   const MIN_START_HINT = '低于此占空比负载可能起转不了；两线/三线斩波模式同样有效。';
   const PPR_HINT = '转一圈发出几个测速脉冲：标准四线风扇为 2，部分风扇/水泵为 1。填错只影响显示的 RPM，温控用占空比曲线，不影响安全。两线/三线斩波时 FG 信号可能读数异常，属正常现象。';
   const EN_CHOPPING_MODES = Object.freeze(['two_wire', 'three_wire']);
-  const MODE_LABELS = Object.freeze({
-    two_wire: '两根线，通过 EN 斩波调速（无测速）',
-    three_wire: '三根线，EN 斩波调速 + FG 测速',
-    four_wire: '四根线，第 4 脚 PWM 调速 + FG 测速',
-    independent_pwm: '独立 PWM'
+  const CONTROL_PIN_MODES = Object.freeze(['four_wire', 'independent_pwm']);
+  // 负载接线按“引出线数量”选择；选三线时再选第三根线是测速（FG）还是 PWM 控制线。
+  const WIRING_LINE_OPTIONS = Object.freeze([
+    ['two', '两根线（仅供电）'],
+    ['three', '三根线'],
+    ['four', '四根线（PWM + 测速）']
+  ]);
+  const THIRD_WIRE_OPTIONS = Object.freeze({
+    fan: [['tach', '测速（FG）'], ['pwm', 'PWM 控制线']],
+    pump: [['pwm', 'PWM 控制线']]
   });
+  const WIRING_HINT = '按负载引出的线数选择：两根线只有供电与地，只能对供电（EN）斩波调速，没有测速；三根线在第 2 脚供电之外还有一根信号线，选三线后再选第三根是测速（FG）还是 PWM 控制线；四根线同时有 FG 测速和第 4 脚 PWM。风扇 A/B 共用同一路风扇电源：任一路为两线或三线时，两者必须归入同一个组（只能同速）。';
+  const THIRD_WIRE_HINT = '第三根线的用途：测速（FG）只回传转速，调速仍靠供电（EN）斩波；PWM 控制线接第 4 脚，用于直接调节负载转速（反相开漏，默认 25 kHz），没有转速反馈。';
   const MODE_NOTES = Object.freeze({
-    two_wire: '两线：由 EN 供电线斩波调速（无 FG 测速）。占空比即导通比例，0% 断电、100% 全速。',
-    three_wire: '三线：EN 供电线斩波调速 + FG 测速。风扇 A/B 共用同一路风扇电源，任一路使用两线或三线时必须归入同一个组（只能同速）。',
-    four_wire: '四线：第 4 脚 PWM 调速 + FG 测速，频率按 Intel 规范取 25000 Hz。',
-    independent_pwm: '独立 PWM：只输出 PWM 信号，不经过风扇电源。'
+    two_wire: '两线：只有供电与地，没有测速线，也没有第 4 脚控制线。调速只能对供电（EN）斩波，占空比即导通比例，0% 断电、100% 全速。',
+    three_wire: '三线·测速：第三根是测速信号（FG），调速靠 EN 供电斩波，可显示 RPM。风扇 A/B 共用同一路风扇电源，任一路为两线/三线时必须归入同一个组（只能同速）。',
+    independent_pwm: '三线·PWM：第三根是 PWM 控制线，接第 4 脚（反相开漏，默认 25 kHz）；没有测速。负载供电由第 2 脚常通。',
+    four_wire: '四线：第 4 脚 PWM 调速 + FG 测速，频率按 Intel 规范取 25000 Hz。'
   });
-  // 4 线 <-> 两线/三线互相切换时的默认频率；其它切换不动用户输入。
+  // 4 线/独立 PWM（第 4 脚控制）与两线/三线（EN 斩波）互相切换时的默认频率；其它切换不动用户输入。
   const CHOPPING_DEFAULT_HZ = 250;
   const FOUR_WIRE_DEFAULT_HZ = 25000;
   // 固件错误码 -> 可读文案（配置被拒时统一翻译）。
@@ -61,6 +68,9 @@
     updateBusy: false, htmlChoicePending: false, htmlPromptKey: null, htmlDeferredKey: null,
     uploadedFirmwareKey: null,
     lastFirmwareVersion: null, lastCheckedFirmwareVersion: null,
+    // 自动连接：页面首帧后自动扫描并连接；用户手动断开/手动扫描后本次页面会话不再自动试。
+    autoConnect: false, autoConnectTarget: null, autoConnectTimer: null, autoConnectSettleTimer: null,
+    autoConnectSuppressed: false, autoConnectEnabled: false,
     toastTimer: null, statusPollTimer: null, statusRequestPending: false,
     view: 'device', detail: null, detailOrigin: null, outputId: null,
     // 跟手滑动：拖动期间只改 transform，松手后要么补完、要么回弹。
@@ -220,7 +230,8 @@
     const supported = state.updateApiAvailable;
     const snapshot = state.updateState;
     const ready = supported && !!snapshot;
-    const phase = state.updateRowPhase[kind] || null;
+    // 后台状态/检查可能重绘本行：下载仍在进行时按“下载中”展示，不能退回普通动作按钮。
+    const phase = state.updateRowPhase[kind] || (state.updateOperations.has(kind) ? 'download' : null);
     const checking = phase === 'check';
     const check = document.getElementById(`${kind}-check`);
     const label = document.getElementById(`${kind}-check-label`);
@@ -261,6 +272,9 @@
       const install = document.getElementById('apk-install');
       if (loadingText) {
         summary.textContent = loadingText;
+        // 下载/检查期间收起动作按钮：完成后再按 downloaded 状态显示“下载”或“安装”。
+        download.hidden = true;
+        install.hidden = true;
         download.disabled = true;
         install.disabled = true;
         return;
@@ -300,10 +314,12 @@
     const compatible = artifact.compatible === true;
     const downloaded = artifact.downloaded === true;
     const size = Number.isFinite(Number(artifact.size)) ? ` · ${(artifact.size / 1024).toFixed(1)} KiB` : '';
+    // 页面可能只递增修订号而版本名不变（例如本次 HTML-only 修复），摘要里带上修订号避免“同版本可更新”的困惑。
+    const revision = Number.isFinite(Number(artifact.revision)) ? `（修订 ${artifact.revision}）` : '';
     summary.textContent = !compatible
-      ? `发现 ${artifact.version}，与当前版本或设备不兼容。`
-      : downloaded ? `版本 ${artifact.version}${size} · 已下载`
-        : `发现版本 ${artifact.version}${size} · 可更新`;
+      ? `发现 ${artifact.version}${revision}，与当前版本或设备不兼容。`
+      : downloaded ? `版本 ${artifact.version}${revision}${size} · 已下载`
+        : `发现版本 ${artifact.version}${revision}${size} · 可更新`;
   }
 
   function pendingHtmlUpdateKey() {
@@ -379,16 +395,26 @@
     if (!connectedVersion && !artifact) check.disabled = true;
   }
 
+  // APK / HTML / 固件各自的下载进度都放在自己那一行内，不再共用面板底部进度区，
+  // 否则下载 APK 时进度条会显示在 HTML 行下面，看起来像 HTML 的进度。
+  function updateProgressPrefix(kind) {
+    return kind === 'firmware' ? 'firmware-update' : `${kind}-update`;
+  }
+
   function renderUpdateProgress(kind, value) {
     if (!state.updateOperations.has(kind)) return;
     const percent = Math.max(0, Math.min(100, Number(value?.percent) || 0));
-    const firmware = kind === 'firmware';
-    const prefix = firmware ? 'firmware-update' : 'app-update';
+    const prefix = updateProgressPrefix(kind);
     document.getElementById(`${prefix}-progress-wrap`).hidden = false;
     document.getElementById(`${prefix}-progress`).value = percent;
     document.getElementById(`${prefix}-progress-value`).textContent = `${Math.round(percent)}%`;
-    document.getElementById(`${prefix}-progress-label`).textContent = firmware
-      ? '正在下载固件' : kind === 'apk' ? '正在下载 APK' : '正在下载 HTML';
+    document.getElementById(`${prefix}-progress-label`).textContent =
+      kind === 'firmware' ? '正在下载固件' : kind === 'apk' ? '正在下载 APK' : '正在下载 HTML';
+  }
+
+  function hideUpdateProgress(kind) {
+    const wrap = document.getElementById(`${updateProgressPrefix(kind)}-progress-wrap`);
+    if (wrap) wrap.hidden = true;
   }
 
   async function startOnlineUpdates() {
@@ -421,7 +447,8 @@
       return null;
     }
     state.updateBusy = true;
-    for (const row of rows) state.updateRowPhase[row] = 'check';
+    // 正在下载的行保持“下载中”，不能被这次检查覆盖成加载态或普通动作按钮。
+    for (const row of rows) if (!state.updateOperations.has(row)) state.updateRowPhase[row] = 'check';
     for (const row of rows) renderUpdateRow(row);
     state.updateCheckPromise = (async () => {
       try {
@@ -511,9 +538,6 @@
       if (downloaded && kind === 'firmware') {
         updateMessage('firmware-update-message', '固件已安全下载到手机。连接设备热点后可上传；无需保持外网。');
       }
-      const prefix = kind === 'firmware' ? 'firmware-update' : 'app-update';
-      document.getElementById(`${prefix}-progress`).value = 100;
-      document.getElementById(`${prefix}-progress-value`).textContent = '100%';
       showToast(kind === 'html' ? '页面更新已下载' : kind === 'apk' ? 'APK 已下载，请到更新中心安装' : '固件已下载');
     } catch (error) {
       updateMessage(messageId, `下载失败：${error.message}`);
@@ -521,6 +545,7 @@
     } finally {
       state.updateOperations.delete(kind);
       state.updateRowPhase[kind] = null;
+      hideUpdateProgress(kind);
       if (rowKind) renderUpdateRow(rowKind);
       if (kind !== 'apk') renderHtmlUpdatePrompt();
       renderOnlineFirmware();
@@ -880,7 +905,7 @@
       !state.disconnecting && !thermal?.hasTemporaryControl());
     const outputCount = configuredOutputs().length;
     const hasOutputs = outputCount > 0;
-    for (const id of ['save-config-button', 'rename-button']) document.getElementById(id).disabled = !ready;
+    document.getElementById('save-config-button').disabled = !ready;
     document.getElementById('save-config-button-bottom').disabled = !ready || !state.outputId;
     document.getElementById('save-curves-button').disabled = !ready || !hasOutputs;
     document.getElementById('add-group-button').disabled = !ready || !hasOutputs || state.curveGroups.length >= outputCount;
@@ -1002,16 +1027,24 @@
           catch (_) { /* 页面启动检查会显示错误，前台重复事件保持安静。 */ }
         })();
       }
+      // 从后台回到前台仍未连接时再自动尝试一次；手动断开或手动扫描后本次会话不再打扰。
+      autoConnectOnForeground();
     } else if (name === 'deviceFound' && value?.id) {
       state.devices.set(value.id, value);
       renderDevices();
+      // 广播筛选已限定为温控器协议服务 UUID；自动连接先收集一小段时间再决定连哪台。
+      if (state.autoConnect) scheduleAutoConnectSettle();
     } else if (name === 'scanState') {
       const pill = document.getElementById('connection-pill');
       if (value?.scanning && !state.connected) pill.classList.add('scanning');
       if (!value?.scanning) pill.classList.remove('scanning');
-      document.getElementById('scan-button').disabled = !!value?.scanning;
+      // 自动连接期间保持“扫描设备”可点：用户随时可以接手手动扫描/连接。
+      // 注意原生 startScan() 内部会先 stopScan() 发一次 scanning:false，不能据此判定扫描结束。
+      document.getElementById('scan-button').disabled = !!value?.scanning && !state.autoConnect;
       if (value?.error) showError(value.error);
     } else if (name === 'connected') {
+      finishAutoConnect();
+      setAutoConnectStatus('');
       state.connected = value || {};
       thermal?.onConnectionChange();
       document.getElementById('connected-device').hidden = false;
@@ -1022,6 +1055,7 @@
       startStatusPolling();
       void readConfig(false);
     } else if (name === 'disconnected') {
+      finishAutoConnect();
       clearInterval(state.statusPollTimer);
       state.statusPollTimer = null;
       state.statusRequestPending = false;
@@ -1043,7 +1077,16 @@
       if (state.authPending) setUploadPhase(uploadPhaseFor(value?.state, Number(value?.progressPercent) || 0));
       renderOtaProgress(value);
     } else if (name === 'error') {
-      showError(value?.message ? describeDeviceError(value.message) : '设备通信出现问题，请重试。');
+      const message = value?.message ? describeDeviceError(value.message) : '设备通信出现问题，请重试。';
+      // 自动连接刚起步就失败（例如权限被拒）时用面板内提示收尾，不弹红色横幅；连接阶段的失败交给下方回执。
+      if (state.autoConnect && !state.connecting && !state.connected) {
+        finishAutoConnect();
+        nativeRequest('stopScan').catch(() => {});
+        setAutoConnectStatus(`自动连接未开始：${message} 可点「扫描设备」手动重试。`);
+        setConnection(false, '未连接');
+      } else {
+        showError(message);
+      }
     }
     emit(name, value);
   }
@@ -1189,17 +1232,119 @@
     }));
   }
 
-  async function connectDevice(device) {
+  async function connectDevice(device, options = {}) {
     if (state.connecting || state.connected || state.disconnecting) return;
     state.connecting = true;
     clearError();
-    setConnection(false, '连接中…');
+    setConnection(false, options.auto ? '正在自动连接…' : '连接中…');
+    if (options.auto) document.getElementById('connection-pill').classList.add('scanning');
     try {
       await nativeRequest('connect', { id: device.id });
+      if (options.auto) finishAutoConnect();
     } catch (error) {
       if (!state.connected) setConnection(false, '未连接');
-      showError(error.message);
+      if (options.auto) {
+        finishAutoConnect();
+        setAutoConnectStatus(`自动连接未成功：${error.message} 可点「扫描设备」手动连接。`);
+      } else {
+        showError(error.message);
+      }
     } finally { state.connecting = false; }
+  }
+
+  // ———— 自动连接：页面首帧后扫描一次并连接；用户手动断开/手动扫描后本次页面会话不再自动尝试 ————
+  const AUTO_CONNECT_TIMEOUT_MS = 15000;
+  // 收到第一台设备后再等一小段，避免“先广播哪台就连哪台”；只发现一台才自动连接。
+  const AUTO_CONNECT_SETTLE_MS = 1200;
+
+  function setAutoConnectStatus(text) {
+    const node = document.getElementById('auto-connect-status');
+    if (!node) return;
+    node.textContent = text || '';
+    node.hidden = !text;
+  }
+
+  function finishAutoConnect() {
+    if (state.autoConnectTimer) {
+      clearTimeout(state.autoConnectTimer);
+      state.autoConnectTimer = null;
+    }
+    if (state.autoConnectSettleTimer) {
+      clearTimeout(state.autoConnectSettleTimer);
+      state.autoConnectSettleTimer = null;
+    }
+    state.autoConnect = false;
+    state.autoConnectTarget = null;
+  }
+
+  function startAutoConnect() {
+    if (!state.autoConnectEnabled || !state.bridgeAvailable || state.autoConnect || state.autoConnectSuppressed) return;
+    if (state.connected || state.connecting || state.disconnecting) return;
+    state.autoConnect = true;
+    state.autoConnectTarget = null;
+    state.scanStarted = true;
+    setAutoConnectStatus('正在自动连接温控器…');
+    setConnection(false, '正在自动连接…');
+    document.getElementById('connection-pill').classList.add('scanning');
+    clearTimeout(state.autoConnectTimer);
+    state.autoConnectTimer = setTimeout(() => {
+      if (!state.autoConnect) return;
+      finishAutoConnect();
+      nativeRequest('stopScan').catch(() => {});
+      setAutoConnectStatus(state.devices.size
+        ? '自动连接超时，请点「扫描设备」手动重试。'
+        : '自动连接未发现温控器。请确认设备已通电并在蓝牙范围内，再点「扫描设备」重试。');
+      if (!state.connected) setConnection(false, '未连接');
+    }, AUTO_CONNECT_TIMEOUT_MS);
+    nativeRequest('scan').catch(error => {
+      if (!state.autoConnect) return;
+      finishAutoConnect();
+      setAutoConnectStatus(`自动连接未开始：${error.message} 可点「扫描设备」手动重试。`);
+      if (!state.connected) setConnection(false, '未连接');
+    });
+  }
+
+  // 扫描到设备后延迟决定：只发现一台才连；多台交给用户在列表里选，避免连错或触发陌生设备配对。
+  function scheduleAutoConnectSettle() {
+    if (!state.autoConnect || state.autoConnectTarget || state.autoConnectSettleTimer) return;
+    state.autoConnectSettleTimer = setTimeout(() => {
+      state.autoConnectSettleTimer = null;
+      if (!state.autoConnect || state.connected || state.connecting || state.autoConnectTarget) return;
+      if (state.devices.size === 1) {
+        autoConnectTo(state.devices.values().next().value);
+        return;
+      }
+      finishAutoConnect();
+      nativeRequest('stopScan').catch(() => {});
+      setAutoConnectStatus(`发现 ${state.devices.size} 台温控器，请在下方列表点「配对并连接」选择。`);
+      if (!state.connected && !state.connecting) setConnection(false, '未连接');
+    }, AUTO_CONNECT_SETTLE_MS);
+  }
+
+  // 用户主动操作（点扫描、点断开）后取消自动连接，避免刚断开会话又被自动连上。
+  function cancelAutoConnect() {
+    if (!state.autoConnect) return;
+    finishAutoConnect();
+    setAutoConnectStatus('');
+    nativeRequest('stopScan').catch(() => {});
+    if (!state.connected && !state.connecting) setConnection(false, '未连接');
+  }
+
+  function autoConnectTo(device) {
+    if (!state.autoConnect || state.connected || state.connecting || state.autoConnectTarget) return;
+    // 已找到唯一设备：取消“未发现设备”超时，连接阶段交给原生配对/GATT 超时和事件收尾。
+    if (state.autoConnectTimer) {
+      clearTimeout(state.autoConnectTimer);
+      state.autoConnectTimer = null;
+    }
+    state.autoConnectTarget = device.id;
+    void connectDevice(device, { auto: true });
+  }
+
+  function autoConnectOnForeground() {
+    if (!state.autoConnectEnabled || !state.bridgeAvailable || state.autoConnectSuppressed || state.connected ||
+        state.connecting || state.disconnecting || state.autoConnect) return;
+    startAutoConnect();
   }
 
   function outputSignature(output) {
@@ -1263,26 +1408,44 @@
   }
 
   function renderConfig() {
-    document.getElementById('device-name').value = state.config.deviceName || '';
     document.getElementById('over-temp').value = state.config.overTempC;
     document.getElementById('ntc-supply').value = state.config.ntcSupplyMv;
     renderOutputs();
     resetCurveEditor();
   }
 
-  // 4 线 <-> 两线/三线互相切换时的频率联动：只识别这两种切换，其余情况不改用户输入。
+  // 第 4 脚控制（四线/独立 PWM）与 EN 斩波（两线/三线）互相切换时的频率联动；
+  // 三线内部“测速 ↔ PWM”也走同一套默认值，其它切换不动用户输入。
   function applyModeFrequencyDefault(output, previousMode, nextMode, frequencyField) {
     if (nextMode === previousMode) return null;
-    const toChopping = EN_CHOPPING_MODES.includes(nextMode) && previousMode === 'four_wire';
-    const toFourWire = nextMode === 'four_wire' && EN_CHOPPING_MODES.includes(previousMode);
+    const toChopping = EN_CHOPPING_MODES.includes(nextMode) && CONTROL_PIN_MODES.includes(previousMode);
+    const toControlPin = CONTROL_PIN_MODES.includes(nextMode) && EN_CHOPPING_MODES.includes(previousMode);
     let adjusted = null;
     if (toChopping && Number(output.frequencyHz) === FOUR_WIRE_DEFAULT_HZ) adjusted = CHOPPING_DEFAULT_HZ;
-    else if (toFourWire && Number(output.frequencyHz) <= 1000) adjusted = FOUR_WIRE_DEFAULT_HZ;
+    else if (toControlPin && Number(output.frequencyHz) <= 1000) adjusted = FOUR_WIRE_DEFAULT_HZ;
     if (adjusted === null) return null;
     output.frequencyHz = adjusted;
     const input = frequencyField?.children?.[0];
     if (input) input.value = adjusted;
     return adjusted;
+  }
+
+  // 负载接线下拉的三个“线数”值 ↔ 固件 mode。三线还要看第三根线是测速还是 PWM：
+  // 测速 → three_wire（EN 斩波 + FG），PWM → independent_pwm（第 4 脚 PWM，无 FG）。
+  function wiringLineChoice(mode) {
+    return mode === 'two_wire' ? 'two' : mode === 'four_wire' ? 'four' : 'three';
+  }
+
+  function thirdWireChoice(mode) {
+    return mode === 'independent_pwm' ? 'pwm' : 'tach';
+  }
+
+  function modeForWiring(line, third, outputId) {
+    if (line === 'two') return 'two_wire';
+    if (line === 'four') return 'four_wire';
+    // 水泵没有 FG 测速通道，固件也不接受 pump 的 three_wire；三线只能是 PWM 控制线。
+    if (outputId === 'pump' || third === 'pwm') return 'independent_pwm';
+    return 'three_wire';
   }
 
   // 共用 FAN_EN：任一风扇为两线/三线时，风扇 A/B 必须同组，否则设备按 fan_en_group 拒绝配置。
@@ -1329,36 +1492,54 @@
     const card = document.createElement('article'); card.className = 'output-card';
     card.setAttribute('aria-labelledby', 'outputs-title');
     const grid = document.createElement('div'); grid.className = 'form-grid';
-    const modes = [
-      ['two_wire', MODE_LABELS.two_wire],
-      ['four_wire', MODE_LABELS.four_wire],
-      ['independent_pwm', MODE_LABELS.independent_pwm]
-    ];
-    const savedMode = state.savedConfig?.outputs.find(item => item.id === output.id)?.mode;
-    // 旧壳不开放新模式，但必须能显示并保留其他手机已设置的三线模式。
-    if (output.id !== 'pump' && (thermal?.supportsThreeWire() || savedMode === 'three_wire' || output.mode === 'three_wire')) {
-      modes.splice(1, 0, ['three_wire', MODE_LABELS.three_wire]);
-    }
     const note = document.createElement('p');
     note.className = 'panel-copy thermal-mode-note';
     const frequency = numberField('PWM 频率', output.frequencyHz, 1, 40000, value => { output.frequencyHz = value; }, PWM_FREQUENCY_HINT);
     const start = numberField('最小启动占空比（%）', output.minStartPercent, 0, 100, value => { output.minStartPercent = value; }, MIN_START_HINT);
     const ppr = numberField('测速 PPR（每转脉冲数）', output.ppr, 1, 16, value => { output.ppr = value; }, PPR_HINT);
-    // 三种接线模式都显示频率、最小启动占空比与 PPR：两线/三线只是把调速对象从第 4 脚换成 EN 供电线。
+    // 三线时右侧再出现“第三条线功能”：测速（FG）或 PWM 控制线。
+    let thirdChoice = thirdWireChoice(output.mode);
+    let thirdSelect = null;
+    const third = selectField('第三条线功能', thirdChoice, port.id === 'pump' ? THIRD_WIRE_OPTIONS.pump : THIRD_WIRE_OPTIONS.fan,
+      value => {
+        thirdChoice = value;
+        if (wiringLineChoice(output.mode) !== 'three') return;
+        const previous = output.mode;
+        const nextMode = modeForWiring('three', value, port.id);
+        const adjusted = applyModeFrequencyDefault(output, previous, nextMode, frequency);
+        output.mode = nextMode;
+        syncThirdField();
+        renderModeFields();
+        updateFanEnHint();
+        if (adjusted) showToast(`已按接线模式把 PWM 频率调整为 ${adjusted} Hz。`);
+      }, THIRD_WIRE_HINT);
+    thirdSelect = third.children[0];
     const renderModeFields = () => {
-      note.textContent = MODE_NOTES[output.mode] || '';
-      note.hidden = !note.textContent;
+      const modeNote = MODE_NOTES[output.mode] || '';
+      note.textContent = modeNote;
+      note.hidden = !modeNote;
     };
-    const mode = selectField('负载接线', output.mode, modes, value => {
+    // 只有“三根线”才显示第三根线的用途；切回两线/四线时隐藏并保留当前选择。
+    const syncThirdField = () => {
+      third.hidden = wiringLineChoice(output.mode) !== 'three';
+      if (third.hidden) return;
+      thirdChoice = thirdWireChoice(output.mode);
+      if (thirdSelect) thirdSelect.value = thirdChoice;
+      window.thermoSelects?.sync?.();
+    };
+    const line = selectField('负载接线', wiringLineChoice(output.mode), WIRING_LINE_OPTIONS, value => {
       const previous = output.mode;
-      const adjusted = applyModeFrequencyDefault(output, previous, value, frequency);
-      output.mode = value;
+      const nextMode = modeForWiring(value, thirdChoice, port.id);
+      const adjusted = applyModeFrequencyDefault(output, previous, nextMode, frequency);
+      output.mode = nextMode;
+      syncThirdField();
       renderModeFields();
       updateFanEnHint();
       if (adjusted) showToast(`已按接线模式把 PWM 频率调整为 ${adjusted} Hz。`);
-    });
+    }, WIRING_HINT);
+    syncThirdField();
     renderModeFields();
-    grid.append(mode, frequency, start, ppr);
+    grid.append(line, third, frequency, start, ppr);
     card.append(grid, note);
     root.replaceChildren(card);
   }
@@ -1415,6 +1596,41 @@
     entry.button.setAttribute('aria-expanded', 'false');
   }
 
+  // 气泡宽度可能比左列字段到屏幕左边的空间更大；按按钮位置与视口夹取 left，
+  // 下方放不下时翻到按钮上方，保证任何一列的「?」气泡都能完整显示。
+  function positionInfoBubble(entry) {
+    const { bubble, button, host } = entry;
+    if (typeof bubble?.getBoundingClientRect !== 'function' || typeof button?.getBoundingClientRect !== 'function' ||
+        typeof host?.getBoundingClientRect !== 'function') return;
+    const viewportWidth = Number(window.innerWidth) || 360;
+    const viewportHeight = Number(window.innerHeight) || 640;
+    const margin = 8;
+    const bubbleRect = bubble.getBoundingClientRect();
+    const buttonRect = button.getBoundingClientRect();
+    const hostRect = host.getBoundingClientRect();
+    const width = bubbleRect.width || bubble.offsetWidth || Math.min(300, viewportWidth - 40);
+    const height = bubbleRect.height || bubble.offsetHeight || 0;
+    const buttonRight = Number.isFinite(buttonRect.right) ? buttonRect.right : buttonRect.left + bubbleRectWidth(buttonRect);
+    const buttonBottom = Number.isFinite(buttonRect.bottom) ? buttonRect.bottom : buttonRect.top + bubbleRectHeight(buttonRect);
+    const left = Math.min(Math.max(buttonRight - width, margin), Math.max(margin, viewportWidth - width - margin));
+    const below = buttonBottom + 6;
+    const above = buttonRect.top - height - 6;
+    const preferredTop = below + height > viewportHeight - margin && above > margin ? above : below;
+    // 上下都放不下（长说明 + 小视口）时再夹一次，配合 CSS max-height/overflow 保证气泡不越出视口。
+    const top = Math.max(margin, Math.min(preferredTop, Math.max(margin, viewportHeight - height - margin)));
+    bubble.style.left = `${Math.round(left - hostRect.left)}px`;
+    bubble.style.top = `${Math.round(top - hostRect.top)}px`;
+    bubble.style.right = 'auto';
+  }
+
+  function bubbleRectWidth(rect) {
+    return Number.isFinite(rect.width) ? rect.width : 0;
+  }
+
+  function bubbleRectHeight(rect) {
+    return Number.isFinite(rect.height) ? rect.height : 0;
+  }
+
   function ensureInfoDismissers() {
     if (infoDismissersReady || typeof document.addEventListener !== 'function') return;
     infoDismissersReady = true;
@@ -1431,15 +1647,27 @@
         entry.button.focus?.({ preventScroll: true });
       }
     }, true);
+    // 视口宽度变化时重新夹取位置；气泡绝对定位在宿主内，滚动时无需重算。
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', () => {
+        for (const entry of infoBubbles) if (entry.open) positionInfoBubble(entry);
+      }, { passive: true });
+    }
   }
 
   function openInfoBubble(entry) {
-    for (const other of infoBubbles) if (other !== entry) closeInfoBubble(other);
+    for (const other of infoBubbles) {
+      if (other === entry) continue;
+      closeInfoBubble(other);
+      // 字段重绘后旧气泡的宿主已离开文档，顺手清掉，避免集合无限增长。
+      if (other.host?.isConnected === false) infoBubbles.delete(other);
+    }
     entry.open = true;
     entry.bubble.textContent = entry.text();
     entry.bubble.hidden = false;
     entry.button.setAttribute('aria-expanded', 'true');
     ensureInfoDismissers();
+    positionInfoBubble(entry);
     entry.bubble.focus?.({ preventScroll: true });
   }
 
@@ -1665,11 +1893,25 @@
     if (!select || !options.wrapper || customSelects.has(select)) return customSelects.get(select) || null;
     let labelledBy = options.ariaLabelledBy || '';
     if (options.caption) {
+      // 标题行与数字字段一致：左侧标签，右侧可选的「?」气泡。
+      const head = document.createElement('div');
+      head.className = 'field-head select-head';
       const caption = document.createElement('span');
       caption.className = 'select-caption';
       caption.id = `select-caption-${++selectSeq}`;
       caption.textContent = options.caption;
-      options.wrapper.append(caption);
+      head.append(caption);
+      let hintButton = null;
+      if (options.hint) {
+        hintButton = document.createElement('button');
+        hintButton.type = 'button';
+        hintButton.className = 'hint-button';
+        hintButton.textContent = '?';
+        hintButton.setAttribute('aria-label', `${options.caption}说明`);
+        head.append(hintButton);
+      }
+      options.wrapper.append(head);
+      if (hintButton) enhanceInfoButton(hintButton, options.wrapper, () => options.hint);
       labelledBy = caption.id;
     }
     const trigger = document.createElement('button');
@@ -1705,7 +1947,7 @@
     return entry;
   }
 
-  function selectField(labelText, value, options, onChange) {
+  function selectField(labelText, value, options, onChange, hint) {
     const wrapper = document.createElement('div');
     wrapper.className = 'form-field select-field';
     const select = document.createElement('select');
@@ -1714,7 +1956,7 @@
     select.addEventListener('change', () => onChange(select.value));
     // 原生 select 必须是第一个子节点：既有模拟测试依赖 children[0] 就是它。
     wrapper.append(select);
-    enhanceCustomSelect(select, { wrapper, caption: labelText });
+    enhanceCustomSelect(select, { wrapper, caption: labelText, hint });
     return wrapper;
   }
 
@@ -1777,6 +2019,16 @@
       const frequencies = new Set(group.outputs.map(id => config.outputs.find(output => output.id === id)?.frequencyHz));
       if (frequencies.size > 1) throw new Error(`分组 ${group.id} 内的 PWM 频率必须一致。`);
     }
+    // 共用 FAN_EN 的约束提前在本地拦下：任一只风扇为两线/三线时，两只风扇必须同组，
+    // 否则单改一只风扇后按频率自动拆组，会在设备端才收到 fan_en_group 拒绝。
+    const choppedFan = config.outputs.find(output =>
+      ['fan_a', 'fan_b'].includes(output.id) && EN_CHOPPING_MODES.includes(output.mode));
+    if (choppedFan) {
+      const fanGroup = id => config.groups.find(group => group.outputs.includes(id));
+      if (fanGroup('fan_a') !== fanGroup('fan_b')) {
+        throw new Error(`${FAN_EN_GROUP_ERROR} 请把风扇 A/B 的接线与 PWM 频率改成一致后一起保存。`);
+      }
+    }
     const snapshot = { schemaVersion: 1, deviceName: name, overTempC, ntcSupplyMv,
       outputs: config.outputs.map(({ id, mode, frequencyHz, minStartPercent, ppr }) => ({ id, mode, frequencyHz, minStartPercent, ppr })),
       groups: config.groups.map(group => ({ id: group.id, outputs: [...group.outputs], tachOutput: group.tachOutput, curve: group.curve.map(point => [...point]) })) };
@@ -1807,22 +2059,6 @@
       if (state.connected && state.connected !== connection) void readConfig(false);
       else thermal?.onConfigAvailable();
     }
-  }
-
-  function renameDevice() {
-    if (thermal?.hasTemporaryControl()) return;
-    clearError();
-    return updateConfig(async active => {
-      const name = document.getElementById('device-name').value.trim();
-      const nameError = deviceNameError(name);
-      if (nameError) throw new Error(nameError);
-      await nativeRequest('rename', { name });
-      if (!active()) return;
-      state.savedConfig.deviceName = name;
-      state.config.deviceName = name;
-      document.getElementById('connected-device-name').textContent = name;
-      showToast('设备名称已更新');
-    });
   }
 
   async function confirmOutputSettings(active, output) {
@@ -2086,6 +2322,9 @@
 
   async function disconnect() {
     if (state.disconnecting) return;
+    // 手动断开会话后本次页面不再自动连接；下次打开 App 才重新尝试。
+    state.autoConnectSuppressed = true;
+    cancelAutoConnect();
     state.disconnecting = true;
     updateConfigAvailability();
     updateNetworkAvailability();
@@ -2099,6 +2338,9 @@
   }
 
   document.getElementById('scan-button').addEventListener('click', async () => {
+    state.autoConnectSuppressed = true;
+    cancelAutoConnect();
+    setAutoConnectStatus('');
     clearError(); state.scanStarted = true; state.devices.clear(); renderDevices();
     try {
       await nativeRequest('scan');
@@ -2108,7 +2350,6 @@
   document.getElementById('disconnect-button').addEventListener('click', disconnect);
   document.getElementById('read-config-button').addEventListener('click', () => readConfig(true));
   document.getElementById('save-config-button').addEventListener('click', () => saveConfig('ntc'));
-  document.getElementById('rename-button').addEventListener('click', renameDevice);
   document.getElementById('save-config-button-bottom').addEventListener('click', () => saveConfig('outputs'));
   document.getElementById('save-curves-button').addEventListener('click', () => saveConfig('curves'));
   document.getElementById('add-group-button').addEventListener('click', () => {
@@ -2357,5 +2598,16 @@
   renderConfig(); renderStatus(null); renderDevices(); setConnection(false, '未连接');
   renderUpdateState(null);
   showView(state.view); applySafeAreaFallback();
+  // 首帧渲染完再自动扫描连接，避免启动阶段和页面绘制抢主线程；不支持 rAF 的旧内核保持手动连接。
+  state.autoConnectEnabled = state.bridgeAvailable && typeof window.requestAnimationFrame === 'function';
+  if (state.autoConnectEnabled) {
+    window.requestAnimationFrame(() => { startAutoConnect(); });
+    // 从后台切回前台时，如果仍未连接再自动试一次（手动断开后不打扰）。
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') autoConnectOnForeground();
+      });
+    }
+  }
   if (state.updateApiAvailable) void startOnlineUpdates();
 })();

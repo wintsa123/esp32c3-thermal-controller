@@ -657,8 +657,9 @@ function bootApp(thermalApiVersion) {
 
 function realisticConfig(threeWire) {
   const config = savedConfig();
+  // 三线时整组用斩波默认频率 250 Hz（风扇 A/B 共用 FAN_EN，必须同组同频）。
   config.outputs = outputs.map((id, index) => ({ id, mode: threeWire && !index ? 'three_wire' : 'four_wire',
-    frequencyHz: 25000, ppr: 2, minStartPercent: index === 2 ? 30 : 25 }));
+    frequencyHz: threeWire ? 250 : 25000, ppr: 2, minStartPercent: index === 2 ? 30 : 25 }));
   return config;
 }
 
@@ -673,35 +674,75 @@ test('existing three-wire mode remains selectable and survives a normal settings
   port.fire();
   const [card] = $('outputs-editor').children;
   const [grid, note] = card.children;
-  const select = grid.children[0].children[0];
-  assert.equal(select.value, 'three_wire');
+  // 顺序：负载接线、第三条线功能、PWM 频率、最小启动占空比、测速 PPR。
+  const [lineField, thirdField, frequency, start, ppr] = grid.children;
+  const lineSelect = lineField.children[0];
+  const thirdSelect = thirdField.children[0];
+  assert.equal(lineSelect.value, 'three');
+  assert.equal(thirdField.hidden, false);
+  assert.equal(thirdSelect.value, 'tach');
   // 新语义：两线/三线由固件对 EN 供电线斩波调速（旧文案「不调制电源」已废弃）。
-  assert.match(note.textContent, /EN 供电线斩波调速/);
+  assert.match(note.textContent, /EN 供电斩波/);
   assert.match(note.textContent, /必须归入同一个组/);
   assert.equal(note.hidden, false);
-  const [, frequency, start, ppr] = grid.children;
   // 三种接线模式下频率与最小启动占空比都必须可见（旧行为是选到三线时隐藏）。
   assert.ok(!frequency.hidden);
   assert.ok(!start.hidden);
   assert.ok(!ppr.hidden);
-  select.value = 'four_wire';
-  select.fire('change');
-  // 字段在任何模式下都不再被隐藏（hidden 从未赋值即保持可见）。
-  assert.ok(!frequency.hidden);
-  assert.ok(!start.hidden);
+  lineSelect.value = 'four';
+  lineSelect.fire('change');
+  // 切到四线：第三条线选择收起，频率保持四线默认值。
+  assert.equal(thirdField.hidden, true);
   assert.equal(frequency.children[0].value, 25000);
   assert.equal(start.children[0].value, 25);
-  select.value = 'three_wire';
-  select.fire('change');
-  // 从四线切回两线/三线：频率仍是四线默认值 25000，自动改为斩波默认 250 并提示。
+  lineSelect.value = 'three';
+  lineSelect.fire('change');
+  // 从四线切回三线·测速：频率仍是四线默认值 25000，自动改为斩波默认 250 并提示。
+  assert.equal(thirdField.hidden, false);
+  assert.equal(thirdSelect.value, 'tach');
   assert.equal(frequency.children[0].value, 250);
   assert.match($('toast').textContent, /250 Hz/);
+  // 三线内部把第三根线改成 PWM：线数不变，模式换成第 4 脚 PWM，频率回到 25 kHz。
+  thirdSelect.value = 'pwm';
+  thirdSelect.fire('change');
+  assert.equal(lineSelect.value, 'three');
+  assert.equal(frequency.children[0].value, 25000);
+  thirdSelect.value = 'tach';
+  thirdSelect.fire('change');
+  assert.equal(frequency.children[0].value, 250);
   ppr.children[0].value = 3;
   ppr.children[0].fire('input');
   $('save-config-button-bottom').fire();
   assert.equal(requests.at(-1).action, 'saveConfig');
   assert.deepEqual(JSON.parse(JSON.stringify(requests.at(-1).payload.config.outputs[0])),
     { id: 'fan_a', mode: 'three_wire', frequencyHz: 250, minStartPercent: 25, ppr: 3 });
+});
+
+test('三线 PWM 映射到 independent_pwm，且频率回到第 4 脚默认值', async () => {
+  const { $, port, requests, event, response } = bootApp(1);
+  event('connected', { id: 'android-device' });
+  response('getThermalCapabilities', { supported: true });
+  response('readConfig', realisticConfig(false));
+  await tick();
+  response('loadOutputSetup', { outputs: {} });
+  await tick();
+  port.fire();
+  const [fanGrid] = $('outputs-editor').children[0].children;
+  const [lineField, thirdField] = fanGrid.children;
+  const lineSelect = lineField.children[0];
+  const thirdSelect = thirdField.children[0];
+  lineSelect.value = 'three';
+  lineSelect.fire('change');
+  assert.deepEqual(thirdSelect.children.map(option => option.value), ['tach', 'pwm']);
+  assert.equal(thirdField.hidden, false);
+  thirdSelect.value = 'pwm';
+  thirdSelect.fire('change');
+  assert.equal(fanGrid.children[2].children[0].value, 25000);
+  $('save-config-button-bottom').fire();
+  await tick();
+  assert.equal(requests.at(-1).action, 'saveConfig');
+  assert.equal(requests.at(-1).payload.config.outputs[0].mode, 'independent_pwm');
+  assert.equal(requests.at(-1).payload.config.outputs[0].frequencyHz, 25000);
 });
 
 test('Android v1 checks port setup records before allowing an otherwise eligible factory-default fan', async () => {

@@ -280,12 +280,12 @@
             </div>
           </div>
           <aside class="notice" id="bridge-notice" role="status" hidden></aside>
+          <p class="muted auto-connect-status" id="auto-connect-status" role="status" hidden></p>
           <div id="device-list" class="device-list"><p class="muted empty-state">开始扫描附近的温控器。</p></div>
           <div class="connected-device" id="connected-device" hidden>
             <span class="status-dot"></span><span id="connected-device-name">—</span>
             <button class="text-button" id="read-config-button" type="button">读取配置</button>
           </div>
-          <div class="form-field device-name-field"><label for="device-name">设备名称</label><div class="inline-field"><input id="device-name" maxlength="48" autocomplete="off" value="温控器"><button class="button button-secondary button-small" id="rename-button" type="button" disabled>更新名称</button></div></div>
         </section>
 
         <!-- 设备热点：原二级页内容内联为设置页卡片，常驻可见。 -->
@@ -333,6 +333,10 @@
                 <button class="button button-primary" id="apk-install" type="button" hidden disabled>安装 APK</button>
               </div>
               <p class="panel-copy update-message" id="apk-update-message" role="status" hidden></p>
+              <div class="progress-wrap update-progress" id="apk-update-progress-wrap" hidden>
+                <div class="progress-label"><span id="apk-update-progress-label">正在下载 APK</span><span id="apk-update-progress-value">0%</span></div>
+                <progress id="apk-update-progress" aria-labelledby="apk-update-progress-label" max="100" value="0"></progress>
+              </div>
             </section>
             <section class="update-entry" id="html-update-row" aria-labelledby="html-update-title">
               <div class="update-row-head">
@@ -346,11 +350,11 @@
                 <button class="button button-secondary" id="html-update-defer" type="button" disabled>下次打开</button>
               </div>
               <p class="panel-copy update-message" id="html-update-message" role="status" hidden></p>
+              <div class="progress-wrap update-progress" id="html-update-progress-wrap" hidden>
+                <div class="progress-label"><span id="html-update-progress-label">正在下载 HTML</span><span id="html-update-progress-value">0%</span></div>
+                <progress id="html-update-progress" aria-labelledby="html-update-progress-label" max="100" value="0"></progress>
+              </div>
             </section>
-          </div>
-          <div class="progress-wrap" id="app-update-progress-wrap" hidden>
-            <div class="progress-label"><span id="app-update-progress-label">正在下载</span><span id="app-update-progress-value">0%</span></div>
-            <progress id="app-update-progress" aria-labelledby="app-update-progress-label" max="100" value="0"></progress>
           </div>
         </section>
 
