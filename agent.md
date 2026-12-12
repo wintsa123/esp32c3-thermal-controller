@@ -44,13 +44,15 @@
   - APK 下载进度只出现在 APK 行，HTML 进度在 HTML 行，下载中不再显示动作按钮；
   - 蓝牙面板不再有「设备名称」输入框，首帧后自动进入「蓝牙已连接」。
 - 独立子 agent 按原生 `MainActivity.kt` / `MainViewController.swift` 的真实事件顺序重放审查；据此修复了自动连接对 `scanState{scanning:false}` 噪声的误判、慢连接超时误报、多设备连错风险、权限 `error` 事件路径和 FAN_EN 保存预检。
+- Edge headless 按原生事件顺序（`scanState false → true → deviceFound`）重放：不点任何按钮，约 2.9 秒后自动进入「蓝牙已连接」，面板提示自动清除。
 - 真机待验证：自动连接首次的权限/系统配对弹窗、断开后回前台的重试、更新中心真实下载进度，以及不同屏宽下的气泡位置。
 
-### HTML 发布（已本地生成，未推送）
+### HTML 发布（已推送）
 
 - 已按“只发 HTML、不发 APK”生成发布物：`update/web-r15.zip`（页面修订 15）+ `update/release.json`（sequence 4）+ 重签的 `update/manifest.json`。
 - 清单内容：`apk` 条目保持 `app-1.1.13.apk`（1.1.13 / revision 14）不变，不会给已装 1.1.13 的设备推送 APK；`html` 条目为 `web-r15.zip`（1.1.13 / revision 15，`minApk` = 14）；固件条目保持 1.1.9 / revision 0。
 - 签名与哈希已用发布公钥本地校验通过（ECDSA P-256，html 包 `update/web-r15.zip`，大小 242,500 字节，sha256 `71f1fef129663cbfddb5b20114dbb3658a021820c2358edbde0837af36796fe6`；APK/固件条目的哈希与现有文件一致）。
 - 页面摘要现在会同时显示 HTML 的版本与修订号，避免“同版本可更新”的困惑。
-- **尚未 `git push`**。推送后 GitHub 分发地址（raw.githubusercontent.com，约 5 分钟缓存）才会对外提供 sequence 4 清单；APK 行保持“当前没有可用更新”，HTML 行会出现修订 15 的更新并可「立即刷新 / 下次打开」。
+- **已推送到 GitHub**：`main` 分支提交 `5df8b79`。已从 `raw.githubusercontent.com` 回读校验：远程 manifest 与本地 sha256 完全一致（sequence 4 / html revision 15），`web-r15.zip` 返回 200 / 242,500 字节，`app-1.1.13.apk` 仍为 200 / 1,290,661 字节（APK 未变）。
+- GitHub raw 有约 5 分钟缓存：推送后手机端首次检查可能仍读到旧清单，稍等重试即可；APK 行保持“当前没有可用更新”，HTML 行会出现修订 15 的更新并可「立即刷新 / 下次打开」。
 - 若后续决定连 APK 一起发布，仍需按原流程递增 `versionCode` / `versionName`、重编 APK、并把 `webRevision` 改为 15 后重新出清单；本轮没有做这些。
