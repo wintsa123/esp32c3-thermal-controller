@@ -29,6 +29,8 @@ main{position:relative;width:min(100%,1160px);margin-inline:auto;padding:34px 20
    .view-settling 关闭过渡与动画，在同一帧清 transform、切 hidden，避免切换完成时闪一下。 */
 .view.view-sliding{animation:none}
 main.view-dragging .view{will-change:transform}
+/* 跟手滑动时两页会暂时横向溢出：裁掉溢出，否则移动端布局视口会被撑大，fixed 底栏被顶到可见区域外。 */
+main.view-dragging{overflow-x:clip}
 main.view-settling .view{transition:none!important;animation:none!important}
 .intro{margin-bottom:24px}
 .eyebrow{margin:0 0 9px;color:#83c9a8;font:10px var(--mono);letter-spacing:.16em}
@@ -88,8 +90,12 @@ main.view-settling .view{transition:none!important;animation:none!important}
 .hint-button{flex:none;display:grid;place-items:center;width:32px;height:32px;min-width:32px;border:1px solid #3a5560;border-radius:50%;background:#15252e;color:#a9c8d0;font:700 13px/1 var(--mono);cursor:pointer}
 .hint-button:hover{background:#1d343d;border-color:#4a756e;color:var(--mint)}
 .hint-button[aria-expanded="true"]{background:#96ebc41f;border-color:#4a756e;color:var(--mint)}
-/* 字段气泡：位置由 app.js 按视口与按钮位置计算（left/top 内联），默认靠右只作兜底。 */
+/* 字段气泡：位置由 app.js 按视口与按钮位置计算（left/top 内联），默认靠右只作兜底。
+   说明文本按行渲染为 .hint-line（每行一个要点），长内容不再糊成一段。 */
 .hint-bubble{position:absolute;z-index:40;top:calc(100% + 6px);right:0;width:min(300px,calc(100vw - 40px));max-height:calc(100vh - 24px);overflow:auto;padding:11px 13px;border:1px solid #35525c;border-radius:11px;background:#101b23;color:#c9d8dc;font:12px/1.65 Manrope,"Noto Sans SC",system-ui,sans-serif;text-align:left;white-space:normal;box-shadow:0 18px 38px #00000080;overflow-wrap:anywhere}
+.hint-bubble .hint-line{display:block;padding-left:11px;text-indent:-11px}
+.hint-bubble .hint-line+.hint-line{margin-top:5px}
+.hint-bubble .hint-line::before{content:"· ";color:var(--mint)}
 .hint-bubble:focus{outline:2px solid var(--mint);outline-offset:2px}
 /* 选择字段标题行：标签 + 右侧「?」，与数字字段的 .field-head 同一套排布。 */
 .select-head{align-items:flex-start}
@@ -98,6 +104,13 @@ main.view-settling .view{transition:none!important;animation:none!important}
 .number-field{position:relative;display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
 .number-field>.field-head{order:1}
 .number-field>input{order:2}
+/* 满速转速：标题行左侧标签，右侧「检测转速」+「?」；检测状态/换算说明在下方。 */
+.rpm-head{justify-content:flex-start;gap:8px}
+.rpm-head .field-label{flex:1;min-width:0}
+.rpm-head .detect-rpm{flex:none;min-height:32px;padding:5px 10px;font-size:12px;white-space:nowrap}
+.rpm-field>.detect-status{order:3;margin:0;font-size:11px;line-height:1.5;color:#a3b4bd;overflow-wrap:anywhere}
+.rpm-field>.detect-status[hidden]{display:none!important}
+.rpm-conversion{margin-top:10px}
 .panel-heading-tools{position:relative;display:flex;align-items:center;gap:8px;flex:none}
 /* 共用 FAN_EN 的分组约束提示：正常状态不内联占位，只有“未同组”错误显示。 */
 .fan-en-hint{margin:0 0 12px}
@@ -203,6 +216,8 @@ progress::-moz-progress-bar{background:var(--mint);border-radius:99px}
 .tab svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .tab:not([aria-selected=true]):active{background:#ffffff0a}
 .tab[aria-selected=true]{color:var(--mint);background:#96ebc41f;box-shadow:inset 0 0 0 1px #96ebc41a}
+/* 跟手滑动：激活态由 app.js 按拖动进度写内联颜色，关闭过渡让高亮严格跟手。 */
+.tabbar.nav-dragging .tab{transition:none}
 .toast{position:fixed;bottom:calc(var(--tabbar) + var(--safe-bottom) + 8px);left:50%;transform:translateX(-50%);z-index:9;background:#d5f4e4;color:#14271e;padding:11px 16px;border-radius:10px;box-shadow:0 10px 35px #0006;font-size:12px;max-width:min(90vw,500px)}
 [hidden]{display:none!important}
 @media(max-width:760px){main{padding:16px 16px calc(26px + var(--tabbar) + var(--safe-bottom))}

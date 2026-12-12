@@ -2,7 +2,7 @@
   'use strict';
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
-  const VIEW_WIDTH = 360;
+  const VIEW_WIDTH = 410;
   const VIEW_HEIGHT = 214;
   const PLOT = { left: 37, right: 336, top: 28, bottom: 174 };
   const { left, right, top, bottom } = PLOT;
@@ -58,7 +58,7 @@
     return element;
   }
 
-  function create(group, { minTemp, maxTemp, maxPoints = 16 } = {}) {
+  function create(group, { minTemp, maxTemp, maxPoints = 16, rpmMax = null } = {}) {
     const range = maxTemp - minTemp;
     if (!Number.isFinite(minTemp) || !Number.isFinite(maxTemp) || !Number.isFinite(range) || range <= 0) {
       throw new RangeError('曲线需要有效且递增的温度上下限。');
@@ -70,6 +70,9 @@
     if (!Array.isArray(curve) || !curve.every(point => Array.isArray(point) && point.length === 2)) {
       throw new TypeError('group.curve 必须是 [温度, PWM] 节点数组。');
     }
+    // 满速转速来自手机本机记录；有值时在右侧绘制 RPM 轴，并在节点列表里显示换算值。
+    const fullRpm = Number.isFinite(rpmMax) && rpmMax > 0 ? rpmMax : null;
+    const rpmOf = duty => fullRpm ? Math.round(fullRpm * clamp(duty, 0, 100) / 100) : null;
 
     const validTemp = value => within(value, minTemp, maxTemp);
     const validDuty = value => within(value, 0, 100);
@@ -111,16 +114,23 @@
         svgElement('text', 'tick', { x, y: bottom + 17, 'text-anchor': 'middle' }, axisNumber(xToTemp(x))),
         svgElement('text', 'tick', { x: left - 8, y: y + 4, 'text-anchor': 'end' }, i * 25)
       );
+      if (fullRpm) {
+        svg.append(svgElement('text', 'tick rpm-tick', { x: right + 7, y: y + 4, 'text-anchor': 'start' },
+          axisNumber(Math.round(fullRpm * i / 4))));
+      }
     }
     svg.append(
       svgElement('text', 'axis', { x: left, y: 17 }, 'PWM 输出 (%)'),
+      ...(fullRpm ? [svgElement('text', 'axis rpm-axis', { x: right + 7, y: 17, 'text-anchor': 'start' }, '转速 (RPM)')] : []),
       svgElement('text', 'axis', { x: right, y: VIEW_HEIGHT - 6, 'text-anchor': 'end' }, '温度 (°C)')
     );
     const line = svgElement('polyline', 'line', {});
     const markers = svgElement('g', '', {});
     svg.append(line, markers);
 
-    const hint = html('p', 'hint', '点空白添加，拖动节点调整；也可在下方选点，输入数值后按回车或离开输入框。');
+    const hint = html('p', 'hint', fullRpm
+      ? `点空白添加，拖动节点调整；右侧为按满速 ${fullRpm} RPM 换算的预计转速。`
+      : '点空白添加，拖动节点调整；也可在下方选点，输入数值后按回车或离开输入框。');
     const warning = html('p', 'warning');
     const message = html('p', 'message');
     warning.setAttribute('role', 'status');
@@ -182,7 +192,8 @@
       count.textContent = `${curve.length} / ${maxPoints}`;
       select.replaceChildren(...ordered.map((point, index) => {
         const [temp, duty] = point.map(value => Number.isFinite(value) ? value : '无效');
-        const option = html('option', '', `${index + 1} · ${temp} °C / ${duty}%${invalid(point) ? '（需修正）' : ''}`);
+        const rpmText = rpmOf(point[1]) !== null ? ` / ≈${rpmOf(point[1])} RPM` : '';
+        const option = html('option', '', `${index + 1} · ${temp} °C / ${duty}%${rpmText}${invalid(point) ? '（需修正）' : ''}`);
         option.value = String(index);
         return option;
       }));

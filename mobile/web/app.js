@@ -16,41 +16,112 @@
   // Rev I / 10 kΩ B3950：配置使用交接规范中的预期工作范围，不是探头的绝对量程。
   const NTC = Object.freeze({ minTemp: 0, maxTemp: 90, minSupply: 2500, maxSupply: 3600 });
   const MAX_CURVE_POINTS = 16;
-  // 输出设置的字段帮助文本与接线模式说明。
+  // 输出设置的字段帮助文本与接线模式说明。气泡内容按数组逐行显示（每条一行），避免长说明糊成一段。
   // 两线/三线由固件对 EN 供电线斩波调速（占空比 = 导通比例）：斩波频率用 100–1000 Hz，
   // 最小启动占空比在所有模式下都生效；四线仍按 Intel 规范用 25 kHz 驱动第 4 脚。
-  const PWM_FREQUENCY_HINT = '四线风扇为第 4 脚控制频率，按 Intel 规范用 25 kHz（25000）。两线/三线是对供电（EN）斩波调速，用 100–1000 Hz；默认 25 kHz 会因供电大电容平滑而基本没有调速效果。同一组内所有输出频率必须一致，改动后设备会重启。';
-  const MIN_START_HINT = '低于此占空比负载可能起转不了；两线/三线斩波模式同样有效。';
-  const PPR_HINT = '转一圈发出几个测速脉冲：标准四线风扇为 2，部分风扇/水泵为 1。填错只影响显示的 RPM，温控用占空比曲线，不影响安全。两线/三线斩波时 FG 信号可能读数异常，属正常现象。';
+  const PWM_FREQUENCY_HINT = [
+    '四线 / 独立 PWM：第 4 脚控制频率，按 Intel 规范取 25 kHz（25000）。',
+    '两线 / 三线：对供电（EN）斩波调速，取 100–1000 Hz；默认 25 kHz 会被供电电容平滑，基本没有调速效果。',
+    '同一组内所有输出频率必须一致，改动后设备会重启。'
+  ];
+  const MIN_START_HINT = ['低于此占空比负载可能起转不了；两线/三线斩波模式同样有效。'];
+  const PPR_HINT = [
+    '转一圈发出几个测速脉冲：标准四线风扇为 2，部分风扇/水泵为 1。',
+    '填错只影响显示的 RPM；温控用占空比曲线，不影响安全。',
+    '两线/三线斩波时 FG 信号可能读数异常，属正常现象。'
+  ];
   const EN_CHOPPING_MODES = Object.freeze(['two_wire', 'three_wire']);
   const CONTROL_PIN_MODES = Object.freeze(['four_wire', 'independent_pwm']);
   // 负载接线按“引出线数量”选择；选三线时再选第三根线是测速（FG）还是 PWM 控制线。
   const WIRING_LINE_OPTIONS = Object.freeze([
     ['two', '两根线（仅供电）'],
     ['three', '三根线'],
-    ['four', '四根线（PWM + 测速）']
+    ['four', '四根线（PWM + 测速）'],
+    ['special', '特殊接线']
   ]);
   const THIRD_WIRE_OPTIONS = Object.freeze({
     fan: [['tach', '测速（FG）'], ['pwm', 'PWM 控制线']],
     pump: [['pwm', 'PWM 控制线']]
   });
-  const WIRING_HINT = '按负载引出的线数选择：两根线只有供电与地，只能对供电（EN）斩波调速，没有测速；三根线在第 2 脚供电之外还有一根信号线，选三线后再选第三根是测速（FG）还是 PWM 控制线；四根线同时有 FG 测速和第 4 脚 PWM。风扇 A/B 共用同一路风扇电源：任一路为两线或三线时，两者必须归入同一个组（只能同速）。';
-  const THIRD_WIRE_HINT = '第三根线的用途：测速（FG）只回传转速，调速仍靠供电（EN）斩波；PWM 控制线接第 4 脚，用于直接调节负载转速（反相开漏，默认 25 kHz），没有转速反馈。';
+  // 特殊接线：只接 PWM / PWM + 测速 / 两口并用（供电并联，信号只接其中一个口）。
+  const SPECIAL_WIRING_OPTIONS = Object.freeze([
+    ['pwm', '只接 PWM'],
+    ['pwm_tach', 'PWM + 测速'],
+    ['parallel', '两口并用']
+  ]);
+  const PARALLEL_CONTROL_OPTIONS = Object.freeze([
+    ['none_pwm', '无 PWM（供电斩波）'],
+    ['pwm', '有 PWM（第 4 脚）'],
+    ['pwm_tach', '有 PWM + 测速']
+  ]);
+  const WIRING_HINT = [
+    '两根线：只有供电与地，无测速；靠 EN 供电斩波调速。',
+    '三根线：第 2 脚供电 + 第三根信号线；再选第三根是测速（FG）还是 PWM 控制线。',
+    '四根线：第 4 脚 PWM 调速 + FG 测速，支持测速自检。',
+    '特殊接线：只接 PWM / PWM + 测速 / 两口并用（供电并联，信号只接一个口）。',
+    '风扇 A/B 共用同一路风扇电源：任一路为两线/三线时必须同组同速。'
+  ];
+  const THIRD_WIRE_HINT = [
+    '测速（FG）：只回传转速，调速仍靠 EN 供电斩波。',
+    'PWM 控制线：接第 4 脚，直接调节负载转速（反相开漏，默认 25 kHz），没有转速反馈。'
+  ];
+  const SPECIAL_WIRING_HINT = [
+    '只接 PWM：负载只接第 4 脚 PWM 信号（供电由负载自备），没有测速。',
+    'PWM + 测速：第 4 脚 PWM + FG 测速，支持测速自检与转速换算。',
+    '两口并用：一个负载的供电并联到两个口，PWM/测速只接其中一个口；两个口同频率同曲线。'
+  ];
+  const PARALLEL_CONTROL_HINT = [
+    '无 PWM：两个口都对供电（EN）斩波调速，只有风扇 A + 风扇 B 可以并联。',
+    '有 PWM：控制口输出第 4 脚 PWM，另一个口只负责供电（EN 常通），无测速。',
+    '有 PWM + 测速：控制口第 4 脚 PWM + FG 测速，另一个口只负责供电。'
+  ];
+  const PARALLEL_PARTNER_HINT = [
+    '并联接口：同一负载供电并联到两个口，两个口会自动使用相同频率与同一条曲线。',
+    '没有 PWM 的负载只能用风扇 A + 风扇 B；有 PWM 的负载可与水泵并联。'
+  ];
+  const RPM_HINT = [
+    '满速（100% 占空比）时负载的转速，用于把占空比换算成转速显示。',
+    '带测速的三线/四线可点「检测转速」自动读取；没有测速的负载可手填铭牌满速。',
+    '数值只保存在手机本机（按设备 + 接口），不写入设备配置。'
+  ];
+  const DETECT_RPM_HINT = [
+    '检测转速：临时让负载满速运行并读取最高转速，完成后自动恢复。',
+    '三线/四线风扇用固件测速自检（约 10 秒）；水泵通过临时写入 100% 曲线再恢复原曲线来测量。',
+    '运行期间不要离开页面或断开蓝牙；检测到故障时请先处理故障。'
+  ];
   const MODE_NOTES = Object.freeze({
     two_wire: '两线：只有供电与地，没有测速线，也没有第 4 脚控制线。调速只能对供电（EN）斩波，占空比即导通比例，0% 断电、100% 全速。',
     three_wire: '三线·测速：第三根是测速信号（FG），调速靠 EN 供电斩波，可显示 RPM。风扇 A/B 共用同一路风扇电源，任一路为两线/三线时必须归入同一个组（只能同速）。',
     independent_pwm: '三线·PWM：第三根是 PWM 控制线，接第 4 脚（反相开漏，默认 25 kHz）；没有测速。负载供电由第 2 脚常通。',
     four_wire: '四线：第 4 脚 PWM 调速 + FG 测速，频率按 Intel 规范取 25000 Hz。'
   });
+  const SPECIAL_MODE_NOTES = Object.freeze({
+    pwm: '特殊接线·只接 PWM：只用第 4 脚输出 PWM，供电与测速都不经过本板；没有转速反馈。',
+    pwm_tach: '特殊接线·PWM + 测速：第 4 脚 PWM 调速 + FG 测速，可检测转速并按占空比换算显示。',
+    parallel_none_pwm: '特殊接线·两口并用（无 PWM）：两个口对供电（EN）斩波同步调速，只有风扇 A + 风扇 B 可用；无测速。',
+    parallel_pwm: '特殊接线·两口并用（有 PWM）：控制口输出第 4 脚 PWM，另一个口只供电（EN 常通）；无测速。',
+    parallel_pwm_tach: '特殊接线·两口并用（有 PWM + 测速）：控制口 PWM + FG 测速，另一个口只供电；可检测转速。'
+  });
   // 4 线/独立 PWM（第 4 脚控制）与两线/三线（EN 斩波）互相切换时的默认频率；其它切换不动用户输入。
   const CHOPPING_DEFAULT_HZ = 250;
   const FOUR_WIRE_DEFAULT_HZ = 25000;
+  const MAX_RPM = 99999;
   // 固件错误码 -> 可读文案（配置被拒时统一翻译）。
   const FAN_EN_GROUP_ERROR = '风扇 A/B 中有一个使用两线或三线模式，两者共用同一路风扇电源，必须归入同一个组。';
   const DEVICE_ERROR_MESSAGES = Object.freeze({ fan_en_group: FAN_EN_GROUP_ERROR });
-  const FAN_EN_HINT_IDLE = '两线/三线由 EN 供电线斩波调速；风扇 A/B 任一路改成两线或三线后，两者共用同一路风扇电源，必须归入同一个组。';
-  const FAN_EN_HINT_SHARED = '风扇 A/B 当前共用同一路风扇电源（同组、同速），两线/三线斩波调速对两者同时生效。';
-  const FAN_EN_GROUP_HINT = '两线/三线由固件对 EN 供电线斩波调速；同一路风扇电源上的输出只能同速，必须放在同一个组。';
+  const FAN_EN_HINT_IDLE = [
+    '两线/三线由 EN 供电线斩波调速。',
+    '风扇 A/B 任一路改成两线或三线后，两者共用同一路风扇电源，必须归入同一个组（只能同速）。'
+  ];
+  const FAN_EN_HINT_SHARED = [
+    '风扇 A/B 当前共用同一路风扇电源（同组、同速）。',
+    '两线/三线斩波调速对两者同时生效。'
+  ];
+  const FAN_EN_GROUP_HINT = [
+    '两线/三线由固件对 EN 供电线斩波调速。',
+    '同一路风扇电源上的输出只能同速，必须放在同一个组。',
+    '请把风扇 A/B 改成相同频率的两线/三线，或把两者放回同一个组。'
+  ];
   const OTA_LABELS = {
     authorized: '等待上传', receiving: '正在上传', uploading: '正在上传', verifying: '正在校验',
     uploaded: '上传完成', applying: '正在重启', failed: '升级未完成'
@@ -76,6 +147,8 @@
     // 跟手滑动：拖动期间只改 transform，松手后要么补完、要么回弹。
     viewSlide: null, viewSlideToken: 0, copyTimers: new Map(),
     outputSetup: {}, curveGroups: [], logsText: '', logsBusy: false, otaAppLogs: [],
+    // 本机记录：每个接口的满速转速与特殊接线标记（存在 outputSetup 指纹的扩展位，不写入设备配置）。
+    outputRpm: {}, outputSpecial: {}, detectingOutput: null, detectMessage: '',
     // 传输阶段：idle（无传输）/ transfer（正在发送字节，可中止）/ flushing（字节已发完，设备校验并切槽，不可中止）。
     uploadPhase: 'idle', uploadCancelled: false
   };
@@ -699,6 +772,53 @@
     for (const property of VIEW_INLINE_PROPERTIES) panel.style[property] = '';
   }
 
+  // ———— 底部导航激活态跟手 ————
+  // 拖动时按进度在“当前页 → 目标页”之间插值标签背景与文字色；底栏自身不位移。
+  const TAB_ACTIVE_BG = [150, 235, 196];
+  const TAB_ACTIVE_ALPHA = 0.122;
+  const TAB_ACTIVE_TEXT = [141, 233, 191];
+  const TAB_IDLE_TEXT = [162, 178, 188];
+
+  function tabMix(from, to, ratio) {
+    return Math.round(from + (to - from) * ratio);
+  }
+
+  function styleTabProgress(tab, progress) {
+    if (!tab?.style) return;
+    const ratio = Math.max(0, Math.min(1, progress));
+    tab.style.backgroundColor = ratio > 0
+      ? `rgba(${TAB_ACTIVE_BG.join(',')},${(TAB_ACTIVE_ALPHA * ratio).toFixed(4)})` : '';
+    tab.style.color = `rgb(${tabMix(TAB_IDLE_TEXT[0], TAB_ACTIVE_TEXT[0], ratio)},` +
+      `${tabMix(TAB_IDLE_TEXT[1], TAB_ACTIVE_TEXT[1], ratio)},${tabMix(TAB_IDLE_TEXT[2], TAB_ACTIVE_TEXT[2], ratio)})`;
+    tab.style.boxShadow = ratio > 0 ? `inset 0 0 0 1px rgba(150,235,196,${(0.1 * ratio).toFixed(3)})` : '';
+  }
+
+  function setNavDragProgress(progress, fromView, toView) {
+    document.getElementById('tabbar')?.classList?.add('nav-dragging');
+    for (const view of VIEWS) {
+      const tab = document.getElementById(`tab-${view}`);
+      if (!tab?.style) continue;
+      if (view === fromView) styleTabProgress(tab, 1 - progress);
+      else if (view === toView) styleTabProgress(tab, progress);
+      else {
+        tab.style.backgroundColor = '';
+        tab.style.color = '';
+        tab.style.boxShadow = '';
+      }
+    }
+  }
+
+  function clearNavDragStyles() {
+    document.getElementById('tabbar')?.classList?.remove('nav-dragging');
+    for (const view of VIEWS) {
+      const tab = document.getElementById(`tab-${view}`);
+      if (!tab?.style) continue;
+      tab.style.backgroundColor = '';
+      tab.style.color = '';
+      tab.style.boxShadow = '';
+    }
+  }
+
   // 把当前视图留在文档流中，把目标视图绝对定位到完全相同的位置；拖动期间两页同时可见。
   function beginViewSlide(target, direction) {
     const previous = state.view;
@@ -722,13 +842,14 @@
     to.classList.add(VIEW_SLIDING_CLASS);
     surface.classList.add(VIEW_DRAGGING_CLASS);
     // direction > 0 表示下一视图从右侧进入，delta 是其初始横向偏移。
-    return { token: ++state.viewSlideToken, target, from, to, width, delta: direction > 0 ? width : -width, timer: null, done: false };
+    return { token: ++state.viewSlideToken, target, fromView: previous, from, to, width, delta: direction > 0 ? width : -width, timer: null, done: false };
   }
 
   function offsetViewSlide(slide, offset) {
     if (!slide || slide.done) return;
     if (slide.from.style) slide.from.style.transform = `translate3d(${offset}px,0,0)`;
     if (slide.to.style) slide.to.style.transform = `translate3d(${offset + slide.delta}px,0,0)`;
+    setNavDragProgress(Math.min(1, Math.abs(offset) / Math.max(1, slide.width)), slide.fromView, slide.target);
   }
 
   // 同一帧收尾：清 transform/定位、切换 hidden、恢复导航状态。先加“无动画”类，再清理。
@@ -740,6 +861,7 @@
     const surface = document.getElementById('top');
     surface.classList.add(VIEW_SETTLE_CLASS);
     surface.classList.remove(VIEW_DRAGGING_CLASS);
+    clearNavDragStyles();
     clearViewPanelStyles(slide.from);
     clearViewPanelStyles(slide.to);
     for (const panel of [slide.from, slide.to]) panel.classList.remove(VIEW_SLIDING_CLASS);
@@ -751,6 +873,7 @@
   }
 
   function restoreViewStyles() {
+    clearNavDragStyles();
     const surface = document.getElementById('top');
     surface?.classList.remove(VIEW_SETTLE_CLASS, VIEW_DRAGGING_CLASS);
     for (const view of VIEWS) {
@@ -758,6 +881,8 @@
       clearViewPanelStyles(panel);
       panel.classList.remove(VIEW_SLIDING_CLASS);
       panel.hidden = view !== state.view;
+      // 补完动画可能已提前把激活态指向目标页；取消/回退时恢复成真实状态。
+      document.getElementById(`tab-${view}`)?.setAttribute?.('aria-selected', String(view === state.view));
     }
   }
 
@@ -774,6 +899,9 @@
   function commitViewSlide(slide, options = {}) {
     if (!slide || slide.done) return;
     const token = slide.token;
+    // 松手补完时激活态直接朝目标页过渡（页面还在补位时标签已向右滑）。
+    for (const view of VIEWS) document.getElementById(`tab-${view}`)?.setAttribute?.('aria-selected', String(view === slide.target));
+    clearNavDragStyles();
     const easing = `transform ${VIEW_SWITCH_MS}ms cubic-bezier(.22,.61,.36,1)`;
     if (slide.from.style) slide.from.style.transition = easing;
     if (slide.to.style) slide.to.style.transition = easing;
@@ -796,6 +924,8 @@
   function springBackViewSlide(slide) {
     if (!slide || slide.done) return;
     const token = slide.token;
+    // 激活态按 CSS 过渡回当前页（不切换状态）。
+    clearNavDragStyles();
     const easing = `transform ${VIEW_SWITCH_MS}ms cubic-bezier(.22,.61,.36,1)`;
     if (slide.from.style) slide.from.style.transition = easing;
     if (slide.to.style) slide.to.style.transition = easing;
@@ -902,7 +1032,7 @@
 
   function updateConfigAvailability() {
     const ready = !!(state.connected && state.savedConfig && !state.configBusy && !state.authPending &&
-      !state.disconnecting && !thermal?.hasTemporaryControl());
+      !state.disconnecting && !state.detectingOutput && !thermal?.hasTemporaryControl());
     const outputCount = configuredOutputs().length;
     const hasOutputs = outputCount > 0;
     document.getElementById('save-config-button').disabled = !ready;
@@ -917,6 +1047,7 @@
     document.getElementById('config-hint').hidden = !hasOutputs;
     // 共用 FAN_EN 的分组约束提示随草稿（接线模式 + 当前分组）实时更新。
     updateFanEnHint();
+    syncDetectControls?.();
     thermal?.render();
   }
 
@@ -1065,6 +1196,9 @@
       state.lastFirmwareVersion = null;
       state.savedConfig = null;
       state.outputSetup = {};
+      state.outputRpm = {};
+      state.outputSpecial = {};
+      state.detectMessage = '';
       applyDraft(defaultConfig());
       document.getElementById('connected-device').hidden = true;
       document.getElementById('device-list').hidden = false;
@@ -1133,10 +1267,16 @@
     for (const { id } of OUTPUTS) {
       const row = status?.outputs?.[id] || {};
       const port = id.replace('_', '-');
-      const rpm = document.getElementById(`${port}-rpm`);
-      const available = Number.isFinite(row.rpm);
-      rpm.textContent = available ? String(row.rpm) : '—';
-      document.getElementById(`${port}-duty`).textContent = Number.isFinite(row.dutyPercent) ? `${row.dutyPercent}%` : '—';
+      const rpmNode = document.getElementById(`${port}-rpm`);
+      const liveRpm = Number.isFinite(row.rpm) ? row.rpm : null;
+      const duty = Number.isFinite(row.dutyPercent) ? row.dutyPercent : null;
+      // 没有实测转速但记录了满速转速时，设备页显示按占空比换算的预计转速（带 ≈ 前缀）。
+      const maxRpm = outputRecordRpm(id);
+      const estimated = liveRpm === null && maxRpm && duty !== null ? Math.round(maxRpm * duty / 100) : null;
+      rpmNode.textContent = liveRpm !== null ? String(liveRpm)
+        : estimated !== null ? `≈${estimated}` : '—';
+      document.getElementById(`${port}-duty`).textContent = duty === null ? '—'
+        : estimated !== null ? `${duty}% · 占空比换算` : `${duty}%`;
     }
   }
 
@@ -1351,14 +1491,73 @@
     return JSON.stringify([output.mode, output.frequencyHz, Math.fround(output.minStartPercent), output.ppr]);
   }
 
+  // 手机本机接口记录 = 基础接线指纹 + 满速转速 + 特殊接线标记；不写入设备配置。
+  // 前 4 项仍是基础指纹，旧版本只写 4 项也兼容。
+  function setupFingerprint(output, rpm = null, special = null) {
+    const base = [output.mode, output.frequencyHz, Math.fround(output.minStartPercent), output.ppr];
+    const hasRpm = Number.isFinite(rpm) && rpm > 0;
+    // 没有额外记录时仍写旧的 4 项指纹，兼容旧页面/旧记录。
+    if (!hasRpm && !special) return JSON.stringify(base);
+    return JSON.stringify([...base, hasRpm ? rpm : null, special || null]);
+  }
+
+  function parseSetupRecord(value) {
+    if (typeof value !== 'string' || !value) return null;
+    try {
+      const array = JSON.parse(value);
+      if (!Array.isArray(array) || array.length < 4) return null;
+      return {
+        signature: JSON.stringify(array.slice(0, 4)),
+        rpm: Number.isFinite(array[4]) && array[4] > 0 ? array[4] : null,
+        special: array[5] && typeof array[5] === 'object' ? array[5] : null
+      };
+    } catch (_) { return null; }
+  }
+
+  function setupMatches(value, output) {
+    const record = parseSetupRecord(value);
+    return record ? record.signature === outputSignature(output) : value === outputSignature(output);
+  }
+
+  // 从手机本机记录恢复满速转速与特殊接线标记；只有指纹仍与设备当前配置一致才采用，避免显示过期记录。
+  function restoreOutputSetupRecords(outputs = state.savedConfig?.outputs || []) {
+    state.outputRpm = {};
+    state.outputSpecial = {};
+    for (const output of outputs) {
+      const record = parseSetupRecord(state.outputSetup[output.id]);
+      if (!record || record.signature !== outputSignature(output)) continue;
+      if (record.rpm !== null) state.outputRpm[output.id] = record.rpm;
+      if (record.special) state.outputSpecial[output.id] = record.special;
+    }
+  }
+
+  function outputRecordRpm(id) {
+    return Number.isFinite(state.outputRpm[id]) ? state.outputRpm[id] : null;
+  }
+
+  function outputRecordSpecial(id) {
+    return state.outputSpecial[id] || null;
+  }
+
+  // 组内用于占空比↔转速换算的满速值：优先测速输入口，其次组内任一已记录接口。
+  function groupMaxRpm(group) {
+    if (!group) return null;
+    const preferred = group.tachOutput ? outputRecordRpm(group.tachOutput) : null;
+    if (preferred) return preferred;
+    for (const id of group.outputs || []) {
+      const rpm = outputRecordRpm(id);
+      if (rpm) return rpm;
+    }
+    return null;
+  }
+
   function configuredOutputs() {
     if (!state.savedConfig) return [];
     return OUTPUTS.filter(defaultOutput => {
       const output = state.savedConfig.outputs.find(item => item.id === defaultOutput.id);
       if (!output) return false;
-      const signature = outputSignature(output);
       // 旧版本没有确认标记，保留已经改动过的接线参数。
-      return state.outputSetup[output.id] === signature || signature !== outputSignature(defaultOutput);
+      return setupMatches(state.outputSetup[output.id], output) || outputSignature(output) !== outputSignature(defaultOutput);
     });
   }
 
@@ -1448,6 +1647,81 @@
     return 'three_wire';
   }
 
+  // ———— 特殊接线（只接 PWM / PWM+测速 / 两口并用）与满速转速记录 ————
+  function outputLabel(id) {
+    return OUTPUTS.find(item => item.id === id)?.label || id;
+  }
+
+  function cloneSpecial(special) {
+    if (!special || typeof special !== 'object') return null;
+    return { ...special, pair: Array.isArray(special.pair) ? [...special.pair] : special.pair };
+  }
+
+  function isSpecialSetup(special) {
+    return !!special && ['pwm', 'pwm_tach', 'parallel'].includes(special.kind);
+  }
+
+  // 特殊接线 → 固件 mode：只接PWM = 独立PWM；PWM+测速 = 四线；两口并用按负载控制方式。
+  function modeForSpecial(special) {
+    if (!isSpecialSetup(special)) return null;
+    if (special.kind === 'pwm') return 'independent_pwm';
+    if (special.kind === 'pwm_tach') return 'four_wire';
+    if (special.control === 'none_pwm') return 'two_wire';
+    if (special.control === 'pwm_tach') return 'four_wire';
+    return 'independent_pwm';
+  }
+
+  // 两口并用时只有“控制/测速口”是信号口；供电口固定独立 PWM（EN 常通、第 4 脚空闲）。
+  function modeForSpecialPort(special, outputId) {
+    if (!isSpecialSetup(special)) return null;
+    if (special.kind !== 'parallel') return modeForSpecial(special);
+    if (special.control === 'none_pwm') return 'two_wire';
+    return special.signal === outputId ? modeForSpecial(special) : 'independent_pwm';
+  }
+
+  function specialNoteText(special) {
+    if (!isSpecialSetup(special)) return '';
+    if (special.kind !== 'parallel') return SPECIAL_MODE_NOTES[special.kind] || '';
+    return SPECIAL_MODE_NOTES[`parallel_${special.control}`] || '';
+  }
+
+  function specialTachCapable(special, mode) {
+    if (isSpecialSetup(special)) {
+      if (special.kind === 'pwm_tach') return true;
+      if (special.kind === 'parallel') return special.control === 'pwm_tach';
+      return false;
+    }
+    return mode === 'three_wire' || mode === 'four_wire';
+  }
+
+  function pairOther(pair, outputId) {
+    if (!Array.isArray(pair)) return null;
+    return pair.find(id => id !== outputId) || null;
+  }
+
+  function parallelPartnerChoices(outputId, control) {
+    // 无 PWM 的负载只有风扇 A + 风扇 B 可以并联；有 PWM 的负载可与水泵并联。
+    if (control === 'none_pwm') {
+      if (!['fan_a', 'fan_b'].includes(outputId)) return [];
+      return OUTPUTS.filter(item => item.id !== outputId && ['fan_a', 'fan_b'].includes(item.id));
+    }
+    return OUTPUTS.filter(item => item.id !== outputId);
+  }
+
+  function makeSpecialDraft(outputId, kind, previous = null) {
+    if (kind !== 'parallel') return { kind };
+    const control = previous?.kind === 'parallel' && previous.control ? previous.control : 'pwm';
+    const partner = parallelPartnerChoices(outputId, control)[0]?.id || null;
+    return {
+      kind: 'parallel',
+      control,
+      pair: partner ? [outputId, partner] : [outputId],
+      signal: control === 'none_pwm' ? null : outputId
+    };
+  }
+
+  let syncDetectControls = null;
+
   // 共用 FAN_EN：任一风扇为两线/三线时，风扇 A/B 必须同组，否则设备按 fan_en_group 拒绝配置。
   function fanEnGroupStatus() {
     const shared = (state.config?.outputs || []).filter(output =>
@@ -1488,60 +1762,245 @@
     const port = OUTPUTS.find(item => item.id === state.outputId);
     const output = state.config.outputs.find(item => item.id === state.outputId);
     document.getElementById('outputs-title').textContent = port ? `${port.label} 设置` : '输出设置';
-    if (!port || !output) { root.replaceChildren(); return; }
+    if (!port || !output) { root.replaceChildren(); syncDetectControls = null; return; }
     const card = document.createElement('article'); card.className = 'output-card';
     card.setAttribute('aria-labelledby', 'outputs-title');
     const grid = document.createElement('div'); grid.className = 'form-grid';
     const note = document.createElement('p');
     note.className = 'panel-copy thermal-mode-note';
+    const conversion = document.createElement('p');
+    conversion.className = 'panel-copy rpm-conversion';
+
+    // 特殊接线草稿来自手机本机记录；改动先落内存，点“保存输出设置”时才写设备与本机记录。
+    let special = isSpecialSetup(outputRecordSpecial(port.id)) ? cloneSpecial(outputRecordSpecial(port.id)) : null;
+    if (special?.kind === 'parallel') {
+      if (!Array.isArray(special.pair)) special.pair = [port.id];
+      if (!special.signal && special.control !== 'none_pwm') special.signal = port.id;
+    }
+
     const frequency = numberField('PWM 频率', output.frequencyHz, 1, 40000, value => { output.frequencyHz = value; }, PWM_FREQUENCY_HINT);
     const start = numberField('最小启动占空比（%）', output.minStartPercent, 0, 100, value => { output.minStartPercent = value; }, MIN_START_HINT);
     const ppr = numberField('测速 PPR（每转脉冲数）', output.ppr, 1, 16, value => { output.ppr = value; }, PPR_HINT);
-    // 三线时右侧再出现“第三条线功能”：测速（FG）或 PWM 控制线。
+
+    // 满速转速 + 检测按钮：所有接线都可手填；只有带测速的接线能自动检测。
+    const rpmWrapper = document.createElement('div');
+    rpmWrapper.className = 'form-field number-field rpm-field';
+    const rpmInput = document.createElement('input');
+    rpmInput.type = 'number'; rpmInput.min = 0; rpmInput.max = MAX_RPM; rpmInput.step = 1;
+    rpmInput.inputMode = 'numeric'; rpmInput.placeholder = '例如 1500';
+    rpmInput.value = outputRecordRpm(port.id) ?? '';
+    rpmInput.setAttribute('aria-label', '满速转速（RPM）');
+    const rpmHead = document.createElement('span');
+    rpmHead.className = 'field-head rpm-head';
+    const rpmLabel = document.createElement('span');
+    rpmLabel.className = 'field-label';
+    rpmLabel.textContent = '满速转速（RPM）';
+    const detectButton = document.createElement('button');
+    detectButton.type = 'button';
+    detectButton.className = 'button button-secondary button-small detect-rpm';
+    detectButton.textContent = '检测转速';
+    const rpmHintButton = document.createElement('button');
+    rpmHintButton.type = 'button';
+    rpmHintButton.className = 'hint-button';
+    rpmHintButton.textContent = '?';
+    rpmHintButton.setAttribute('aria-label', '满速转速说明');
+    rpmHead.append(rpmLabel, detectButton, rpmHintButton);
+    rpmWrapper.append(rpmInput, rpmHead);
+    enhanceInfoButton(rpmHintButton, rpmWrapper, () => RPM_HINT);
+    const detectHint = document.createElement('p');
+    detectHint.className = 'muted detect-status';
+    detectHint.hidden = true;
+    rpmWrapper.append(detectHint);
+    rpmInput.addEventListener('input', () => {
+      const value = rpmInput.valueAsNumber;
+      state.outputRpm[port.id] = Number.isFinite(value) && value > 0 ? Math.min(MAX_RPM, Math.round(value)) : null;
+      syncConversion();
+    });
+
     let thirdChoice = thirdWireChoice(output.mode);
     let thirdSelect = null;
     const third = selectField('第三条线功能', thirdChoice, port.id === 'pump' ? THIRD_WIRE_OPTIONS.pump : THIRD_WIRE_OPTIONS.fan,
       value => {
         thirdChoice = value;
-        if (wiringLineChoice(output.mode) !== 'three') return;
+        if (lineValue() !== 'three') return;
         const previous = output.mode;
         const nextMode = modeForWiring('three', value, port.id);
         const adjusted = applyModeFrequencyDefault(output, previous, nextMode, frequency);
         output.mode = nextMode;
-        syncThirdField();
-        renderModeFields();
+        syncWiringFields();
         updateFanEnHint();
         if (adjusted) showToast(`已按接线模式把 PWM 频率调整为 ${adjusted} Hz。`);
       }, THIRD_WIRE_HINT);
     thirdSelect = third.children[0];
-    const renderModeFields = () => {
-      const modeNote = MODE_NOTES[output.mode] || '';
-      note.textContent = modeNote;
-      note.hidden = !modeNote;
-    };
-    // 只有“三根线”才显示第三根线的用途；切回两线/四线时隐藏并保留当前选择。
-    const syncThirdField = () => {
-      third.hidden = wiringLineChoice(output.mode) !== 'three';
-      if (third.hidden) return;
-      thirdChoice = thirdWireChoice(output.mode);
-      if (thirdSelect) thirdSelect.value = thirdChoice;
-      window.thermoSelects?.sync?.();
-    };
-    const line = selectField('负载接线', wiringLineChoice(output.mode), WIRING_LINE_OPTIONS, value => {
+
+    // “负载接线”的当前值：特殊接线草稿存在时显示“特殊接线”。
+    const lineValue = () => (special ? 'special' : wiringLineChoice(output.mode));
+    const specialField = selectField('特殊接线方式', special?.kind || 'pwm', SPECIAL_WIRING_OPTIONS, value => {
       const previous = output.mode;
-      const nextMode = modeForWiring(value, thirdChoice, port.id);
-      const adjusted = applyModeFrequencyDefault(output, previous, nextMode, frequency);
-      output.mode = nextMode;
-      syncThirdField();
-      renderModeFields();
+      special = makeSpecialDraft(port.id, value, special);
+      state.outputSpecial[port.id] = cloneSpecial(special);
+      const adjusted = applyModeFrequencyDefault(output, previous, modeForSpecialPort(special, port.id), frequency);
+      output.mode = modeForSpecialPort(special, port.id);
+      syncWiringFields();
       updateFanEnHint();
       if (adjusted) showToast(`已按接线模式把 PWM 频率调整为 ${adjusted} Hz。`);
+    }, SPECIAL_WIRING_HINT);
+    const specialSelect = specialField.children[0];
+
+    const controlOptions = port.id === 'pump'
+      ? PARALLEL_CONTROL_OPTIONS.filter(([key]) => key !== 'none_pwm')
+      : PARALLEL_CONTROL_OPTIONS;
+    const controlField = selectField('负载控制方式', special?.control || 'pwm', controlOptions, value => {
+      if (special?.kind !== 'parallel') return;
+      const previous = output.mode;
+      special.control = value;
+      special.signal = value === 'none_pwm' ? null : port.id;
+      const partners = parallelPartnerChoices(port.id, value);
+      if (!partners.some(item => item.id === pairOther(special.pair, port.id)) && partners[0]) {
+        special.pair = [port.id, partners[0].id];
+      }
+      const adjusted = applyModeFrequencyDefault(output, previous, modeForSpecialPort(special, port.id), frequency);
+      output.mode = modeForSpecialPort(special, port.id);
+      state.outputSpecial[port.id] = cloneSpecial(special);
+      syncWiringFields();
+      updateFanEnHint();
+      if (adjusted) showToast(`已按接线模式把 PWM 频率调整为 ${adjusted} Hz。`);
+    }, PARALLEL_CONTROL_HINT);
+    const controlSelect = controlField.children[0];
+
+    const partnerField = selectField('并联接口', '', [['', '请选择']], value => {
+      if (special?.kind !== 'parallel' || !value) return;
+      special.pair = [port.id, value];
+      state.outputSpecial[port.id] = cloneSpecial(special);
+      syncWiringFields();
+      updateFanEnHint();
+    }, PARALLEL_PARTNER_HINT);
+    const partnerSelect = partnerField.children[0];
+
+    const line = selectField('负载接线', lineValue(), WIRING_LINE_OPTIONS, value => {
+      const previous = output.mode;
+      if (value === 'special') {
+        special = makeSpecialDraft(port.id, 'pwm');
+        state.outputSpecial[port.id] = cloneSpecial(special);
+        const adjusted = applyModeFrequencyDefault(output, previous, modeForSpecialPort(special, port.id), frequency);
+        output.mode = modeForSpecialPort(special, port.id);
+        if (adjusted) showToast(`已按接线模式把 PWM 频率调整为 ${adjusted} Hz。`);
+      } else {
+        special = null;
+        state.outputSpecial[port.id] = null;
+        const nextMode = modeForWiring(value, thirdChoice, port.id);
+        const adjusted = applyModeFrequencyDefault(output, previous, nextMode, frequency);
+        output.mode = nextMode;
+        if (adjusted) showToast(`已按接线模式把 PWM 频率调整为 ${adjusted} Hz。`);
+      }
+      syncWiringFields();
+      updateFanEnHint();
     }, WIRING_HINT);
-    syncThirdField();
-    renderModeFields();
-    grid.append(line, third, frequency, start, ppr);
-    card.append(grid, note);
+    const lineSelect = line.children[0];
+
+    const isSupplyPort = () => special?.kind === 'parallel' && !!special.signal && special.signal !== port.id;
+    const fieldControl = field => field?.children?.[0] || null;
+    const setFieldDisabled = (field, disabled) => {
+      const control = fieldControl(field);
+      if (control) control.disabled = disabled;
+    };
+
+    function rebuildPartnerOptions() {
+      const partners = parallelPartnerChoices(port.id, special.control);
+      const current = pairOther(special.pair, port.id);
+      if (!partners.some(item => item.id === current) && partners[0]) special.pair = [port.id, partners[0].id];
+      partnerSelect.replaceChildren(...partners.map(item => {
+        const option = document.createElement('option');
+        option.value = item.id;
+        option.textContent = `${outputLabel(port.id)} + ${item.label}`;
+        return option;
+      }));
+      const selected = pairOther(special.pair, port.id);
+      if (partners.some(item => item.id === selected)) partnerSelect.value = selected;
+      partnerField.hidden = partners.length === 0;
+    }
+
+    function syncConversion() {
+      const maxRpm = outputRecordRpm(port.id);
+      conversion.textContent = maxRpm
+        ? `占空比换算：满速 ${maxRpm} RPM · 25% ≈ ${Math.round(maxRpm * 0.25)} RPM · 50% ≈ ${Math.round(maxRpm * 0.5)} RPM · 100% = ${maxRpm} RPM。`
+        : '满速转速未记录：带测速的接线可点「检测转速」自动读取，也可手填铭牌满速，之后按占空比换算显示。';
+      conversion.hidden = false;
+    }
+
+    function detectAllowed() {
+      if (!state.connected || !state.savedConfig) return false;
+      if (state.configBusy || state.authPending || state.wifiBusy || state.disconnecting || state.detectingOutput) return false;
+      if (thermal?.hasTemporaryControl()) return false;
+      if (isSupplyPort()) return false;
+      return specialTachCapable(special, output.mode);
+    }
+
+    function syncDetect() {
+      const allowed = detectAllowed();
+      detectButton.disabled = !allowed;
+      const status = state.detectMessage;
+      const reason = !state.connected ? '连接设备后可检测转速。'
+        : !state.savedConfig ? '读取设备配置后可检测转速。'
+          : state.detectingOutput ? '正在检测转速，请保持连接…'
+            : isSupplyPort() ? '这是两口并用的供电口，没有测速信号；控制/测速口是 ' + outputLabel(special.signal) + '。'
+              : !specialTachCapable(special, output.mode)
+                ? '当前接线没有测速信号，无法自动检测；可手填铭牌满速。' : '';
+      const text = state.detectingOutput && status ? status : reason;
+      detectHint.textContent = text;
+      detectHint.hidden = !text;
+    }
+
+    function syncWiringFields() {
+      const supplyPort = isSupplyPort();
+      const currentLine = lineValue();
+      lineSelect.value = currentLine;
+      setFieldDisabled(line, supplyPort);
+      third.hidden = currentLine !== 'three';
+      thirdChoice = thirdWireChoice(output.mode);
+      thirdSelect.value = thirdChoice;
+      setFieldDisabled(third, supplyPort);
+      specialField.hidden = currentLine !== 'special';
+      specialSelect.value = special?.kind || 'pwm';
+      setFieldDisabled(specialField, supplyPort);
+      const parallel = currentLine === 'special' && special?.kind === 'parallel';
+      controlField.hidden = !parallel;
+      partnerField.hidden = !parallel;
+      if (parallel) {
+        controlSelect.value = special.control;
+        setFieldDisabled(controlField, supplyPort);
+        rebuildPartnerOptions();
+        setFieldDisabled(partnerField, supplyPort);
+      }
+      // 两口并用的频率必须两个口一致：保存时会把另一个口同步为这里的值。
+      setFieldDisabled(frequency, supplyPort);
+      const noteText = special ? specialNoteText(special) : (MODE_NOTES[output.mode] || '');
+      const supplyText = supplyPort
+        ? ` 供电并联口由 ${outputLabel(special.signal)} 的设置控制，请到该接口修改两口并用配置。` : '';
+      note.textContent = `${noteText}${supplyText}`;
+      note.hidden = !note.textContent;
+      syncConversion();
+      syncDetect();
+      window.thermoSelects?.sync?.();
+    }
+
+    detectButton.addEventListener('click', () => {
+      void detectOutputRpm(port.id, {
+        tachCapable: () => specialTachCapable(special, output.mode),
+        onFilled: value => {
+          rpmInput.value = String(value);
+          state.outputRpm[port.id] = value;
+          syncConversion();
+        }
+      });
+    });
+
+    grid.append(line, third, specialField, controlField, partnerField, frequency, start, ppr, rpmWrapper);
+    card.append(grid, note, conversion);
     root.replaceChildren(card);
+    syncWiringFields();
+    updateFanEnHint();
+    syncDetectControls = () => { if (root.children.length) syncDetect(); };
   }
 
   function renderGroups() {
@@ -1572,7 +2031,7 @@
       card.append(checks);
       const tach = selectField('测速输入', group.tachOutput || '', [['','不使用测速'], ...group.outputs.map(id => [id, OUTPUTS.find(item => item.id === id)?.label || id])], value => { group.tachOutput = value || null; });
       card.append(tach);
-      card.append(window.thermoCurveEditor.create(group, { ...NTC, maxPoints: MAX_CURVE_POINTS }));
+      card.append(window.thermoCurveEditor.create(group, { ...NTC, maxPoints: MAX_CURVE_POINTS, rpmMax: groupMaxRpm(group) }));
       return card;
     }));
     updateConfigAvailability();
@@ -1655,6 +2114,26 @@
     }
   }
 
+  // 说明文本可以是单段字符串，也可以是逐行数组；数组每项渲染成一行（• 开头），长说明不再挤成一段。
+  function infoHintLines(text) {
+    const source = Array.isArray(text) ? text : String(text ?? '').split('\n');
+    return source.map(line => String(line ?? '').trim()).filter(line => line.length > 0);
+  }
+
+  function renderInfoBubbleLines(bubble, lines) {
+    const joined = lines.join('\n');
+    bubble.textContent = joined;
+    if (typeof bubble.replaceChildren !== 'function' || typeof document.createElement !== 'function') return;
+    try {
+      bubble.replaceChildren(...lines.map(line => {
+        const node = document.createElement('span');
+        node.className = 'hint-line';
+        node.textContent = line;
+        return node;
+      }));
+    } catch (_) { /* 不支持子节点时保持纯文本。 */ }
+  }
+
   function openInfoBubble(entry) {
     for (const other of infoBubbles) {
       if (other === entry) continue;
@@ -1663,7 +2142,7 @@
       if (other.host?.isConnected === false) infoBubbles.delete(other);
     }
     entry.open = true;
-    entry.bubble.textContent = entry.text();
+    renderInfoBubbleLines(entry.bubble, infoHintLines(entry.text()));
     entry.bubble.hidden = false;
     entry.button.setAttribute('aria-expanded', 'true');
     ensureInfoDismissers();
@@ -1962,6 +2441,11 @@
 
   function collectConfig(section, outputId) {
     const config = { ...state.savedConfig };
+    // 深拷贝 outputs/groups，后续并联重排不能改到 state.savedConfig 里的对象。
+    config.outputs = (config.outputs || []).map(output => ({ ...output }));
+    config.groups = (config.groups || []).map(group => ({
+      ...group, outputs: [...group.outputs], curve: group.curve.map(point => [...point])
+    }));
     let regrouped = false;
     if (section === 'ntc') {
       config.overTempC = document.getElementById('over-temp').valueAsNumber;
@@ -1970,12 +2454,55 @@
       const draft = state.config.outputs.find(output => output.id === outputId);
       if (!draft) throw new Error('请先选择要设置的输出接口。');
       config.outputs = config.outputs.map(output => output.id === outputId ? draft : output);
-      const group = config.groups.find(item => item.outputs.includes(outputId));
-      if (group.outputs.some(id => id !== outputId && config.outputs.find(output => output.id === id).frequencyHz !== draft.frequencyHz)) {
-        const id = nextGroupId(config.groups, `${outputId}_group`);
-        config.groups = config.groups.map(item => item === group ? groupWithOutputs(group, group.outputs.filter(id => id !== outputId)) : item);
-        config.groups.push({ ...groupWithOutputs(group, [outputId]), id });
-        regrouped = true;
+      const special = cloneSpecial(state.outputSpecial[outputId]);
+      if (special?.kind === 'parallel') {
+        // 两口并用：一个负载供电并联到两个口；另一个口同步成供电口并合入同一组。
+        const partnerId = pairOther(special.pair, outputId);
+        if (!partnerId) throw new Error('两口并用还缺少并联接口，请选择另一个接口。');
+        const partner = config.outputs.find(output => output.id === partnerId);
+        if (!partner) throw new Error('并联接口无效。');
+        if (special.control === 'none_pwm' && !['fan_a', 'fan_b'].includes(outputId)) {
+          throw new Error('没有 PWM 的负载只能把风扇 A + 风扇 B 并联；有 PWM 的负载才能与水泵并联。');
+        }
+        if (!parallelPartnerChoices(outputId, special.control).some(item => item.id === partnerId)) {
+          throw new Error('该并联组合不可用，请重新选择并联接口。');
+        }
+        const signalId = special.control === 'none_pwm' ? null
+          : (special.signal === partnerId || special.signal === outputId ? special.signal : outputId);
+        const nextSpecial = { ...special, signal: signalId, pair: [outputId, partnerId] };
+        config.outputs = config.outputs.map(output => {
+          if (output.id !== outputId && output.id !== partnerId) return output;
+          return { ...output, mode: modeForSpecialPort(nextSpecial, output.id), frequencyHz: draft.frequencyHz };
+        });
+        const mainGroup = config.groups.find(group => group.outputs.includes(outputId));
+        const partnerGroup = config.groups.find(group => group.outputs.includes(partnerId));
+        const pairOnly = mainGroup === partnerGroup && mainGroup &&
+          mainGroup.outputs.every(id => id === outputId || id === partnerId);
+        if (!pairOnly) {
+          const curve = (mainGroup || partnerGroup || { curve: [[25, 0], [35, 30], [60, 100]] })
+            .curve.map(point => [...point]);
+          config.groups = config.groups
+            .map(group => groupWithOutputs(group, group.outputs.filter(id => id !== outputId && id !== partnerId)))
+            .filter(group => group.outputs.length > 0);
+          config.groups.push({
+            id: nextGroupId(config.groups, `${outputId}_group`),
+            outputs: [outputId, partnerId],
+            // 有测速时用控制/测速口作为组测速输入；供电口没有 FG。
+            tachOutput: nextSpecial.control === 'pwm_tach' ? signalId : null,
+            curve
+          });
+          regrouped = true;
+        } else if (mainGroup.tachOutput !== (nextSpecial.control === 'pwm_tach' ? signalId : mainGroup.tachOutput)) {
+          mainGroup.tachOutput = nextSpecial.control === 'pwm_tach' ? signalId : null;
+        }
+      } else {
+        const group = config.groups.find(item => item.outputs.includes(outputId));
+        if (group.outputs.some(id => id !== outputId && config.outputs.find(output => output.id === id).frequencyHz !== draft.frequencyHz)) {
+          const id = nextGroupId(config.groups, `${outputId}_group`);
+          config.groups = config.groups.map(item => item === group ? groupWithOutputs(group, group.outputs.filter(id => id !== outputId)) : item);
+          config.groups.push({ ...groupWithOutputs(group, [outputId]), id });
+          regrouped = true;
+        }
       }
     } else if (section === 'curves') {
       config.groups = collectCurveGroups();
@@ -2061,21 +2588,23 @@
     }
   }
 
-  async function confirmOutputSettings(active, output) {
-    const expected = outputSignature(output);
+  async function confirmOutputSettings(active, outputs) {
+    const expected = (Array.isArray(outputs) ? outputs : [outputs]).filter(Boolean);
     for (let attempt = 0; attempt < 3 && active(); attempt++) {
       if (attempt) await new Promise(resolve => setTimeout(resolve, 150));
       if (!active()) return;
       const applied = await nativeRequest('readConfig');
       if (!active()) return;
-      const actual = applied?.outputs?.find(item => item.id === output.id);
-      if (actual && outputSignature(actual) === expected) return;
+      if (expected.every(output => {
+        const actual = applied?.outputs?.find(item => item.id === output.id);
+        return actual && outputSignature(actual) === outputSignature(output);
+      })) return;
     }
     if (active()) throw new Error('设备尚未确认接口设置，请重新读取配置后重试。');
   }
 
   function saveConfig(section) {
-    if (thermal?.hasTemporaryControl()) return;
+    if (thermal?.hasTemporaryControl() || state.detectingOutput) return;
     clearError();
     const outputId = state.outputId;
     return updateConfig(async active => {
@@ -2083,21 +2612,45 @@
       const { config, regrouped } = collectConfig(section, outputId);
       const frequencyChanged = section === 'outputs' && config.outputs.some((output, index) =>
         output.frequencyHz !== state.savedConfig.outputs[index].frequencyHz);
+      const special = cloneSpecial(state.outputSpecial[outputId]);
+      const partnerId = section === 'outputs' && special?.kind === 'parallel' ? pairOther(special.pair, outputId) : null;
+      const partnerOutput = partnerId ? config.outputs.find(item => item.id === partnerId) : null;
+      const output = section === 'outputs' ? config.outputs.find(item => item.id === outputId) : null;
+      const wasPartnerConfigured = partnerId ? configuredOutputs().some(item => item.id === partnerId) : null;
       await nativeRequest('saveConfig', { config });
       if (!active()) return;
       let setupRecordSaved = true;
       if (section === 'outputs') {
-        const output = config.outputs.find(item => item.id === outputId);
-        const setup = { ...state.outputSetup, [outputId]: outputSignature(output) };
+        const setup = { ...state.outputSetup };
+        // 主接口记录：基础指纹 + 满速转速 + 特殊接线标记；两口并用时同时更新供电口记录。
+        setup[outputId] = setupFingerprint(output, state.outputRpm[outputId], special);
+        if (partnerOutput) {
+          const partnerSpecial = { ...special, pair: [outputId, partnerId] };
+          setup[partnerId] = setupFingerprint(partnerOutput, state.outputRpm[partnerId], partnerSpecial);
+        }
+        // 取消/换掉两口并用时，清掉旧并联口残留的“并联供电口”记录，避免下次打开还显示旧配对。
+        const previousSpecial = parseSetupRecord(state.outputSetup[outputId])?.special;
+        if (previousSpecial?.kind === 'parallel') {
+          const oldPartner = pairOther(previousSpecial.pair, outputId);
+          if (oldPartner && oldPartner !== partnerId) {
+            const oldOutput = config.outputs.find(item => item.id === oldPartner);
+            if (oldOutput) setup[oldPartner] = setupFingerprint(oldOutput, state.outputRpm[oldPartner], null);
+          }
+        }
         // 修改频率后固件会自动重启。提前记录已获 GATT 回执的设置，重连后仍需匹配实际配置。
         const setupStored = nativeRequest('saveOutputSetup', { deviceId: state.connected.id, outputs: setup })
           .then(() => true, () => false);
-        await confirmOutputSettings(active, output);
+        await confirmOutputSettings(active, [output, partnerOutput]);
         if (!active()) return;
         const wasConfigured = configuredOutputs().some(item => item.id === outputId);
         state.savedConfig = config;
         state.outputSetup = setup;
-        if (regrouped || !wasConfigured) resetCurveEditor();
+        restoreOutputSetupRecords(config.outputs);
+        if (partnerOutput) {
+          state.config.outputs = state.config.outputs.map(item =>
+            item.id === partnerId ? { ...partnerOutput } : item);
+        }
+        if (regrouped || !wasConfigured || (partnerId && !wasPartnerConfigured)) resetCurveEditor();
         setupRecordSaved = await setupStored;
         if (!active()) return;
       } else {
@@ -2105,7 +2658,7 @@
         if (section === 'curves') resetCurveEditor();
       }
       const messages = [section === 'outputs' ? '设备已确认接口设置。' : '设备已接受配置，正在保存。'];
-      if (regrouped) messages.push('该接口已按频率单独分组。');
+      if (regrouped) messages.push(partnerId ? '两个并联接口已并入同一组。' : '该接口已按频率单独分组。');
       if (frequencyChanged) messages.push('设备会重启以应用新频率。');
       const message = messages.join('');
       showToast(setupRecordSaved ? message : `${message} 手机未能保存接口确认记录。`);
@@ -2124,7 +2677,9 @@
       if (!active()) return;
       state.outputSetup = setup?.outputs || state.outputSetup;
       state.savedConfig = config;
+      restoreOutputSetupRecords(config.outputs);
       applyDraft(config);
+      if (state.status) renderStatus(state.status);
       if (manual) showToast('已读取设备配置');
     }, manual);
   }
@@ -2132,6 +2687,133 @@
   function applyDraft(config) {
     state.config = { ...config, outputs: config.outputs.map(output => ({ ...output })) };
     renderConfig();
+  }
+
+  // 记录用的特殊接线标记：只有与给定接口当前 mode 一致时才写入本机指纹，避免过期草稿污染记录。
+  function recordSpecialFor(output) {
+    const special = state.outputSpecial[output.id] || null;
+    if (!isSpecialSetup(special)) return null;
+    return modeForSpecialPort(special, output.id) === output.mode ? cloneSpecial(special) : null;
+  }
+
+  async function persistDetectedRpm(outputId, value) {
+    const savedOutput = state.savedConfig?.outputs.find(item => item.id === outputId);
+    if (!savedOutput || !state.connected || state.configBusy) return false;
+    const setup = {
+      ...state.outputSetup,
+      [outputId]: setupFingerprint(savedOutput, value, recordSpecialFor(savedOutput))
+    };
+    try {
+      await nativeRequest('saveOutputSetup', { deviceId: state.connected.id, outputs: setup });
+      state.outputSetup = setup;
+      restoreOutputSetupRecords(state.savedConfig.outputs);
+      return true;
+    } catch (_) { return false; }
+  }
+
+  // ———— 检测转速：带测速的风扇走固件自检；水泵（或无法自检的口）临时写 100% 曲线再恢复原曲线 ————
+  async function detectFanRpm(outputId) {
+    state.detectMessage = '正在满速自检，约 10 秒…';
+    syncDetectControls?.();
+    await nativeRequest('setTemporaryFan', { mode: 'self_test', output: outputId });
+    const deadline = Date.now() + 16000;
+    while (Date.now() < deadline) {
+      if (!state.connected) throw new Error('蓝牙已断开，检测已停止。');
+      await nativeRequest('readStatus');
+      const temporary = state.status?.temporaryFan;
+      if (temporary?.state === 'running') {
+        const seconds = Number.isFinite(temporary.remainingSeconds)
+          ? Math.max(0, Math.ceil(temporary.remainingSeconds)) : '—';
+        state.detectMessage = `正在满速自检，剩余 ${seconds} 秒…`;
+        syncDetectControls?.();
+      }
+      if (temporary?.state === 'completed') {
+        if (Number.isFinite(temporary.maxRpm) && temporary.maxRpm > 0) return temporary.maxRpm;
+        throw new Error('未读到测速信号，请检查接线与 PPR。');
+      }
+      if (temporary?.state === 'stopped') throw new Error('自检被设备提前结束，请检查故障或连接。');
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    await nativeRequest('setTemporaryFan', { mode: 'stop' }).catch(() => {});
+    throw new Error('自检超时，未读到测速结果。');
+  }
+
+  async function detectPumpRpm(outputId) {
+    if (!state.savedConfig) throw new Error('请先读取设备配置。');
+    const original = JSON.parse(JSON.stringify(state.savedConfig));
+    const group = original.groups.find(item => item.outputs.includes(outputId));
+    if (!group) throw new Error('未找到该接口的分组。');
+    const forced = JSON.parse(JSON.stringify(original));
+    const forcedGroup = forced.groups.find(item => item.id === group.id);
+    forcedGroup.curve = [[0, 100], [90, 100]];
+    state.detectMessage = '正在临时全速运行，约 3 秒…';
+    syncDetectControls?.();
+    let best = 0;
+    let restoreError = null;
+    try {
+      await nativeRequest('saveConfig', { config: forced });
+      // 轮询约 4 秒（10 × 400ms）；用次数而不是 Date.now，保证测试的模拟计时器也能走完。
+      for (let poll = 0; poll < 10; poll += 1) {
+        if (!state.connected) throw new Error('蓝牙已断开，检测已停止。');
+        await nativeRequest('readStatus');
+        const rpm = state.status?.outputs?.[outputId]?.rpm;
+        if (Number.isFinite(rpm) && rpm > best) best = rpm;
+        state.detectMessage = `正在读取转速，当前最高 ${best || '—'} RPM…`;
+        syncDetectControls?.();
+        await new Promise(resolve => setTimeout(resolve, 400));
+      }
+    } finally {
+      // 无论成败都恢复原曲线；恢复失败要重试并醒目提示，避免设备停在 100%。
+      for (let attempt = 0; attempt < 3 && !restoreError; attempt++) {
+        if (!state.connected) { restoreError = new Error('蓝牙已断开，原曲线可能未恢复，请重新连接后检查。'); break; }
+        try {
+          await nativeRequest('saveConfig', { config: original });
+          const readBack = await nativeRequest('readConfig');
+          const same = JSON.stringify((readBack?.groups || []).map(g => ({ id: g.id, curve: g.curve }))) ===
+            JSON.stringify(original.groups.map(g => ({ id: g.id, curve: g.curve })));
+          if (!same) throw new Error('回读曲线不一致。');
+          restoreError = null;
+          break;
+        } catch (error) {
+          restoreError = attempt === 2 ? error : null;
+          if (!restoreError) await new Promise(resolve => setTimeout(resolve, 300));
+        }
+      }
+      if (restoreError) throw new Error('恢复原曲线失败！请立即重新连接设备并检查调速曲线。');
+    }
+    if (!(best > 0)) throw new Error('未读到测速信号，请检查接线与 PPR。');
+    return best;
+  }
+
+  async function detectOutputRpm(outputId, options = {}) {
+    if (state.detectingOutput) return;
+    const output = state.savedConfig?.outputs.find(item => item.id === outputId);
+    if (!state.connected || !output) { showError('请先连接设备并读取配置。'); return; }
+    if (!options.tachCapable?.()) { showError('当前接线没有测速信号，无法自动检测；可手填铭牌满速。'); return; }
+    const faults = Array.isArray(state.status?.faults) ? state.status.faults : [];
+    if (faults.length) { showError('设备当前有故障，请先处理故障再检测转速。'); return; }
+    const fanSelfTest = ['fan_a', 'fan_b'].includes(outputId) && ['three_wire', 'four_wire'].includes(output.mode);
+    state.detectingOutput = outputId;
+    state.detectMessage = '正在准备检测…';
+    updateConfigAvailability();
+    syncDetectControls?.();
+    try {
+      const value = fanSelfTest ? await detectFanRpm(outputId) : await detectPumpRpm(outputId);
+      state.detectMessage = `检测完成：满速 ${value} RPM`;
+      options.onFilled?.(value);
+      const persisted = await persistDetectedRpm(outputId, value);
+      updateConfigAvailability();
+      showToast(persisted
+        ? `检测到满速 ${value} RPM，已填入并记录到本机。`
+        : `检测到满速 ${value} RPM，已填入；保存输出设置后记录到本机。`);
+    } catch (error) {
+      state.detectMessage = `检测失败：${error.message}`;
+      showError(error.message);
+    } finally {
+      state.detectingOutput = null;
+      updateConfigAvailability();
+      syncDetectControls?.();
+    }
   }
 
   async function waitForStatus(connection, accept) {

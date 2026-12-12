@@ -290,6 +290,27 @@ test('curve editor renders the working temperature and updates it live', () => {
   }
 });
 
+test('曲线编辑器在记录满速转速时显示右侧 RPM 轴和节点预计转速', () => {
+  const previous = global.document;
+  global.document = { createElement: tag => new Element(tag), createElementNS: (namespace, tag) => new Element(tag), activeElement: null };
+  try {
+    const editor = createCurveEditor({ id: 'fan_group', curve: [[25, 50], [60, 100]] }, { minTemp: 0, maxTemp: 90, rpmMax: 1500 });
+    const svg = editor.children[2];
+    const texts = svg.children.filter(node => node.tag === 'text');
+    const rpmTicks = texts.filter(node => (node.attributes.class || '').includes('rpm-tick'));
+    assert.equal(rpmTicks.length, 5);
+    assert.deepEqual(rpmTicks.map(node => node.textContent), ['0', '375', '750', '1125', '1500']);
+    assert.ok(texts.some(node => node.textContent === '转速 (RPM)'));
+    // 节点下拉与提示里显示按满速转速换算的预计转速。
+    const select = editor.children[5].children[0].children[1];
+    assert.match(select.children[0].textContent, /≈750 RPM/);
+    assert.match(editor.children[3].textContent, /满速 1500 RPM/);
+  } finally {
+    if (previous === undefined) delete global.document;
+    else global.document = previous;
+  }
+});
+
 test('fan eligibility distinguishes FG from independent PWM and shared power modes', () => {
   for (const [mode, selfTest, fullSpeed] of [
     ['three_wire', true, false], ['four_wire', true, true], ['two_wire', false, false], ['independent_pwm', false, true]
@@ -674,8 +695,8 @@ test('existing three-wire mode remains selectable and survives a normal settings
   port.fire();
   const [card] = $('outputs-editor').children;
   const [grid, note] = card.children;
-  // 顺序：负载接线、第三条线功能、PWM 频率、最小启动占空比、测速 PPR。
-  const [lineField, thirdField, frequency, start, ppr] = grid.children;
+  // 顺序：负载接线、第三条线功能、特殊接线方式、负载控制方式、并联接口、PWM 频率、最小启动占空比、测速 PPR、满速转速。
+  const [lineField, thirdField, , , , frequency, start, ppr] = grid.children;
   const lineSelect = lineField.children[0];
   const thirdSelect = thirdField.children[0];
   assert.equal(lineSelect.value, 'three');
@@ -737,7 +758,7 @@ test('三线 PWM 映射到 independent_pwm，且频率回到第 4 脚默认值',
   assert.equal(thirdField.hidden, false);
   thirdSelect.value = 'pwm';
   thirdSelect.fire('change');
-  assert.equal(fanGrid.children[2].children[0].value, 25000);
+  assert.equal(fanGrid.children[5].children[0].value, 25000);
   $('save-config-button-bottom').fire();
   await tick();
   assert.equal(requests.at(-1).action, 'saveConfig');

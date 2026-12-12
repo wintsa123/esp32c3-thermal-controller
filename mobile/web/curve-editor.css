@@ -70,6 +70,9 @@
 .thermo-curve__grid { stroke: var(--curve-line); }
 .thermo-curve__tick { fill: var(--curve-muted); font-size: 11px; }
 .thermo-curve__axis { fill: #d7e6eb; font-size: 12px; }
+/* 右侧转速轴：只有记录了满速 RPM 的组才出现，按占空比换算。 */
+.thermo-curve__tick.rpm-tick { fill: var(--curve-accent); font-size: 9px; opacity: .9; }
+.thermo-curve__axis.rpm-axis { fill: var(--curve-accent); font-size: 10px; }
 
 .thermo-curve__line {
   fill: none;
