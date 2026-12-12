@@ -27,6 +27,23 @@ internal class WifiOtaClient(
         runCatching { activeConnection?.disconnect() }
     }
 
+    /**
+     * 在已连接且与设备热点同网段的 Wi-Fi 上打开一条普通 HTTP GET，供运行记录接口复用。
+     *
+     * 记录接口没有 OTA 授权，无法像 [upload] 那样做 proof 归属校验，只能按网段选择网络，
+     * 再由调用方核对响应状态码。调用方负责读取响应并断开连接；连接阶段最多 8 s，读取阶段用 [timeoutMs]。
+     */
+    fun openHotspotGet(ipv4: String, path: String, timeoutMs: Int): HttpURLConnection {
+        require(timeoutMs > 0) { "timeoutMs must be positive" }
+        val network = findOtaWifiNetworks(ipv4).first()
+        return open(network, ipv4, path, timeoutMs).apply {
+            // 热点通常已在手机旁边：连接阶段短超时，读阶段按调用方预算（列表 15 s / 单条 30 s）。
+            connectTimeout = minOf(timeoutMs, 8_000)
+            requestMethod = "GET"
+            setRequestProperty("Accept", "application/json, application/octet-stream")
+        }
+    }
+
     fun upload(
         ipv4: String,
         token: String,

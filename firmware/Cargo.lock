@@ -2055,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "thermal-controller"
-version = "1.1.8"
+version = "1.1.9"
 dependencies = [
  "bt-hci",
  "critical-section",
@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "thermal-core"
-version = "1.1.8"
+version = "1.1.9"
 dependencies = [
  "heapless 0.9.4",
  "libm",

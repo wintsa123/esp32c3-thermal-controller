@@ -80,7 +80,7 @@
   // 这些元素上的拖动属于交互本身（输入、滑块、曲线编辑、3D 看板、可滚动区域、导航栏），不参与翻页。
   const SWIPE_IGNORE_SELECTOR = [
     'input', 'select', 'textarea', 'button', 'a', 'label', '[contenteditable="true"]',
-    '.thermo-curve', '.curve-editor', 'svg', 'canvas', '.pcb-stage', '.logs-text', '.thermal-table-wrap',
+    '.thermo-curve', '.curve-editor', 'svg', 'canvas', '.pcb-stage', '.logs-text', '.record-chart',
     '.select-trigger', '.select-list', 'dialog', '.tabbar', '.topbar'
   ].join(',');
   const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
@@ -112,7 +112,10 @@
       }, ['uploadFirmware', 'uploadDownloadedFirmware'].includes(action) ? 360000
         : action === 'downloadUpdate' ? 210000
           : ['checkUpdates', 'updatePageReady'].includes(action) ? 30000
-            : androidConnect || ['readConfig', 'saveConfig', 'replaceThermalCurves'].includes(action) ? 120000 : 20000);
+            // 原生侧连接超时 8 s + 读超时 15 s / 30 s；网页兜底再加排队与 IPC 余量。
+            : action === 'fetchRecords' ? 30000
+              : action === 'fetchRecord' ? 45000
+                : androidConnect || ['readConfig', 'saveConfig', 'replaceThermalCurves'].includes(action) ? 120000 : 20000);
       state.pending.set(id, { resolve, reject, timer });
       try {
         if (window.AndroidBridge && typeof window.AndroidBridge.invoke === 'function') {
@@ -1561,7 +1564,6 @@
         output.frequencyHz !== state.savedConfig.outputs[index].frequencyHz);
       await nativeRequest('saveConfig', { config });
       if (!active()) return;
-      thermal?.invalidateHistory();
       let setupRecordSaved = true;
       if (section === 'outputs') {
         const output = config.outputs.find(item => item.id === outputId);
@@ -1938,9 +1940,8 @@
   swipeSurface.addEventListener('touchend', onSwipeEnd, { passive: true });
   swipeSurface.addEventListener('touchcancel', () => { swipeGesture = null; }, { passive: true });
 
-  // 静态 <select>（运行统计的输出选择、本机曲线方案）在 HTML 里保留原生控件，这里挂上自定义浮层。
+  // 静态 <select>（本机曲线方案）在 HTML 里保留原生控件，这里挂上自定义浮层。
   for (const [selectId, hostId, captionId] of [
-    ['thermal-history-output', 'thermal-history-output-host', 'thermal-history-output-caption'],
     ['thermal-scheme-select', 'thermal-scheme-select-host', 'thermal-scheme-select-caption']
   ]) {
     const select = document.getElementById(selectId);
@@ -1957,8 +1958,14 @@
   try {
     thermalApiAvailable = typeof window.AndroidBridge?.invoke === 'function' && window.AndroidBridge.thermalApiVersion() === 1;
   } catch (_) { /* 旧 Android 与 iOS 壳仍可使用原有功能。 */ }
+  // 记录接口由单独的原生版本号声明：旧壳可有 thermalApiVersion 却没有 fetchRecords。
+  let recordsApiAvailable = false;
+  try {
+    recordsApiAvailable = typeof window.AndroidBridge?.invoke === 'function' && window.AndroidBridge.recordsApiVersion() === 1;
+  } catch (_) { /* 旧 Android 壳没有记录接口，隐藏该面板。 */ }
   thermal = window.thermoThermalTools?.createUi({
-    available: thermalApiAvailable, document, state, request: nativeRequest, updateConfig, showToast,
+    available: thermalApiAvailable, recordsAvailable: recordsApiAvailable, wifiEndpoint: () => wifiEndpoint(),
+    document, state, request: nativeRequest, updateConfig, showToast,
     refresh() { updateConfigAvailability(); updateNetworkAvailability(); },
     onCapability() { if (state.detail === 'outputs') renderOutputs(); },
     isOutputConfigured: id => configuredOutputs().some(output => output.id === id),

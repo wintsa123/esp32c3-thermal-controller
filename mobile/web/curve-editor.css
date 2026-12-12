@@ -24,6 +24,16 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* 工作温度：曲线起点温度即风扇起转温度，低于它输出 0% 停转。 */
+.thermo-curve__working {
+  margin: 6px 0 0;
+  color: var(--curve-accent);
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 .thermo-curve__chart {
   box-sizing: border-box;
   display: block;

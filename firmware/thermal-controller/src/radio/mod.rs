@@ -290,6 +290,11 @@ impl ble::BleHandlers for BleBridge<'_, '_> {
         Ok(())
     }
 
+    fn request_records_finish(&mut self) {
+        // BLE host runner 退出会软复位（自愈）：复位前结束当前运行记录。
+        self.shared.borrow_mut().record_finish_requested = true;
+    }
+
     fn authorize_ota(&mut self) -> Result<(), ()> {
         if !self.config_write_allowed() {
             // 避免覆盖在途会话状态或它已经校验过的 HTTP 令牌。
@@ -385,6 +390,56 @@ impl http::TokenGate for TokenBridge<'_> {
     }
 }
 
+/// 运行记录（时间序列）的 HTTP 只读视图：列表来自 RAM 元数据，数据从 flash 槽位分块读取。
+///
+/// 所有方法都是**同步**的：读 flash 时只把字节拷进调用方缓冲，绝不跨 `await` 持有
+/// `RefCell` 借用（HTTP 层读完再写 socket）。
+pub struct RecordBridge<'a, 'd> {
+    shared: &'a RefCell<Shared>,
+    records: &'a RefCell<crate::records::RecordStore>,
+    storage: Option<&'a Storage>,
+    flash: &'a RefCell<FlashStorage<'d>>,
+}
+
+impl<'a, 'd> RecordBridge<'a, 'd> {
+    /// 借用共享状态、运行记录状态与 flash。
+    pub fn new(
+        shared: &'a RefCell<Shared>,
+        records: &'a RefCell<crate::records::RecordStore>,
+        storage: Option<&'a Storage>,
+        flash: &'a RefCell<FlashStorage<'d>>,
+    ) -> Self {
+        Self {
+            shared,
+            records,
+            storage,
+            flash,
+        }
+    }
+}
+
+impl http::RecordSource for RecordBridge<'_, '_> {
+    fn ota_busy(&self) -> bool {
+        self.shared.borrow().ota_busy()
+    }
+
+    fn records_json(&mut self) -> Option<String> {
+        // 列表来自 RAM 里的记录元数据（≤10 条），不读 flash。
+        self.records.borrow().records_json()
+    }
+
+    fn record_header(&mut self, id: u32) -> Option<thermal_core::records::RecordInfo> {
+        self.records.borrow().header_of(id)
+    }
+
+    fn read_samples(&mut self, id: u32, start_sample: u32, buf: &mut [u8]) -> Option<usize> {
+        let storage = self.storage?;
+        let records = self.records.borrow();
+        let mut flash = self.flash.borrow_mut();
+        records.read_samples(storage, &mut flash, id, start_sample, buf)
+    }
+}
+
 /// inactive OTA 槽写入 / 校验 / 切槽。
 ///
 /// 两个生命周期参数：`'a` 是「借用共享单元的时长」，`'d` 是 flash 外设的生命周期；
@@ -469,6 +524,12 @@ impl http::OtaUpdate for OtaBridge<'_, '_> {
             if shared.restart_required || !interlock(&shared, &self.mailbox.borrow()).idle() {
                 return Err(http::OtaError::Busy);
             }
+        }
+        {
+            // OTA 会写入另一个 OTA 槽并在成功切槽后延迟复位：先请主循环把运行记录
+            // 落盘一页（主循环每 2 ms 走一步，下一次 `step` 就会处理；最多丢未落盘的一页）。
+            let mut shared = self.shared.borrow_mut();
+            shared.record_flush_requested = true;
         }
         let mut flash = self.flash.borrow_mut();
         check_ota_target(&mut flash)?;

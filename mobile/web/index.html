@@ -57,7 +57,7 @@
         <section class="fault-panel" id="fault-panel"><div><strong>故障状态</strong><span id="fault-summary">等待设备状态</span></div><div class="fault-tags" id="fault-tags"></div></section>
         <div class="detail-links" data-thermal-entry hidden>
           <button class="detail-link" type="button" data-open-detail="thermal" aria-controls="detail-thermal">
-            <span><strong>运行统计</strong><small>温区样本、风扇自检、AI 曲线与本机方案</small></span><span class="port-arrow" aria-hidden="true"></span>
+            <span><strong>运行统计</strong><small>设备记录、风扇自检、AI 曲线与本机方案</small></span><span class="port-arrow" aria-hidden="true"></span>
           </button>
           <p class="notice" id="thermal-active-shortcut" role="status" hidden></p>
         </div>
@@ -68,7 +68,7 @@
         <header class="intro detail-heading">
           <p class="eyebrow">DEVICE / THERMAL</p>
           <h1 id="thermal-title">运行统计</h1>
-          <p>查看实时读数和温区样本，导出数据或切换曲线方案。</p>
+          <p>查看实时读数和设备运行记录，导出数据或切换曲线方案。</p>
         </header>
         <section class="metrics-grid" aria-label="实时读数" aria-live="polite">
           <article class="metric-card metric-temperature"><div class="metric-label">当前温度</div><div class="metric-value"><span id="thermal-temperature-value">—</span><small>°C</small></div><div class="metric-foot" id="thermal-temperature-foot">等待设备状态</div></article>
@@ -96,13 +96,35 @@
             </div>
             <div class="thermal-actions"><p class="panel-copy" id="thermal-temporary-status" role="status"></p><button class="button button-primary" id="thermal-stop" type="button" disabled>恢复自动</button></div>
           </section>
-          <section class="panel" aria-labelledby="thermal-history-title">
-            <div class="panel-heading"><h2 id="thermal-history-title">温区统计</h2></div>
-            <p class="panel-copy">常规运行每 5 秒采样，按 5°C 聚合；重启或温控参数变更会重新统计。临时控制、故障保护、温度失效和 OTA 不计入。</p>
-            <div class="thermal-actions thermal-filter"><div class="form-field"><span class="select-caption" id="thermal-history-output-caption">查看输出</span><div class="select-host" id="thermal-history-output-host"><select id="thermal-history-output" class="thermal-input select-native" aria-labelledby="thermal-history-output-caption"><option value="fan_a">风扇 A</option><option value="fan_b">风扇 B</option><option value="pump">水泵</option></select></div></div><button class="button button-secondary" id="thermal-refresh" type="button" disabled>刷新温区</button></div>
-            <p class="muted" id="thermal-history-status" role="status" hidden></p>
-            <div class="thermal-table-wrap" id="thermal-history-table-wrap" hidden>
-              <table class="thermal-table"><thead><tr><th scope="col">温区</th><th scope="col">样本数</th><th scope="col">平均输出</th><th scope="col">平均转速 · 测速样本</th></tr></thead><tbody id="thermal-history-rows"></tbody></table>
+          <section class="panel" aria-labelledby="thermal-records-title" id="thermal-records-panel" hidden>
+            <div class="panel-heading"><h2 id="thermal-records-title">设备记录</h2><button class="button button-quiet button-small" id="thermal-records-refresh" type="button" disabled>刷新列表</button></div>
+            <p class="panel-copy">运行记录保存在设备闪存中，按记录编号从新到旧排列。设备没有 RTC，开始时间用设备本次运行时长表示。记录只含整数温度（°C）与风扇 A/B 转速，不含占空比或泵转速。</p>
+            <div id="thermal-records-list-view">
+              <p class="notice thermal-gap" id="thermal-records-hint" role="status" hidden></p>
+              <p class="muted thermal-gap" id="thermal-records-status" role="status" hidden></p>
+              <div class="record-list thermal-gap" id="thermal-records-list" hidden></div>
+            </div>
+            <div id="thermal-record-detail-view" hidden>
+              <div class="record-detail-head">
+                <button class="button button-quiet button-small" id="thermal-record-back" type="button"><span class="port-arrow" aria-hidden="true"></span>返回列表</button>
+                <h3 id="thermal-record-detail-title">记录详情</h3>
+              </div>
+              <p class="muted thermal-gap" id="thermal-record-detail-meta" hidden></p>
+              <p class="muted thermal-gap" id="thermal-record-detail-status" role="status" hidden></p>
+              <p class="notice notice-error thermal-gap" id="thermal-record-detail-error" role="alert" hidden></p>
+              <div class="thermal-actions"><button class="button button-secondary" id="thermal-record-retry" type="button" hidden>重试下载</button></div>
+              <div class="thermal-gap" id="thermal-record-charts" hidden>
+                <figure class="record-chart" aria-labelledby="thermal-record-temp-caption">
+                  <figcaption><span class="record-chart-title" id="thermal-record-temp-caption">温度 — 时间</span><span class="record-chart-unit">°C</span></figcaption>
+                  <div class="record-chart-canvas" id="thermal-record-temp-chart"></div>
+                  <p class="record-chart-readout" id="thermal-record-temp-readout" hidden></p>
+                </figure>
+                <figure class="record-chart" aria-labelledby="thermal-record-rpm-caption">
+                  <figcaption><span class="record-chart-title" id="thermal-record-rpm-caption">风扇 A / 风扇 B 转速 — 时间</span><span class="record-chart-legend"><span><i class="record-legend-a"></i>风扇 A</span><span><i class="record-legend-b"></i>风扇 B</span></span></figcaption>
+                  <div class="record-chart-canvas" id="thermal-record-rpm-chart"></div>
+                  <p class="record-chart-readout" id="thermal-record-rpm-readout" hidden></p>
+                </figure>
+              </div>
             </div>
           </section>
           <section class="panel" aria-labelledby="thermal-export-title">

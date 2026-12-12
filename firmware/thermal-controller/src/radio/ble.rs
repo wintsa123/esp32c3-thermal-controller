@@ -229,6 +229,8 @@ pub trait BleHandlers {
     fn set_wifi_enabled(&mut self, enabled: bool) -> Result<(), ()>;
     /// 签发一次性 HTTP OTA 上传令牌。
     fn authorize_ota(&mut self) -> Result<(), ()>;
+    /// 复位前请求立即结束运行记录（落盘 + 关闭检查点；默认无操作）。
+    fn request_records_finish(&mut self) {}
 }
 
 /// GATT 服务定义。
@@ -968,6 +970,8 @@ pub async fn run(
     // 表现为"蓝牙凭空消失"且没有任何其它迹象。记录原因后软复位自愈
     // （安全默认会重新把负载断电，重启代价很小）。
     ble_trace!(format_args!("BLE host runner 退出: {:?}", runner_result));
+    // 复位前请求结束运行记录（下面的 100 ms 让出足够时间给主循环落盘）。
+    handlers.request_records_finish();
     embassy_time::Timer::after(embassy_time::Duration::from_millis(100)).await;
     esp_hal::system::software_reset()
 }

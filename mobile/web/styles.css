@@ -207,7 +207,7 @@ progress::-moz-progress-bar{background:var(--mint);border-radius:99px}
 /* 视图切换动画在 JS 侧已跳过；这里再兜底一次，保证关闭动画时直接切换。 */
 .view.view-enter-next,.view.view-enter-prev,.view.view-leave-next,.view.view-leave-prev{animation:none;position:static}
 .select-trigger,.select-caret{transition:none}
-.button,.tab{transition:none}}
+.button,.tab,.record-row{transition:none}}
 
 
 /* 二级页与根内容并列，由导航统一切换 hidden。 */
@@ -294,7 +294,6 @@ progress::-moz-progress-bar{background:var(--mint);border-radius:99px}
 
 .thermal-gap{margin-top:12px}
 .thermal-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px}
-.thermal-filter{align-items:end}
 .thermal-input{width:100%;min-width:0;border:1px solid #2c3b41;border-radius:9px;background:#0d1519;color:#e8f0f1;padding:10px 11px;font:inherit}
 .thermal-input:focus-visible{outline:2px solid #82cda7;outline-offset:1px}
 .thermal-json{resize:vertical;font-family:var(--mono);line-height:1.55}
@@ -304,17 +303,44 @@ progress::-moz-progress-bar{background:var(--mint);border-radius:99px}
 .thermal-preview-card p{margin:0 0 12px;color:var(--muted);font-size:12px}
 .thermal-comparison{color:#d8e8eb;font-size:12px}
 .thermal-comparison ol{padding-left:1.4em;margin:6px 0;line-height:1.6;overflow-wrap:anywhere}
-.thermal-table-wrap{overflow:auto}
-.thermal-table{width:100%;border-collapse:collapse;text-align:left;font-size:13px;font-variant-numeric:tabular-nums}
-.thermal-table th,.thermal-table td{padding:8px 6px;border-bottom:1px solid var(--line)}
-.thermal-table thead th{color:#acd7c0;white-space:normal}
-.thermal-table tbody th{font-weight:400;white-space:nowrap}
 .thermal-mode-note{margin-top:10px}
 .thermal-no-rpm{font-size:.55em;letter-spacing:0}
 .thermal-no-rpm+small{display:none}
 #thermal-error{scroll-margin-top:calc(75px + var(--safe-top))}
+
+/* 设备记录列表：整行是一个 ≥58px 的点击目标，右侧固定显示时长。 */
+.record-list{display:grid;gap:8px}
+.record-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:6px 12px;min-height:58px;padding:11px 13px;text-align:left;color:inherit;background:#111a1f;border:1px solid #29383e;border-radius:12px;transition:background .15s,border-color .15s}
+.record-row:hover,.record-row:active{background:#1d343d;border-color:#4a756e}
+.record-row-main{display:grid;gap:5px;min-width:0}
+.record-row strong{font-size:13px;overflow-wrap:anywhere}
+.record-row small{color:var(--muted);font:10px/1.5 var(--mono);overflow-wrap:anywhere}
+.record-row-duration{font:13px var(--mono);color:#cfe8dc;white-space:nowrap}
+.record-badge{margin-left:6px;padding:2px 6px;border:1px solid #6b5630;border-radius:99px;background:#2b2417;color:var(--amber);font:9px var(--mono);vertical-align:middle}
+.record-detail-head{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:14px}
+.record-detail-head h3{margin:0;font-size:15px;letter-spacing:-.01em}
+.record-detail-head .port-arrow{transform:rotate(-135deg);margin:0 0 0 2px}
+.record-chart{margin:18px 0 0;padding:0}
+.record-chart figcaption{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;margin-bottom:8px;color:#c7d8dc;font-size:12px}
+.record-chart-title{font-weight:650}
+.record-chart-unit{color:var(--muted);font:10px var(--mono)}
+.record-chart-legend{display:inline-flex;flex-wrap:wrap;gap:10px;color:var(--muted);font:10px var(--mono)}
+.record-chart-legend i{display:inline-block;width:8px;height:8px;margin-right:4px;border-radius:50%}
+.record-legend-a{background:var(--mint)}
+.record-legend-b{background:var(--amber)}
+.record-chart-canvas svg{display:block;width:100%;height:auto}
+.record-grid{stroke:#263842;stroke-width:1}
+.record-axis-label{fill:#93a7ae;font:9px var(--mono)}
+.record-line{fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.record-line-temp,.record-line-fan-a{stroke:var(--mint)}
+.record-line-fan-b{stroke:var(--amber)}
+.record-point{stroke:none}
+.record-point-temp,.record-point-fan-a{fill:var(--mint)}
+.record-point-fan-b{fill:var(--amber)}
+.record-crosshair{stroke:#8fb3bd;stroke-width:1;stroke-dasharray:3 3}
+.record-chart-readout{min-height:16px;margin:6px 0 0;color:#9fb3ba;font:10px/1.5 var(--mono)}
+.record-chart-empty{margin:0;padding:20px 16px;border:1px dashed #304047;border-radius:10px;text-align:center;color:var(--muted);font-size:12px}
 @media(max-width:550px){
   .thermal-input{font-size:16px;min-height:44px}
   .thermal-fan-grid{grid-template-columns:1fr}
-  .thermal-table{font-size:12px}
 }

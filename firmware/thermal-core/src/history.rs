@@ -149,8 +149,15 @@ mod tests {
             assert_eq!(bin.rpm_samples, u32::MAX);
             assert_eq!(bin.average_duty_percent, 99.12345);
         }
-        let json = history.snapshot(OutputId::FanA).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["bins"].as_array().unwrap().len(), BIN_COUNT);
+        let json = history.snapshot(OutputId::FanA);
+        assert!(json.is_some(), "统计快照必须可序列化");
+        let value = json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+        let bins = value
+            .as_ref()
+            .and_then(|value| value["bins"].as_array())
+            .map(|bins| bins.len());
+        assert_eq!(bins, Some(BIN_COUNT));
     }
 }

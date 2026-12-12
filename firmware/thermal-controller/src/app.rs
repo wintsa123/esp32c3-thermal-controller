@@ -16,6 +16,7 @@ use thermal_core::{
     fan_test::{self, TemporaryFan},
     history::History,
     ntc::NtcFault,
+    records::{SampleInput, RECORD_PERIOD_MS},
     status::{OtaState, OutputStatus, StatusReport},
 };
 
@@ -53,6 +54,19 @@ pub struct Shared {
     /// 三路输出状态（顺序同 [`OUTPUT_ORDER`]）。
     pub outputs: [OutputStatus; 3],
     pub history: History,
+    /// 本 tick 判定的"风扇是否在工作"（`OutputCommand.power`，任一风扇供电即 true）。
+    /// 运行记录只在工作期间采样：上升沿开一条新记录、下降沿结束记录。
+    pub fan_working: bool,
+    /// 运行记录采样累加（毫秒，按 250 ms tick 的实际间隔累加；每 3 000 ms 一个采样点）。
+    pub record_elapsed_ms: u32,
+    /// 待交给运行记录模块的采样（在 tick 内同步取值，主循环负责落盘）。
+    pub record_pending: Option<SampleInput>,
+    /// OTA 等异步路径请求尽快把运行记录落盘（记录继续，仅落盘一页）。
+    pub record_flush_requested: bool,
+    /// 复位类路径请求立即结束运行记录（风扇停止 / 重启前）。
+    pub record_finish_requested: bool,
+    /// 已请求结束记录、即将复位：在真正复位前禁止再开新记录。
+    pub record_hold: bool,
     pub temporary_fan: TemporaryFan,
     temporary_applied: bool,
     automatic_last_tick: bool,
@@ -108,6 +122,12 @@ impl Shared {
                 },
             ],
             history: History::default(),
+            fan_working: false,
+            record_elapsed_ms: 0,
+            record_pending: None,
+            record_flush_requested: false,
+            record_finish_requested: false,
+            record_hold: false,
             temporary_fan: TemporaryFan::default(),
             temporary_applied: false,
             automatic_last_tick: false,
@@ -257,6 +277,9 @@ pub struct Io<'a> {
 }
 
 /// 本地温控 tick（周期 250 ms）。
+///
+/// tick 内只做同步取值；风扇工作期间每累计 3 000 ms 产生一个采样点放进
+/// [`Shared::record_pending`]，由主循环负责落盘（flash 借用不进入这里）。
 pub fn tick(shared: &mut Shared, io: &mut Io<'_>, tick_ms: u32, now_ms: u64) {
     shared.tick_index = shared.tick_index.wrapping_add(1);
     if shared.restart_required {
@@ -322,6 +345,8 @@ pub fn tick(shared: &mut Shared, io: &mut Io<'_>, tick_ms: u32, now_ms: u64) {
     });
     if let Some(id) = temporary {
         commands[index_of(id)].duty_percent = 100.0;
+        // 临时控制也是"风扇在工作"（记录以此判据开/关记录段）。
+        commands[index_of(id)].power = true;
         fan_power = true;
     }
     shared.temporary_applied = temporary.is_some();
@@ -411,6 +436,36 @@ pub fn tick(shared: &mut Shared, io: &mut Io<'_>, tick_ms: u32, now_ms: u64) {
     // ---- 6. 故障报警 ----
     let alarm = faults.any() || shared.hardware_fault;
     io.buzzer.alarm_pattern(shared.tick_index, alarm);
+
+    // ---- 7. 运行记录采样：只在风扇工作期间，每 3 000 ms 一个点 ----
+    //
+    // "风扇在工作"直接用控制层给出的 `OutputCommand.power`（`power = duty > 0`，见
+    // `thermal_core::control::group_command`），不在这里重新判温度；硬件故障时负载实际
+    // 断电，因此一律视为不工作。记录按"工作段"组织：上升沿开始一条新记录、下降沿结束。
+    let fan_working = hardware_ok && (commands[0].power || commands[1].power);
+    let rising = fan_working && !shared.fan_working;
+    shared.fan_working = fan_working;
+
+    // **只在 tick 内同步取值**：把三路读数拷贝成 `SampleInput`，落盘（需要 flash）由主循环完成。
+    let sample = SampleInput {
+        // 温度无效（NTC/ADC 故障）由记录模块写 -128 哨兵。
+        temperature_c,
+        rpm_a: shared.outputs[0].rpm,
+        rpm_b: shared.outputs[1].rpm,
+    };
+    if !fan_working {
+        shared.record_elapsed_ms = 0;
+    } else if rising {
+        // 风扇开始工作：记录起点即第 0 个点（第 i 个点的时间 = i × 3 s）。
+        shared.record_elapsed_ms = 0;
+        shared.record_pending = Some(sample);
+    } else {
+        shared.record_elapsed_ms = shared.record_elapsed_ms.saturating_add(tick_ms);
+        if shared.record_elapsed_ms >= RECORD_PERIOD_MS {
+            shared.record_elapsed_ms %= RECORD_PERIOD_MS;
+            shared.record_pending = Some(sample);
+        }
+    }
 }
 
 /// 某输出对应槽的 RPM。只有"组里指定的测速输出"且不是 `two_wire` 时才上报。

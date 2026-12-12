@@ -66,15 +66,50 @@ pub fn decode_record(buf: &[u8]) -> Option<&[u8]> {
     Some(payload)
 }
 
+/// 增量 CRC-32（IEEE 802.3）：用于分段累计大记录的校验。
+///
+/// 算法与 [`crc32`] 完全相同，单测保证两者对同一份字节给出同一结果
+/// （`crc32("123456789") == 0xCBF43926`）。运行记录逐页落盘时没有整段缓冲，
+/// 因此需要按页推进的状态机。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crc32 {
+    state: u32,
+}
+
+impl Crc32 {
+    /// 新建（尚未输入任何字节）。
+    pub const fn new() -> Self {
+        Self { state: 0xFFFF_FFFF }
+    }
+
+    /// 追加大一段字节。
+    pub fn update(&mut self, data: &[u8]) {
+        let mut crc = self.state;
+        for byte in data {
+            crc ^= *byte as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            }
+        }
+        self.state = crc;
+    }
+
+    /// 结束并返回值（与一次性 [`crc32`] 一致）。
+    pub fn finalize(&self) -> u32 {
+        !self.state
+    }
+}
+
+impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// CRC-32（IEEE 802.3），与 ESP-IDF `crc32_le` 一致。
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for byte in data {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
+    let mut crc = Crc32::new();
+    crc.update(data);
+    crc.finalize()
 }

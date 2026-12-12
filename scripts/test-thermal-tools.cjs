@@ -6,8 +6,10 @@ const { join } = require('node:path');
 const { test } = require('node:test');
 const { runInNewContext } = require('node:vm');
 const {
-  parseImport, makePreview, matchesConfig, readHistory, buildExport, scopedRequest, confirmCurves, canUseFan, createUi
+  parseImport, makePreview, matchesConfig, readHistory, buildExport, scopedRequest, confirmCurves, canUseFan, createUi,
+  readRecordList, readRecord, formatClock, timeAxis, temperatureAxis, rpmAxis
 } = require('../mobile/web/thermal-tools.js');
+const { workingTemperature, create: createCurveEditor } = require('../mobile/web/curve-editor.js');
 
 const valid = '{"schemaVersion":1,"groups":[{"id":"fan_group","curve":[[0,0],[32.12,45.67],[90,100]]}]}';
 const outputs = ['fan_a', 'fan_b', 'pump'];
@@ -24,6 +26,42 @@ const history = (output, generation = 7) => ({
   bins: [{ lowerC: 85, upperC: 90, samples: 10, averageDutyPercent: 70, rpmSamples: 2, averageRpm: 1780, deviceName: 'bin-secret' },
     { lowerC: 30, upperC: 35, samples: 1, averageDutyPercent: 30, rpmSamples: 0, averageRpm: null }]
 });
+
+// 设备记录：列表 JSON（固件契约）+ 32 字节头 + 5 字节/采样的二进制（时间戳由索引推出）。
+const RECORD_PERIOD_MS = 3000;
+const recordList = () => ({
+  schemaVersion: 1, samplePeriodMs: RECORD_PERIOD_MS, capacitySamples: 1632,
+  records: [
+    { id: 3, startUptimeSec: 300, periodMs: RECORD_PERIOD_MS, samples: 3, bytes: 32 + 3 * 5, complete: true },
+    { id: 9, startUptimeSec: 1234, periodMs: RECORD_PERIOD_MS, samples: 6, bytes: 32 + 6 * 5, complete: false },
+    { id: 5, startUptimeSec: 500, periodMs: RECORD_PERIOD_MS, samples: 4, bytes: 32 + 4 * 5, complete: true }
+  ]
+});
+// [温度 i8（null = 0x80 无效）, 风扇 A, 风扇 B]；第 i 点时间 = i × 3000 ms。
+const RECORD_ROWS = [
+  [26, 0, null],
+  [40, 1200, 1100],
+  [null, null, null],
+  [55, 1500, null],
+  [60, 1600, 1500],
+  [58, null, 1400]
+];
+function recordFile(rows = RECORD_ROWS, { startUptimeSec = 1234, periodMs = RECORD_PERIOD_MS } = {}) {
+  const buffer = Buffer.alloc(32 + rows.length * 5);
+  buffer.write('TRC1', 0, 'ascii');
+  buffer[4] = 1;
+  buffer.writeUInt32LE(startUptimeSec, 8);
+  buffer.writeUInt32LE(periodMs, 12);
+  buffer.writeUInt32LE(rows.length, 16);
+  buffer.writeUInt32LE(0, 20);
+  rows.forEach(([temperature, rpmA, rpmB], index) => {
+    const offset = 32 + index * 5;
+    buffer.writeInt8(temperature === null ? -128 : temperature, offset);
+    buffer.writeUInt16LE(rpmA === null ? 0xffff : rpmA, offset + 1);
+    buffer.writeUInt16LE(rpmB === null ? 0xffff : rpmB, offset + 3);
+  });
+  return buffer;
+}
 
 function changeCurve(config, groups) {
   return { ...config, groups: config.groups.map(group => {
@@ -158,6 +196,100 @@ test('history export preserves no-tach null, excludes all private and unrelated 
   assert.throws(() => readHistory(malformed, 'fan_a'), /无效的温区样本/);
 });
 
+test('record list normalization sorts newest first and rejects malformed entries', () => {
+  const list = readRecordList(recordList());
+  assert.deepEqual(list.records.map(record => record.id), [9, 5, 3]);
+  assert.equal(list.capacitySamples, 1632);
+  assert.deepEqual(list.records[0], { id: 9, startUptimeSec: 1234, periodMs: 3000, samples: 6, bytes: 62, complete: false });
+  const broken = [
+    { ...recordList(), schemaVersion: 2 },
+    { ...recordList(), samplePeriodMs: 0 },
+    { ...recordList(), capacitySamples: 999999 },
+    { ...recordList(), records: 'nope' },
+    { ...recordList(), records: [null] },
+    { ...recordList(), records: [{ id: 2, startUptimeSec: 1, periodMs: 3000, samples: 2, bytes: 42 }] },
+    { ...recordList(), records: [{ id: 2, startUptimeSec: 1, periodMs: 3000, samples: 2, bytes: 43, complete: true }] },
+    { ...recordList(), records: [{ id: 2, startUptimeSec: 1, periodMs: 3000, samples: 3, bytes: 46, complete: true }] },
+    { ...recordList(), records: [recordList().records[0], recordList().records[0]] }
+  ];
+  for (const value of broken) assert.throws(() => readRecordList(value), { name: 'Error' });
+  assert.equal(readRecordList({ ...recordList(), records: [] }).records.length, 0);
+});
+
+test('record blob parsing maps invalid sentinels to null and rejects truncation or wrong header', () => {
+  const file = recordFile();
+  const parsed = readRecord(file.toString('base64'));
+  assert.equal(parsed.startUptimeSec, 1234);
+  assert.equal(parsed.periodMs, 3000);
+  assert.equal(parsed.sampleCount, 6);
+  // 时间戳隐式：第 i 点 = i × periodMs / 1000 秒。
+  assert.deepEqual(parsed.samples.map(sample => sample.second), [0, 3, 6, 9, 12, 15]);
+  assert.deepEqual(parsed.samples.map(sample => sample.temperatureC), [26, 40, null, 55, 60, 58]);
+  assert.deepEqual(parsed.samples.map(sample => sample.rpmA), [0, 1200, null, 1500, 1600, null]);
+  assert.deepEqual(parsed.samples.map(sample => sample.rpmB), [null, 1100, null, null, 1500, 1400]);
+  assert.throws(() => readRecord(file.subarray(0, file.length - 1).toString('base64')), /长度不符/);
+  const badMagic = Buffer.from(file);
+  badMagic.write('XRC1', 0, 'ascii');
+  assert.throws(() => readRecord(badMagic.toString('base64')), /文件标识/);
+  const badVersion = Buffer.from(file);
+  badVersion[4] = 2;
+  assert.throws(() => readRecord(badVersion.toString('base64')), /版本/);
+  assert.throws(() => readRecord('not-base64!'), /Base64/);
+  assert.throws(() => readRecord(''), /Base64/);
+  // 5 字节/点的长度校验：多截一段（8 字节时代的尾部残留）必须被拒绝。
+  assert.throws(() => readRecord(recordFile(RECORD_ROWS, { periodMs: 3000 }).subarray(0, 32).toString('base64')), /长度不符/);
+});
+
+test('record chart axes stay inside 0–90 °C and mm:ss, and scale RPM to a round maximum', () => {
+  assert.equal(formatClock(1234), '20:34');
+  assert.equal(formatClock(0), '00:00');
+  assert.equal(formatClock(7200), '120:00');
+  assert.deepEqual(temperatureAxis([25, 60]), { axisMin: 20, axisMax: 70, ticks: [20, 30, 40, 50, 60, 70] });
+  assert.deepEqual(temperatureAxis([0]), { axisMin: 0, axisMax: 10, ticks: [0, 5, 10] });
+  assert.equal(temperatureAxis([90]).axisMax, 90);
+  assert.deepEqual(rpmAxis([1780]), { axisMin: 0, axisMax: 2000, ticks: [0, 500, 1000, 1500, 2000] });
+  assert.deepEqual(rpmAxis([0]), { axisMin: 0, axisMax: 1000, ticks: [0, 250, 500, 750, 1000] });
+  assert.deepEqual(timeAxis(10), { axisMax: 10, ticks: [0, 2, 4, 6, 8, 10] });
+  assert.deepEqual(timeAxis(5110), { axisMax: 5400, ticks: [0, 1800, 3600, 5400] });
+});
+
+test('working temperature follows the lowest curve node and is null without a valid curve', () => {
+  assert.equal(workingTemperature([[35, 0], [60, 100]]), 35);
+  // 草稿节点顺序不保证递增时取最小温度节点（配置要求严格递增，第一个节点即最小节点）。
+  assert.equal(workingTemperature([[60, 100], [32.12, 10], [90, 100]]), 32.12);
+  assert.equal(workingTemperature([[35, 0]]), 35);
+  assert.equal(workingTemperature([]), null);
+  assert.equal(workingTemperature([[null, 0], [undefined, 50]]), null);
+  assert.equal(workingTemperature(null), null);
+});
+
+test('curve editor renders the working temperature and updates it live', () => {
+  // curve-editor.create() 直接使用全局 document；这里临时注入最小 DOM 驱动真实组件。
+  const previous = global.document;
+  global.document = { createElement: tag => new Element(tag), createElementNS: (namespace, tag) => new Element(tag), activeElement: null };
+  try {
+    const editor = createCurveEditor({ id: 'fan_group', curve: [[35, 0], [60, 100]] }, { minTemp: 0, maxTemp: 90 });
+    const working = editor.children[1];
+    assert.equal(working.className, 'thermo-curve__working');
+    assert.equal(working.textContent, '工作温度 35 °C 起转（曲线起点）；低于 35 °C 输出 0% 停转');
+    const [selectField, tempField] = editor.children[5].children;
+    assert.ok(selectField && tempField);
+    // 把起点温度改到 45 °C：组件重排后工作温度应实时跟随。
+    const tempInput = tempField.children[1];
+    tempInput.value = '45';
+    tempInput.fire('change');
+    assert.equal(working.textContent, '工作温度 45 °C 起转（曲线起点）；低于 45 °C 输出 0% 停转');
+    // 越界输入被拒绝，工作温度保持上一次有效曲线的值。
+    tempInput.value = '999';
+    tempInput.fire('change');
+    assert.equal(working.textContent, '工作温度 45 °C 起转（曲线起点）；低于 45 °C 输出 0% 停转');
+    assert.match(editor.children[6].textContent, /0 至 90/);
+  } finally {
+    if (previous === undefined) delete global.document;
+    else global.document = previous;
+  }
+});
+
 test('fan eligibility distinguishes FG from independent PWM and shared power modes', () => {
   for (const [mode, selfTest, fullSpeed] of [
     ['three_wire', true, false], ['four_wire', true, true], ['two_wire', false, false], ['independent_pwm', false, true]
@@ -172,19 +304,21 @@ test('fan eligibility distinguishes FG from independent PWM and shared power mod
 const html = readFileSync(join(__dirname, '../mobile/web/index.html'), 'utf8');
 class Element {
   constructor(tag) {
-    this.tag = tag; this.events = {}; this.children = []; this.value = ''; this.disabled = false; this.dataset = {};
+    this.tag = tag; this.events = {}; this.children = []; this.value = ''; this.disabled = false; this.dataset = {}; this.attributes = {};
     this.classList = { add() {}, remove() {}, toggle() {} };
   }
   set textContent(value) { this.text = String(value); }
   get textContent() { return this.text || ''; }
   addEventListener(event, handler) { this.events[event] = handler; }
+  dispatch(type, event) { return this.events[type]?.(event); }
   append(...children) {
     this.children.push(...children);
     if (this.tag === 'select') this.value = (this.children.find(child => child.selected) || this.children[0]).value;
   }
   replaceChildren(...children) { this.children = children; if (this.tag === 'select') this.value = children[0]?.value ?? ''; }
   focus() {}
-  setAttribute() {}
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  dispatchEvent() { return true; }
   querySelectorAll() { return []; }
   get valueAsNumber() { return Number(this.value); }
   scrollIntoView() {}
@@ -205,14 +339,21 @@ function mount(supported = true, overrides = {}) {
   const ids = htmlElements();
   const $ = id => ids.get(id);
   const entries = [{ hidden: true }, { hidden: true }];
-  const document = { getElementById: $, querySelectorAll: () => entries, createElement: tag => new Element(tag) };
+  const document = {
+    getElementById: $, querySelectorAll: () => entries, createElement: tag => new Element(tag),
+    createElementNS: (namespace, tag) => new Element(tag)
+  };
   const state = { connected: { id: 'device-a' }, detail: 'thermal', savedConfig: savedConfig(),
     status: { faults: [], temporaryFan: { state: 'idle' } } };
   const requests = [];
   const toasts = [];
+  const file = recordFile();
   let persistentConfig = savedConfig();
   let stored = [];
+  let recordFailures = overrides.recordError ? 1 : 0;
   const ui = createUi({ document, state, available: overrides.available ?? true,
+    recordsAvailable: overrides.recordsAvailable ?? true,
+    wifiEndpoint: overrides.wifiEndpoint === undefined ? () => '192.168.4.1' : overrides.wifiEndpoint,
     onCapability() {}, refresh: () => ui.render(), hasCurveDraft: () => false,
     isOutputConfigured: overrides.isOutputConfigured || (() => true),
     acceptCurves: config => { state.savedConfig = config; }, showToast: message => toasts.push(message),
@@ -223,6 +364,12 @@ function mount(supported = true, overrides = {}) {
         case 'getThermalCapabilities': return { supported };
         case 'readConfig': return persistentConfig;
         case 'readThermalHistory': return history(payload.output);
+        case 'fetchRecords': return overrides.noRecords
+          ? { schemaVersion: 1, samplePeriodMs: RECORD_PERIOD_MS, capacitySamples: 1632, records: [] } : recordList();
+        case 'fetchRecord':
+          if (recordFailures > 0) { recordFailures--; throw new Error('该记录已被新记录覆盖。'); }
+          assert.equal(payload.id, 9);
+          return { byteLength: file.length, base64: file.toString('base64') };
         case 'replaceThermalCurves': persistentConfig = changeCurve(persistentConfig, payload.groups); return {};
         case 'loadThermalSchemes': assert.equal(payload.deviceId, state.connected.id); return { schemes: stored };
         case 'saveThermalSchemes': assert.equal(payload.deviceId, state.connected.id); stored = payload.schemes; return {};
@@ -252,15 +399,92 @@ test('unsupported shell hides entries; supported shell on old firmware shows an 
   assert.deepEqual(legacy.requests.map(item => item.action), ['getThermalCapabilities']);
 });
 
-test('UI filters history, imports files with an explicit preview, and exports via the Android actions', async () => {
-  const { $, requests, state, toasts } = mount();
+function chartParts(host, tag, className) {
+  const svg = host.children[0];
+  assert.equal(svg?.tag, 'svg', 'chart host should contain one svg');
+  return svg.children.filter(node => node.tag === tag && (!className || (node.attributes.class || '').includes(className)));
+}
+
+test('record UI lists newest records, opens one into two hand-drawn charts, and returns to the list', async () => {
+  const { $, requests } = mount();
   await tick();
   assert.equal($('thermal-tools').hidden, false);
-  assert.equal($('thermal-history-rows').children[0].children[3].textContent, '无测速');
-  $('thermal-history-output').value = 'pump';
-  $('thermal-history-output').fire('change');
+  assert.equal($('thermal-records-panel').hidden, false);
+  assert.equal($('thermal-records-hint').hidden, true);
+  $('thermal-records-refresh').fire();
   await tick();
-  assert.deepEqual(requests.at(-1), { action: 'readThermalHistory', payload: { output: 'pump' } });
+  assert.deepEqual(requests.at(-1), { action: 'fetchRecords', payload: { ipv4: '192.168.4.1' } });
+  const rows = $('thermal-records-list').children;
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].children[0].children[0].textContent, '记录 #9');
+  assert.equal(rows[0].children[1].textContent, '00:15');
+  assert.match(rows[0].children[0].children[1].textContent, /每 3 秒一点/);
+  assert.equal($('thermal-records-list').hidden, false);
+  rows[0].fire();
+  await tick();
+  assert.deepEqual(requests.at(-1), { action: 'fetchRecord', payload: { ipv4: '192.168.4.1', id: 9 } });
+  assert.equal($('thermal-record-detail-view').hidden, false);
+  assert.equal($('thermal-record-detail-error').hidden, true, $('thermal-record-detail-error').textContent);
+  assert.equal($('thermal-record-charts').hidden, false);
+  assert.match($('thermal-record-detail-meta').textContent, /开始 20:34/);
+  assert.match($('thermal-record-detail-meta').textContent, /时长 00:15/);
+  assert.match($('thermal-record-detail-meta').textContent, /每 3 秒一点/);
+  assert.match($('thermal-record-detail-meta').textContent, /未完成/);
+  // 温度在第 3 个点（6 s）无效 → 折线断成两段，而不是把无效点连成直线。
+  assert.equal(chartParts($('thermal-record-temp-chart'), 'path', 'record-line-temp').length, 2);
+  // 风扇 A 在 6 s、15 s 处无效；风扇 B 前段只有 3 s 一个孤立有效点，画成圆点。
+  assert.equal(chartParts($('thermal-record-rpm-chart'), 'path', 'record-line-fan-a').length, 2);
+  assert.equal(chartParts($('thermal-record-rpm-chart'), 'path', 'record-line-fan-b').length, 1);
+  assert.equal(chartParts($('thermal-record-rpm-chart'), 'circle', 'record-point-fan-b').length, 1);
+  assert.equal(chartParts($('thermal-record-temp-chart'), 'line', 'record-crosshair').length, 1);
+  assert.match($('thermal-record-temp-readout').textContent, /点按或滑动/);
+  $('thermal-record-back').fire();
+  assert.equal($('thermal-record-detail-view').hidden, true);
+  assert.equal($('thermal-records-list').children.length, 3);
+});
+
+test('record download failure shows a readable error and retry succeeds', async () => {
+  const { $ } = mount(true, { recordError: true });
+  await tick();
+  $('thermal-records-refresh').fire();
+  await tick();
+  $('thermal-records-list').children[0].fire();
+  await tick();
+  assert.equal($('thermal-record-detail-view').hidden, false);
+  assert.match($('thermal-record-detail-error').textContent, /该记录已被新记录覆盖/);
+  assert.equal($('thermal-record-retry').hidden, false);
+  assert.equal($('thermal-record-charts').hidden, true);
+  $('thermal-record-retry').fire();
+  await tick();
+  assert.equal($('thermal-record-retry').hidden, true);
+  assert.equal($('thermal-record-detail-error').hidden, true);
+  assert.equal($('thermal-record-charts').hidden, false);
+});
+
+test('record panel guides hotspot setup, shows an empty list, and hides for old shells', async () => {
+  const offline = mount(true, { wifiEndpoint: () => null });
+  await tick();
+  assert.match(offline.$('thermal-records-hint').textContent, /开启设备热点/);
+  assert.equal(offline.$('thermal-records-refresh').disabled, true);
+  offline.$('thermal-records-refresh').fire();
+  await tick();
+  assert.ok(!offline.requests.some(item => item.action === 'fetchRecords'));
+
+  const empty = mount(true, { noRecords: true });
+  await tick();
+  empty.$('thermal-records-refresh').fire();
+  await tick();
+  assert.match(empty.$('thermal-records-status').textContent, /还没有运行记录/);
+  assert.equal(empty.$('thermal-records-list').hidden, true);
+
+  const legacy = mount(true, { recordsAvailable: false });
+  await tick();
+  assert.equal(legacy.$('thermal-records-panel').hidden, true);
+});
+
+test('UI imports files with an explicit preview and exports via the Android actions', async () => {
+  const { $, requests, state, toasts } = mount();
+  await tick();
   const bytes = new TextEncoder().encode(valid);
   $('thermal-import-file').files = [{ size: bytes.length, arrayBuffer: async () => bytes.buffer }];
   await $('thermal-import-file').fire('change');

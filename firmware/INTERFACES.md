@@ -415,7 +415,8 @@ src/hw/power.rs        GPIO5/GPIO6 电源 EN，默认低；斩波中的那路 EN
 src/hw/buzzer.rs       GPIO7 蜂鸣器
 src/hw/uart.rs         UART0 行命令；DOWNLOAD -> 尝试拉低 GPIO9 并复位，ACK 不证明 ROM 握手
 src/app.rs             共享状态与温控 tick：读取配置 -> 采样 -> control -> 输出
-src/store.rs           storage 分区双槽 + CRC：配置、BLE bond 与独立的热点开关记录；不碰旧凭据槽
+src/records.rs         运行记录（时间序列）：500 B 页缓冲 + 10 槽 × 8 KiB 环形 + 追加式检查点落盘
+src/store.rs           storage 分区双槽 + CRC：配置、BLE bond、热点开关；旧凭据槽 0x4000..0x8000 回收给运行记录（首次使用前整槽擦除）
 src/ota.rs             镜像写入 inactive 槽、校验、切槽、首启确认与回滚
 src/radio/mod.rs       esp-radio 初始化（feature = "radio"）
 src/radio/ble.rs       GATT 服务、分帧读写、bonding/加密

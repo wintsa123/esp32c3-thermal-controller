@@ -51,13 +51,15 @@ const STORAGE_LABEL: &str = "storage";
 
 /// config 的 A/B 槽起始偏移（分区内相对偏移）。
 const CONFIG_SLOTS: [u32; 2] = [0x0000, 0x2000];
-// 0x4000 与 0x6000 留给旧版路由器凭据，不再使用。
 /// BLE 配对记录独占后续两槽，不覆盖配置或 STA 凭据。
 #[cfg(feature = "radio")]
 const BLE_BOND_SLOTS: [u32; 2] = [0x8000, 0xA000];
 /// 独立双槽，配置、旧凭据、BLE 配对槽及分区表均不迁移。
 #[cfg(feature = "radio")]
 const HOTSPOT_SLOTS: [u32; 2] = [0xC000, 0xE000];
+// `0x4000`、`0x6000` 是旧版路由器凭据槽：本模块既不读也不写；运行记录模块已把它们
+// 连同 `0x10000..0x20000` 一起回收为 10 个 8 KiB 槽位（首次使用前整槽擦除，
+// 旧记录 magic "TCFG" 与运行记录的 "TRC1" 不同，天然不会被误读）。
 /// 单槽容量（8 KiB，含记录头尾）。
 const SLOT_SIZE: u32 = 0x2000;
 /// 记录头：`"TCFG"`(4) + version(1) + payload_len u16 LE(2)。
@@ -86,6 +88,57 @@ pub struct Storage {
 }
 
 impl Storage {
+    /// 分区内任意偏移读（运行记录槽位用；与既有 A/B 槽位互不重叠）。
+    ///
+    /// 运行记录区是 `0x4000..0x8000`（回收的旧凭据槽）与 `0x10000..0x20000`，
+    /// 既有 config/BLE 配对/热点槽位只用到 `0x0000..0x4000` 与 `0x8000..0x10000`，
+    /// 因此这里不会写坏既有记录。
+    pub fn read_at(
+        &self,
+        flash: &mut FlashStorage<'_>,
+        offset: u32,
+        bytes: &mut [u8],
+    ) -> Result<(), StoreError> {
+        let mut region = self.entry.as_flash_region(flash);
+        region.read(offset, bytes).map_err(|_| StoreError::Storage)
+    }
+
+    /// 分区内擦除一个范围（按 4 KiB 扇区对齐；运行记录槽位整槽擦除用）。
+    pub fn erase_at(
+        &self,
+        flash: &mut FlashStorage<'_>,
+        from: u32,
+        to: u32,
+    ) -> Result<(), StoreError> {
+        if from >= to || to > self.entry.len() {
+            return Err(StoreError::TooLarge);
+        }
+        let mut region = self.entry.as_flash_region(flash);
+        region.erase(from, to).map_err(|_| StoreError::Storage)
+    }
+
+    /// 分区内**追加编程**（NOR 语义：只把 1 写成 0，不擦除；目标区必须已擦除）。
+    ///
+    /// 运行记录的采样区与检查点日志都靠它追加，避免反复擦除同一扇区。
+    /// `offset` 与 `bytes.len()` 必须是 4 的倍数（由 `thermal_core::records` 的
+    /// `plan_program` 保证）。
+    pub fn program_at(
+        &self,
+        flash: &mut FlashStorage<'_>,
+        offset: u32,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        let end = offset
+            .checked_add(bytes.len() as u32)
+            .ok_or(StoreError::TooLarge)?;
+        if bytes.is_empty() || end > self.entry.len() {
+            return Err(StoreError::TooLarge);
+        }
+        flash
+            .write_nor(self.entry.offset() + offset, bytes)
+            .map_err(|_| StoreError::Storage)
+    }
+
     /// 读取分区表并按 label 找到 `storage` 分区。
     ///
     /// 分区表缓冲区（`PARTITION_TABLE_MAX_LEN` = 0xC00）放在栈上，函数返回后即可复用。

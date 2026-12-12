@@ -13,6 +13,17 @@
   const byTemp = (a, b) => (Number.isFinite(a[0]) ? a[0] : Infinity)
     - (Number.isFinite(b[0]) ? b[0] : Infinity);
 
+  // 工作温度 = 曲线最小（也是第一个）节点的温度，即风扇起转温度；固件没有独立字段与回差。
+  // 曲线里的无效节点（温度非有限值）不参与，全部无效时返回 null（界面显示“—”）。
+  function workingTemperature(curve) {
+    let minimum = Infinity;
+    for (const point of Array.isArray(curve) ? curve : []) {
+      const temperature = point?.[0];
+      if (typeof temperature === 'number' && Number.isFinite(temperature) && temperature < minimum) minimum = temperature;
+    }
+    return Number.isFinite(minimum) ? minimum : null;
+  }
+
   function html(tag, className, text) {
     const element = document.createElement(tag);
     element.className = className ? `thermo-curve__${className}` : '';
@@ -84,6 +95,9 @@
     const heading = html('div', 'heading');
     const count = html('span', 'count');
     heading.append(html('strong', '', '温度 → PWM 输出'), count);
+    // 工作温度随曲线编辑实时更新：低于该温度输出 0%（停转），没有独立配置字段与回差。
+    const working = html('p', 'working');
+    working.setAttribute('aria-label', '工作温度（曲线起点）');
     const svg = svgElement('svg', 'chart', {
       viewBox: `0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`, 'aria-hidden': 'true', focusable: 'false'
     });
@@ -120,7 +134,7 @@
     const add = button('add', '添加节点');
     const remove = button('remove', '删除节点');
     actions.append(add, remove);
-    root.append(heading, svg, hint, warning, fields, message, actions);
+    root.append(heading, working, svg, hint, warning, fields, message, actions);
 
     let selected = curve.find(point => !validTemp(point[0]) || !validDuty(point[1])) ?? curve[0];
     let ordered = [];
@@ -154,6 +168,13 @@
         return dot;
       }));
       const badCount = curve.length - preview.length;
+      // 工作温度取曲线最小节点温度（配置要求温度严格递增，第一个节点就是最小节点）。
+      const startTemperature = workingTemperature(preview);
+      const startText = startTemperature === null ? '—' : `${axisNumber(startTemperature)} °C`;
+      const workingText = startTemperature === null
+        ? '工作温度 —（无有效曲线）'
+        : `工作温度 ${startText} 起转（曲线起点）；低于 ${startText} 输出 0% 停转`;
+      if (working.textContent !== workingText) working.textContent = workingText;
       const notes = [];
       if (curve.length < 2 || curve.length > maxPoints) notes.push(`需要 2–${maxPoints} 个节点。`);
       if (badCount) notes.push(`${badCount} 个节点越界、无效或温度重复。原值保留；虚圈标记的节点不参与预览，可在下方修正。`);
@@ -364,5 +385,7 @@
     return root;
   }
 
-  window.thermoCurveEditor = { create };
+  const api = Object.freeze({ create, workingTemperature });
+  if (typeof window !== 'undefined') window.thermoCurveEditor = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

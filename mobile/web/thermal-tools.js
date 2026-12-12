@@ -138,6 +138,277 @@
     return { schemaVersion: 1, generation: value.generation, output, bins };
   }
 
+  // ---- 设备运行记录：列表 JSON + 二进制记录文件 ----
+  // 设备在热点后提供 GET /api/v1/records 与 /api/v1/records/<id>；页面来自 file://，
+  // 跨域 fetch 会被 WebView 拒绝，因此两个请求都经 Android 原生动作代理（见 MainActivity.fetchRecords/fetchRecord）。
+  // 固件契约（最终形态）：头部 32 字节，随后每点 5 字节——temp i8（整数 °C，-128 = 无效）、
+  // rpmA u16、rpmB u16（0xFFFF = 无效）；时间戳隐式，第 i 点时间 = i × periodMs / 1000 秒。
+  const MAX_RECORD_SAMPLES = 1632;
+  const RECORD_HEADER_BYTES = 32;
+  const RECORD_SAMPLE_BYTES = 5;
+  const RECORD_MAX_BYTES = RECORD_HEADER_BYTES + MAX_RECORD_SAMPLES * RECORD_SAMPLE_BYTES; // 8192
+  const INVALID_TEMPERATURE = -128;
+  const INVALID_RPM = 0xffff;
+  const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  // 解码上限跟随原生读取上限（8192 字节 + 余量），避免把超出设备的负载交给解析器。
+  const RECORD_MAX_BASE64_CHARS = Math.ceil((RECORD_MAX_BYTES + 1024) / 3) * 4;
+  const TIME_STEPS = Object.freeze([1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200]);
+  const RPM_STEPS = Object.freeze([250, 500, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 10000, 20000, 25000, 50000]);
+
+  // 设备没有 RTC：所有时间都是相对记录起点的秒数，统一显示为 mm:ss（分钟位可超过 99）。
+  function formatClock(value) {
+    const total = Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+    return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+  }
+
+  function formatCount(value) {
+    return String(Math.max(0, Math.floor(Number(value) || 0))).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  function formatPeriod(periodMs) {
+    if (!Number.isFinite(periodMs) || periodMs <= 0) return '—';
+    return periodMs % 1000 === 0 ? `${periodMs / 1000} 秒` : `${periodMs} 毫秒`;
+  }
+
+  const base64Error = () => new Error('设备返回的记录数据不是有效的 Base64。');
+
+  function decodeBase64(text) {
+    if (typeof text !== 'string' || !text || text.length > RECORD_MAX_BASE64_CHARS || text.length % 4 !== 0 ||
+        !/^[A-Za-z0-9+/]*={0,2}$/.test(text)) throw base64Error();
+    const padding = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+    const bytes = new Uint8Array((text.length / 4) * 3 - padding);
+    let buffer = 0;
+    let bits = 0;
+    let offset = 0;
+    for (let index = 0; index < text.length; index++) {
+      const char = text[index];
+      if (char === '=') continue;
+      const value = BASE64_ALPHABET.indexOf(char);
+      if (value < 0) throw base64Error();
+      buffer = (buffer << 6) | value;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        bytes[offset++] = (buffer >> bits) & 0xff;
+      }
+    }
+    if (offset !== bytes.length) throw base64Error();
+    return bytes;
+  }
+
+  // 列表契约见 protocol：schemaVersion 1、每项 {id, startUptimeSec, periodMs, samples, bytes, complete}。
+  // bytes 必须正好是 32 字节头 + samples × 8 字节，避免把截断的文件当成完整记录。
+  function readRecordList(value) {
+    if (value?.schemaVersion !== 1) throw new Error('设备返回的记录列表格式或版本无效。');
+    if (!Number.isInteger(value.samplePeriodMs) || !inRange(value.samplePeriodMs, 1, 3_600_000) ||
+        !Number.isInteger(value.capacitySamples) || !inRange(value.capacitySamples, 0, MAX_RECORD_SAMPLES) ||
+        !Array.isArray(value.records)) {
+      throw new Error('设备返回的记录列表格式或版本无效。');
+    }
+    const seen = new Set();
+    const records = value.records.map(entry => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('设备返回了无效的记录条目。');
+      const { id, startUptimeSec, periodMs, samples, bytes, complete } = entry;
+      if (!u32(id) || !u32(startUptimeSec) || !Number.isInteger(periodMs) || !inRange(periodMs, 1, 3_600_000) ||
+          !Number.isInteger(samples) || !inRange(samples, 0, value.capacitySamples) ||
+          !Number.isInteger(bytes) || bytes !== RECORD_HEADER_BYTES + samples * RECORD_SAMPLE_BYTES ||
+          typeof complete !== 'boolean') {
+        throw new Error('设备返回了无效的记录条目。');
+      }
+      if (seen.has(id)) throw new Error('设备返回了重复的记录编号。');
+      seen.add(id);
+      return { id, startUptimeSec, periodMs, samples, bytes, complete };
+    });
+    // 设备没有 RTC，startUptimeSec 跨重启不可比；记录编号是唯一可靠的“新→旧”依据。
+    records.sort((left, right) => right.id - left.id);
+    return { samplePeriodMs: value.samplePeriodMs, capacitySamples: value.capacitySamples, records };
+  }
+
+  // 32 字节小端头（TRC1/version=1/startUptimeSec/periodMs/sampleCount/crc32），随后每条 5 字节：
+  // temp i8 整数 °C（-128 无效）、rpmA u16、rpmB u16（0xFFFF 无效）；采样时间由索引推出。
+  function readRecord(base64) {
+    const data = decodeBase64(base64);
+    if (data.length < RECORD_HEADER_BYTES) throw new Error('设备返回的记录数据不完整。');
+    if (String.fromCharCode(data[0], data[1], data[2], data[3]) !== 'TRC1') throw new Error('设备返回的记录文件标识无效。');
+    if (data[4] !== 1) throw new Error(`不支持的记录文件版本：${data[4]}。`);
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const startUptimeSec = view.getUint32(8, true);
+    const periodMs = view.getUint32(12, true);
+    const sampleCount = view.getUint32(16, true);
+    const crc32 = view.getUint32(20, true);
+    if (!Number.isInteger(periodMs) || !inRange(periodMs, 1, 3_600_000) || !inRange(sampleCount, 0, MAX_RECORD_SAMPLES)) {
+      throw new Error('设备返回的记录头无效。');
+    }
+    const expected = RECORD_HEADER_BYTES + sampleCount * RECORD_SAMPLE_BYTES;
+    if (data.length !== expected) throw new Error(`记录数据长度不符（应为 ${expected} 字节，实际 ${data.length} 字节）。`);
+    const samples = new Array(sampleCount);
+    for (let index = 0; index < sampleCount; index++) {
+      const offset = RECORD_HEADER_BYTES + index * RECORD_SAMPLE_BYTES;
+      const rawTemperature = view.getInt8(offset);
+      const rawFanA = view.getUint16(offset + 1, true);
+      const rawFanB = view.getUint16(offset + 3, true);
+      samples[index] = {
+        second: index * periodMs / 1000,
+        temperatureC: rawTemperature === INVALID_TEMPERATURE ? null : rawTemperature,
+        rpmA: rawFanA === INVALID_RPM ? null : rawFanA,
+        rpmB: rawFanB === INVALID_RPM ? null : rawFanB
+      };
+    }
+    return { startUptimeSec, periodMs, sampleCount, crc32, samples };
+  }
+
+  function axisTicks(axisMin, axisMax, step) {
+    const ticks = [];
+    for (let value = axisMin; value <= axisMax + 1e-9; value += step) ticks.push(value);
+    return ticks;
+  }
+
+  // 温度轴固定 0–90 °C 范围内按 5 °C（跨度大时 10 °C）自适应。
+  function temperatureAxis(values) {
+    let minimum = Infinity;
+    let maximum = -Infinity;
+    for (const value of values) {
+      if (value < minimum) minimum = value;
+      if (value > maximum) maximum = value;
+    }
+    let lower = Math.max(0, Math.floor((minimum - 2) / 5) * 5);
+    let upper = Math.min(90, Math.ceil((maximum + 2) / 5) * 5);
+    if (upper - lower < 10) {
+      upper = Math.min(90, lower + 10);
+      if (upper - lower < 10) lower = Math.max(0, upper - 10);
+    }
+    const step = upper - lower > 40 ? 10 : 5;
+    lower = Math.max(0, Math.floor(lower / step) * step);
+    upper = Math.min(90, Math.ceil(upper / step) * step);
+    if (upper <= lower) upper = Math.min(90, lower + step);
+    return { axisMin: lower, axisMax: upper, ticks: axisTicks(lower, upper, step) };
+  }
+
+  function rpmAxis(values) {
+    let maximum = 0;
+    for (const value of values) if (value > maximum) maximum = value;
+    const target = maximum > 0 ? maximum : 1000;
+    const step = RPM_STEPS.find(candidate => Math.ceil(target / candidate) <= 4) ||
+      Math.ceil(target / RPM_STEPS[RPM_STEPS.length - 1]) * RPM_STEPS[RPM_STEPS.length - 1];
+    const axisMax = Math.ceil(target / step) * step;
+    return { axisMin: 0, axisMax, ticks: axisTicks(0, axisMax, step) };
+  }
+
+  function timeAxis(maxSeconds) {
+    const target = Math.max(1, maxSeconds);
+    const last = TIME_STEPS[TIME_STEPS.length - 1];
+    const step = TIME_STEPS.find(candidate => Math.ceil(target / candidate) <= 5) || Math.ceil(target / last) * last;
+    const axisMax = Math.ceil(target / step) * step;
+    return { axisMax, ticks: axisTicks(0, axisMax, step) };
+  }
+
+  function svgNode(document, tag, attributes, text) {
+    const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, String(value));
+    if (text !== undefined) element.textContent = text;
+    return element;
+  }
+
+  function emptyChart(document, host, message) {
+    const paragraph = document.createElement('p');
+    paragraph.className = 'record-chart-empty';
+    paragraph.textContent = message;
+    host.replaceChildren(paragraph);
+  }
+
+  // 无效值处断开：先把连续有效的点收集成一段，遇 null 收段；孤立单点画成圆点而不是连成直线。
+  function appendSeries(document, svg, times, values, lineClass, pointClass, xOf, yOf) {
+    let segment = [];
+    const flush = () => {
+      if (segment.length > 1) {
+        const d = segment.map((point, index) => `${index ? 'L' : 'M'}${point.x.toFixed(1)} ${point.y.toFixed(1)}`).join('');
+        svg.append(svgNode(document, 'path', { d, class: `record-line ${lineClass}`, 'aria-hidden': 'true' }));
+      } else if (segment.length === 1) {
+        svg.append(svgNode(document, 'circle', {
+          cx: segment[0].x.toFixed(1), cy: segment[0].y.toFixed(1), r: 2.2,
+          class: `record-point ${pointClass}`, 'aria-hidden': 'true'
+        }));
+      }
+      segment = [];
+    };
+    values.forEach((value, index) => {
+      if (value === null || value === undefined) { flush(); return; }
+      segment.push({ x: xOf(times[index]), y: yOf(value) });
+    });
+    flush();
+  }
+
+  // 手写 SVG 折线图：网格、刻度、折线与点按/滑动读数。宽度按容器实测，回退 340（测试环境没有布局）。
+  function renderLineChart(options) {
+    const { document, host, readout, times, series, xAxis, yAxis, formatY, describe, ariaLabel, readoutHint } = options;
+    const width = Math.max(260, Math.min(720, Math.round(host.clientWidth || 340)));
+    const height = 190;
+    const padding = { left: 44, right: 12, top: 14, bottom: 30 };
+    const plotWidth = width - padding.left - padding.right;
+    const plotHeight = height - padding.top - padding.bottom;
+    const xOf = seconds => padding.left + Math.min(1, Math.max(0, seconds / xAxis.axisMax)) * plotWidth;
+    const yOf = value => padding.top + (1 - Math.min(1, Math.max(0, (value - yAxis.axisMin) / (yAxis.axisMax - yAxis.axisMin)))) * plotHeight;
+    const svg = svgNode(document, 'svg', {
+      viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': ariaLabel, preserveAspectRatio: 'xMidYMid meet'
+    });
+    svg.append(svgNode(document, 'title', {}, ariaLabel));
+    for (const tick of yAxis.ticks) {
+      const y = yOf(tick);
+      svg.append(svgNode(document, 'line', {
+        x1: padding.left, x2: width - padding.right, y1: y.toFixed(1), y2: y.toFixed(1), class: 'record-grid'
+      }));
+      svg.append(svgNode(document, 'text', {
+        x: padding.left - 7, y: (y + 3).toFixed(1), class: 'record-axis-label', 'text-anchor': 'end'
+      }, formatY(tick)));
+    }
+    for (const tick of xAxis.ticks) {
+      const x = xOf(tick);
+      svg.append(svgNode(document, 'line', {
+        x1: x.toFixed(1), x2: x.toFixed(1), y1: padding.top, y2: padding.top + plotHeight, class: 'record-grid'
+      }));
+      svg.append(svgNode(document, 'text', {
+        x: x.toFixed(1), y: height - 9, class: 'record-axis-label', 'text-anchor': 'middle'
+      }, formatClock(tick)));
+    }
+    for (const entry of series) {
+      appendSeries(document, svg, times, entry.values, entry.lineClass, entry.pointClass, xOf, yOf);
+    }
+    if (readout) {
+      const crosshair = svgNode(document, 'line', {
+        x1: padding.left, x2: padding.left, y1: padding.top, y2: padding.top + plotHeight,
+        class: 'record-crosshair', visibility: 'hidden', 'aria-hidden': 'true'
+      });
+      svg.append(crosshair);
+      const hint = readoutHint || '点按或滑动图表查看数值。';
+      const update = event => {
+        if (typeof svg.getBoundingClientRect !== 'function' || !times.length) return;
+        const rect = svg.getBoundingClientRect();
+        if (!rect.width) return;
+        const localX = (event.clientX - rect.left) * (width / rect.width);
+        const seconds = ((localX - padding.left) / plotWidth) * xAxis.axisMax;
+        let best = 0;
+        for (let index = 1; index < times.length; index++) {
+          if (Math.abs(times[index] - seconds) < Math.abs(times[best] - seconds)) best = index;
+        }
+        crosshair.setAttribute('x1', xOf(times[best]).toFixed(1));
+        crosshair.setAttribute('x2', xOf(times[best]).toFixed(1));
+        crosshair.setAttribute('visibility', 'visible');
+        readout.textContent = describe(best);
+      };
+      const hide = () => {
+        crosshair.setAttribute('visibility', 'hidden');
+        readout.textContent = hint;
+      };
+      readout.hidden = false;
+      readout.textContent = hint;
+      svg.addEventListener('pointermove', update);
+      svg.addEventListener('pointerdown', update);
+      svg.addEventListener('pointerleave', hide);
+      svg.addEventListener('pointercancel', hide);
+    }
+    host.replaceChildren(svg);
+  }
+
   function buildExport(config, snapshots) {
     const groups = configGroups(config).map((group, index) => ({
       ...group,
@@ -221,7 +492,8 @@
   }
 
   function createUi({
-    document, state, request, updateConfig, refresh, onCapability, isOutputConfigured, hasCurveDraft, acceptCurves, showToast, available
+    document, state, request, updateConfig, refresh, onCapability, isOutputConfigured, hasCurveDraft, acceptCurves, showToast, available,
+    recordsAvailable, wifiEndpoint
   }) {
     if (!available) return null;
     const $ = id => document.getElementById(id);
@@ -236,12 +508,21 @@
     let detecting = null;
     let operation = null;
     let temporaryCommand = null;
-    let history = null;
-    let historyMessage = '';
     let schemes = null;
     let preview = null;
     let deleteIndex = null;
     let fileRead = 0;
+    // 设备记录列表与详情都来自一次性的 HTTP 请求；用 token 丢弃换页/换连接后才到达的回执。
+    let records = null;
+    let recordsMessage = '';
+    let recordsLoading = false;
+    let recordsToken = 0;
+    let autoLoadRecords = false;
+    let currentRecord = null;
+    let recordDetail = null;
+    let recordLoading = false;
+    let recordError = '';
+    let recordToken = 0;
 
     const active = connection => !!connection && state.connected === connection && !state.disconnecting;
     const supported = () => !!state.connected && capability === true;
@@ -270,8 +551,6 @@
         : capability === false ? '当前固件不支持运行统计与风扇工具，请升级固件。原有连接和调速功能仍可用。'
         : capability === 'error' ? '未能确认设备是否支持运行统计，请重试。' : '正在检查固件支持情况…');
       $('thermal-retry-capabilities').hidden = capability !== 'error';
-      $('thermal-history-output').disabled = !free;
-      $('thermal-refresh').disabled = !free;
       for (const id of ['thermal-copy', 'thermal-save-file']) $(id).disabled = !writable;
       for (const id of ['thermal-import-text', 'thermal-import-file', 'thermal-import-preview']) $(id).disabled = !writable;
       $('thermal-scheme-select').disabled = !free || !local || !schemes.length;
@@ -286,6 +565,7 @@
       $('thermal-scheme-delete-box').hidden = deleteIndex === null;
       setMessage('thermal-scheme-status', !state.connected?.id ? '当前连接没有可用于区分设备的本机标识。'
         : schemes ? `${schemes.length} / ${MAX_SCHEMES} 套 · 仅保存在本机` : '等待读取本机方案。');
+      renderRecords();
       renderTemporary(ready);
     }
 
@@ -355,37 +635,202 @@
       if (active(connection) && supported() && state.detail === 'thermal') loadDetail();
     }
 
-    function renderHistory() {
-      const rows = history?.bins || [];
-      $('thermal-history-table-wrap').hidden = !rows.length;
-      $('thermal-history-rows').replaceChildren(...rows.map(row => {
-        const tr = node('tr');
-        const range = node('th', `${row.lowerC}–${row.upperC} °C`);
-        range.scope = 'row';
-        tr.append(range, node('td', row.samples), node('td', row.samples ? `${fmt(row.averageDutyPercent)}%` : '—'),
-          node('td', row.rpmSamples ? `${fmt(row.averageRpm)} RPM · ${row.rpmSamples} 个` : '无测速'));
-        return tr;
-      }));
-      setMessage('thermal-history-status', historyMessage);
+    // ———— 设备记录：列表 / 详情（HTTP 经原生桥接，与 BLE 连接状态分开） ————
+    const recordsReady = () => !!recordsAvailable && supported();
+    const recordsEndpoint = () => recordsReady() ? (wifiEndpoint?.() || null) : null;
+
+    function clearRecordCharts() {
+      $('thermal-record-charts').hidden = true;
+      for (const id of ['thermal-record-temp-chart', 'thermal-record-rpm-chart']) $(id).replaceChildren();
+      for (const id of ['thermal-record-temp-readout', 'thermal-record-rpm-readout']) {
+        $(id).textContent = '';
+        $(id).hidden = true;
+      }
+      setMessage('thermal-record-detail-meta', '');
     }
 
-    async function loadHistory(scoped, connection) {
-      const output = $('thermal-history-output').value;
-      history = null;
-      historyMessage = `正在读取${LABELS[output]}的温区统计…`;
-      renderHistory();
-      try {
-        const response = readHistory(await scoped('readThermalHistory', { output }), output);
-        if (!active(connection)) return;
-        history = response;
-        historyMessage = history.bins.some(row => row.samples) ? '已读取运行中的聚合统计。' : '当前尚无常规运行样本。';
-      } catch (error) {
-        if (!active(connection)) return;
-        historyMessage = '未能读取温区统计。';
-        throw error;
-      } finally {
-        if (active(connection)) renderHistory();
+    function resetRecordDetail() {
+      recordToken++;
+      currentRecord = null;
+      recordDetail = null;
+      recordLoading = false;
+      recordError = '';
+      $('thermal-record-detail-title').textContent = '记录详情';
+      clearRecordCharts();
+    }
+
+    function renderRecords() {
+      const panel = $('thermal-records-panel');
+      panel.hidden = !recordsAvailable;
+      if (panel.hidden) return;
+      const endpoint = recordsEndpoint();
+      const detailOpen = !!currentRecord || recordLoading || !!recordError;
+      $('thermal-records-list-view').hidden = detailOpen;
+      $('thermal-record-detail-view').hidden = !detailOpen;
+      // 详情视图已提供“返回列表”，列表刷新按钮只在列表视图出现，避免误触把当前记录顶掉。
+      $('thermal-records-refresh').hidden = detailOpen;
+      $('thermal-records-refresh').disabled = recordsLoading || !endpoint;
+      $('thermal-record-retry').hidden = !(recordError && currentRecord) || recordLoading;
+      $('thermal-record-retry').disabled = recordLoading;
+      setMessage('thermal-records-hint', endpoint ? ''
+        : '请先在设置页开启设备热点，并在手机的 Wi-Fi 设置中连接后重试。');
+      setMessage('thermal-records-status', recordsLoading ? '正在读取设备记录列表…' : recordsMessage);
+      setMessage('thermal-record-detail-status', recordLoading ? '正在下载记录，最长等待 30 秒…' : '');
+      setMessage('thermal-record-detail-error', recordError);
+      if (autoLoadRecords && endpoint && !recordsLoading) {
+        autoLoadRecords = false;
+        void loadRecords();
       }
+    }
+
+    function renderRecordList() {
+      const list = $('thermal-records-list');
+      if (!records?.records.length) {
+        list.replaceChildren();
+        list.hidden = true;
+        return;
+      }
+      list.replaceChildren(...records.records.map(record => {
+        const button = node('button');
+        button.type = 'button';
+        button.className = 'record-row';
+        button.dataset.recordId = String(record.id);
+        button.setAttribute('aria-label',
+          `打开记录 ${record.id}，开始 ${formatClock(record.startUptimeSec)}，采样 ${record.samples} 点`);
+        const main = node('span');
+        main.className = 'record-row-main';
+        const title = node('strong', `记录 #${record.id}`);
+        if (!record.complete) {
+          const badge = node('span', '未完成');
+          badge.className = 'record-badge';
+          title.append(' ', badge);
+        }
+        main.append(title, node('small',
+          `开始 ${formatClock(record.startUptimeSec)} · 采样 ${record.samples} 点 · ${formatCount(record.bytes)} 字节 · 每 ${formatPeriod(record.periodMs)}一点`));
+        const duration = node('span', formatClock(record.samples > 1 ? (record.samples - 1) * record.periodMs / 1000 : 0));
+        duration.className = 'record-row-duration';
+        button.append(main, duration);
+        button.addEventListener('click', () => { if (!button.disabled) void openRecord(record); });
+        return button;
+      }));
+      list.hidden = false;
+    }
+
+    async function loadRecords() {
+      if (!recordsAvailable || recordsLoading || !supported()) return;
+      const endpoint = recordsEndpoint();
+      if (!endpoint) { renderRecords(); return; }
+      const token = ++recordsToken;
+      recordsLoading = true;
+      recordsMessage = '';
+      records = null;
+      resetRecordDetail();
+      renderRecordList();
+      renderRecords();
+      try {
+        const result = readRecordList(await request('fetchRecords', { ipv4: endpoint }));
+        if (token !== recordsToken) return;
+        records = result;
+        recordsMessage = result.records.length
+          ? `共 ${result.records.length} 条记录 · 设备最多保存 ${result.capacitySamples} 个采样点`
+          : '设备上还没有运行记录。';
+      } catch (error) {
+        if (token !== recordsToken) return;
+        recordsMessage = `读取记录列表失败：${error.message}`;
+      } finally {
+        if (token === recordsToken) {
+          recordsLoading = false;
+          renderRecordList();
+          renderRecords();
+        }
+      }
+    }
+
+    function renderRecordCharts(record, detail) {
+      const times = detail.samples.map(sample => sample.second);
+      const temperatures = detail.samples.map(sample => sample.temperatureC);
+      const fanA = detail.samples.map(sample => sample.rpmA);
+      const fanB = detail.samples.map(sample => sample.rpmB);
+      const span = times.length ? times[times.length - 1] : 0;
+      const duration = Math.max(span, detail.sampleCount > 1 ? (detail.sampleCount - 1) * detail.periodMs / 1000 : 0);
+      const meta = `开始 ${formatClock(detail.startUptimeSec)} · 时长 ${formatClock(duration)} · ${detail.sampleCount} 个采样点 · 每 ${formatPeriod(detail.periodMs)}一点${record.complete ? '' : ' · 记录未完成'}`;
+      setMessage('thermal-record-detail-meta', meta);
+      $('thermal-record-charts').hidden = false;
+      const temperatureValues = temperatures.filter(value => value !== null);
+      if (temperatureValues.length) {
+        renderLineChart({
+          document, host: $('thermal-record-temp-chart'), readout: $('thermal-record-temp-readout'), times,
+          series: [{ values: temperatures, lineClass: 'record-line-temp', pointClass: 'record-point-temp' }],
+          xAxis: timeAxis(duration), yAxis: temperatureAxis(temperatureValues),
+          formatY: value => `${Math.round(value)}`,
+          describe: index => {
+            const sample = detail.samples[index];
+            return `${formatClock(sample.second)} · ${sample.temperatureC === null ? '温度无效' : `${sample.temperatureC} °C`}`;
+          },
+          ariaLabel: `温度 - 时间折线图，共 ${detail.sampleCount} 个采样点`,
+          readoutHint: '点按或滑动图表查看温度。'
+        });
+      } else {
+        $('thermal-record-temp-readout').hidden = true;
+        emptyChart(document, $('thermal-record-temp-chart'), '该记录没有有效的温度样本。');
+      }
+      const fanValues = fanA.filter(value => value !== null).concat(fanB.filter(value => value !== null));
+      if (fanValues.length) {
+        renderLineChart({
+          document, host: $('thermal-record-rpm-chart'), readout: $('thermal-record-rpm-readout'), times,
+          series: [
+            { values: fanA, lineClass: 'record-line-fan-a', pointClass: 'record-point-fan-a' },
+            { values: fanB, lineClass: 'record-line-fan-b', pointClass: 'record-point-fan-b' }
+          ],
+          xAxis: timeAxis(duration), yAxis: rpmAxis(fanValues),
+          formatY: value => formatCount(Math.round(value)),
+          describe: index => {
+            const sample = detail.samples[index];
+            const rpmText = value => value === null ? '无效' : `${formatCount(value)} RPM`;
+            return `${formatClock(sample.second)} · 风扇 A ${rpmText(sample.rpmA)} · 风扇 B ${rpmText(sample.rpmB)}`;
+          },
+          ariaLabel: `风扇 A 与风扇 B 转速 - 时间折线图，共 ${detail.sampleCount} 个采样点`,
+          readoutHint: '点按或滑动图表查看转速。'
+        });
+      } else {
+        $('thermal-record-rpm-readout').hidden = true;
+        emptyChart(document, $('thermal-record-rpm-chart'), '该记录没有有效的转速样本。');
+      }
+    }
+
+    async function openRecord(record) {
+      if (!recordsAvailable || recordLoading || !supported()) return;
+      const endpoint = recordsEndpoint();
+      if (!endpoint) { renderRecords(); return; }
+      const token = ++recordToken;
+      currentRecord = record;
+      recordDetail = null;
+      recordLoading = true;
+      recordError = '';
+      $('thermal-record-detail-title').textContent = `记录 #${record.id}`;
+      clearRecordCharts();
+      renderRecords();
+      try {
+        const response = await request('fetchRecord', { ipv4: endpoint, id: record.id });
+        if (token !== recordToken) return;
+        // 原生返回 { byteLength, base64 }：二进制经 Base64 传回（记录 ≤ 32 KiB，无需临时文件）。
+        const parsed = readRecord(response?.base64);
+        recordDetail = parsed;
+        renderRecordCharts(record, parsed);
+      } catch (error) {
+        if (token !== recordToken) return;
+        recordError = error.message;
+      } finally {
+        if (token === recordToken) {
+          recordLoading = false;
+          renderRecords();
+        }
+      }
+    }
+
+    function closeRecord() {
+      resetRecordDetail();
+      renderRecords();
     }
 
     function renderSchemes(index = 0) {
@@ -408,12 +853,10 @@
     }
 
     function loadDetail() {
-      // 配置初读与能力探测可同时进行，等配置锁释放再读历史，避免漏掉首次进入。
+      // 配置初读与能力探测可同时进行，等配置锁释放再读本机方案，避免漏掉首次进入。
       if (!supported() || !canOperate()) return;
       void run(async (scoped, connection) => {
-        const results = await Promise.allSettled([loadHistory(scoped, connection), schemes === null && loadSchemes(scoped, connection)]);
-        const errors = results.filter(result => result.status === 'rejected').map(result => result.reason.message);
-        if (errors.length) throw new Error(errors.join(' '));
+        if (schemes === null) await loadSchemes(scoped, connection);
       });
     }
 
@@ -467,9 +910,6 @@
         await updateConfig(async () => {
           const verified = await confirmCurves(scoped, target, () => { state.savedConfig = null; });
           acceptCurves(verified);
-          history = null;
-          historyMessage = '曲线已确认，请刷新温区统计。';
-          renderHistory();
           showToast('设备回读已确认曲线和分组成员。');
         }, false, true);
       });
@@ -551,9 +991,9 @@
 
     for (const entry of document.querySelectorAll('[data-thermal-entry]')) entry.hidden = false;
     onClick('thermal-retry-capabilities', detect);
-    for (const [id, type] of [['thermal-refresh', 'click'], ['thermal-history-output', 'change']]) {
-      on(id, type, () => { void run(loadHistory); });
-    }
+    onClick('thermal-records-refresh', () => { void loadRecords(); });
+    onClick('thermal-record-back', closeRecord);
+    onClick('thermal-record-retry', () => { if (currentRecord) void openRecord(currentRecord); });
     onClick('thermal-copy', () => exportJson('copyThermalJson'));
     onClick('thermal-save-file', () => exportJson('saveThermalJson'));
     on('thermal-import-text', 'input', () => { fileRead++; if (preview?.source === 'import') clearPreview(); });
@@ -601,36 +1041,48 @@
 
     return Object.freeze({
       render, hasTemporaryControl, supportsThreeWire: supported,
-      invalidateHistory() {
-        history = null;
-        historyMessage = '设备配置已提交，请刷新温区统计。';
-        renderHistory();
-      },
       onConnectionChange() {
-        capability = detecting = operation = temporaryCommand = history = schemes = deleteIndex = null;
-        historyMessage = '';
+        capability = detecting = operation = temporaryCommand = schemes = deleteIndex = null;
         fileRead++;
-        $('thermal-history-output').value = 'fan_a';
+        autoLoadRecords = false;
+        recordsToken++;
+        records = null;
+        recordsMessage = '';
+        recordsLoading = false;
+        resetRecordDetail();
         $('thermal-import-text').value = '';
         $('thermal-scheme-name').value = '';
-        // 上面直接改了原生 select 的值：同步自定义下拉的显示。
-        syncCustomSelects();
         clearPreview();
         reportError('');
-        renderHistory();
+        renderRecordList();
         renderSchemes();
         if (state.connected) void detect();
       },
-      enter() { if (supported()) loadDetail(); else void detect(); },
-      leave() { fileRead++; clearPreview(); deleteIndex = null; render(); },
+      enter() {
+        if (records === null) autoLoadRecords = true;
+        if (supported()) loadDetail(); else void detect();
+        render();
+      },
+      leave() {
+        fileRead++;
+        recordsToken++;
+        recordsLoading = false;
+        autoLoadRecords = false;
+        closeRecord();
+        clearPreview();
+        deleteIndex = null;
+        reportError('');
+        render();
+      },
       onConfigAvailable() {
-        if (state.detail === 'thermal' && supported() && !historyMessage) loadDetail();
+        if (state.detail === 'thermal' && supported()) loadDetail();
       }
     });
   }
 
   const tools = Object.freeze({
-    parseImport, makePreview, matchesConfig, readHistory, buildExport, scopedRequest, confirmCurves, canUseFan, createUi
+    parseImport, makePreview, matchesConfig, readHistory, buildExport, scopedRequest, confirmCurves, canUseFan, createUi,
+    readRecordList, readRecord, decodeBase64, formatClock, formatPeriod, timeAxis, temperatureAxis, rpmAxis
   });
   if (typeof module !== 'undefined' && module.exports) module.exports = tools;
   else window.thermoThermalTools = tools;

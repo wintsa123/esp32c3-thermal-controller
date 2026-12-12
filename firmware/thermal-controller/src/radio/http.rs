@@ -1,6 +1,6 @@
 //! Wi-Fi OTA 上传服务：明文 HTTP、无 TLS、无重定向；只监听 ESP 热点。
 //!
-//! 对外约定（`protocol/README.md`「Wi-Fi 配网与 OTA」）：
+//! 对外约定（`protocol/README.md`「Wi-Fi 配网与 OTA」「运行记录」）：
 //! - `GET /api/v1/ota/proof?nonce=...`，不发送令牌，验证热点目标后再上传。
 //! - `POST /api/v1/ota`，`Authorization: Bearer <token>`，令牌由
 //!   `thermal_core::ota::UploadToken` 校验/核销（5 分钟有效、**只能成功使用一次**）。
@@ -9,6 +9,13 @@
 //!   404 路径不符 / 405 方法不符 / 409 已有 OTA 会话进行中 / 413 超长 /
 //!   500 写入或切槽失败。
 //! - 失败时不得留下可启动的半写入槽（一律 [`OtaUpdate::abort`]）。
+//!
+//! 只读排障与运行记录接口（GET，无鉴权，仅热点可达）：
+//! - `GET /log`：最近运行日志；`GET /status`：脱敏状态 JSON。
+//! - `GET /api/v1/records`：运行记录列表 JSON（新→旧，含正在写入的当前槽）。
+//! - `GET /api/v1/records/<id>`：单条记录的二进制数据（32 字节头 + 采样点），
+//!   只发送**已落盘**的采样；`<id>` 非数字或不存在 → 404；非 GET → 405；
+//!   OTA 进行中 → 503 + `Retry-After`。
 //!
 //! ## 令牌核销时机（「只能成功使用一次」）
 //!
@@ -26,6 +33,7 @@ use core::fmt::Write as _;
 use embassy_net::{tcp::TcpSocket, Stack};
 use embassy_time::{Duration, Timer};
 use thermal_core::ota::{TokenError, UploadToken};
+use thermal_core::records::{RecordInfo, RECORD_SAMPLE_BYTES, RECORD_SLOT_SAMPLES};
 use thermal_core::status::OtaState;
 use thermal_core::OTA_IMAGE_MAX_BYTES;
 
@@ -38,10 +46,18 @@ const PROOF_QUERY: &str = "/api/v1/ota/proof?nonce=";
 pub const LOG_PATH: &str = "/log";
 /// 只读状态路径：`GET /status`（与 BLE STATUS 特征同一份 JSON）。
 pub const STATUS_PATH: &str = "/status";
+/// 运行记录列表：`GET /api/v1/records`。
+pub const RECORDS_PATH: &str = "/api/v1/records";
+/// 单条运行记录数据：`GET /api/v1/records/<id>`。
+pub const RECORDS_PREFIX: &str = "/api/v1/records/";
 /// 日志响应体上限（字节）。
 const LOG_BODY_MAX: usize = 6144;
 /// 监听端口（明文 HTTP）。
 pub const HTTP_PORT: u16 = 80;
+/// 单条记录数据的分块大小（5 字节采样点 × 100 = 500 字节）。
+const RECORD_STREAM_CHUNK: usize = 500;
+/// OTA 进行中拒绝运行记录数据接口时的重试提示（秒）。
+const RECORD_RETRY_AFTER_SECS: u32 = 30;
 
 /// 成功：镜像写入并校验通过、启动分区已切换。
 pub const HTTP_OK: u16 = 200;
@@ -59,6 +75,8 @@ pub const HTTP_PAYLOAD_TOO_LARGE: u16 = 413;
 pub const HTTP_CONFLICT: u16 = 409;
 /// 写入或切槽失败（启动分区未改变）。
 pub const HTTP_INTERNAL_ERROR: u16 = 500;
+/// 服务暂不可用（OTA 进行中时运行记录数据接口让路）。
+pub const HTTP_SERVICE_UNAVAILABLE: u16 = 503;
 
 /// 请求头 / 单次读取缓冲区上限。
 const BUFFER_MAX: usize = 1024;
@@ -126,6 +144,24 @@ pub trait OtaUpdate {
     fn status_json(&mut self) -> Option<String>;
 }
 
+/// 运行记录（时间序列）的只读数据源：由 app 层实现。
+///
+/// **全部同步**：读 flash 的实现只能把字节拷进调用方缓冲后立即返回，
+/// 不得在内部 `await`（HTTP 层负责随后把字节写到 socket）。
+pub trait RecordSource {
+    /// OTA 是否正在进行（进行中时数据接口返回 503 + `Retry-After`）。
+    fn ota_busy(&self) -> bool;
+
+    /// 组装 `GET /api/v1/records` 的 JSON（新→旧；含正在写入、尚未落盘的当前槽）。
+    fn records_json(&mut self) -> Option<String>;
+
+    /// 按 id 查记录头部（`count`/`crc32` 只覆盖已落盘采样）。
+    fn record_header(&mut self, id: u32) -> Option<RecordInfo>;
+
+    /// 从记录头部之后读一段已落盘采样字节，返回写入 `buf` 的字节数。
+    fn read_samples(&mut self, id: u32, start_sample: u32, buf: &mut [u8]) -> Option<usize>;
+}
+
 /// 请求分类。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Request {
@@ -140,6 +176,12 @@ enum Request {
     Log,
     /// `GET /status`：只读状态 JSON。
     Status,
+    /// `GET /api/v1/records`：运行记录列表 JSON。
+    Records,
+    /// `GET /api/v1/records/<id>`：单条记录的二进制数据。
+    Record {
+        id: u32,
+    },
     /// 方法不是 POST（且不是允许的 GET）。
     WrongMethod,
     /// 路径不符。
@@ -148,16 +190,25 @@ enum Request {
     Malformed,
 }
 
-/// 明文 HTTP OTA 服务。
+/// 明文 HTTP OTA 服务（同时提供只读日志/状态与运行记录接口）。
 pub struct OtaServer<'a> {
     token: &'a mut dyn TokenGate,
     update: &'a mut dyn OtaUpdate,
+    records: &'a mut dyn RecordSource,
 }
 
 impl<'a> OtaServer<'a> {
-    /// `token` 与 `update` 由 app 层提供（各自通常是内部持锁的共享状态）。
-    pub fn new(token: &'a mut dyn TokenGate, update: &'a mut dyn OtaUpdate) -> Self {
-        Self { token, update }
+    /// `token` / `update` / `records` 由 app 层提供（各自通常是内部持锁的共享状态）。
+    pub fn new(
+        token: &'a mut dyn TokenGate,
+        update: &'a mut dyn OtaUpdate,
+        records: &'a mut dyn RecordSource,
+    ) -> Self {
+        Self {
+            token,
+            update,
+            records,
+        }
     }
 
     /// 常驻服务循环，每个实例只监听对应的 Wi-Fi 协议栈。
@@ -277,6 +328,36 @@ impl<'a> OtaServer<'a> {
                 };
                 return send_body(socket, HTTP_OK, "OK", "application/json", json.as_bytes()).await;
             }
+            Request::Records => {
+                if buffered_body != 0 || content_length.is_some_and(|len| len != 0) {
+                    return respond(socket, HTTP_BAD_REQUEST).await;
+                }
+                // 只读：不触碰 OTA 状态、也不消耗令牌。列表只来自 RAM 元数据。
+                let Some(json) = self.records.records_json() else {
+                    return respond(socket, HTTP_INTERNAL_ERROR).await;
+                };
+                return send_body(
+                    socket,
+                    HTTP_OK,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    json.as_bytes(),
+                )
+                .await;
+            }
+            Request::Record { id } => {
+                if buffered_body != 0 || content_length.is_some_and(|len| len != 0) {
+                    return respond(socket, HTTP_BAD_REQUEST).await;
+                }
+                // OTA 进行中让路：数据接口可能连续读 flash，避免拖慢 OTA 收尾。
+                if self.records.ota_busy() {
+                    return respond_retry_after(socket).await;
+                }
+                let Some(header) = self.records.record_header(id) else {
+                    return respond(socket, HTTP_NOT_FOUND).await;
+                };
+                return self.send_record(socket, id, &header).await;
+            }
             Request::Ota { token } => {
                 *is_upload = true;
                 diag::push(format_args!("ota: Wi-Fi 收到上传请求"));
@@ -317,6 +398,48 @@ impl<'a> OtaServer<'a> {
             self.update.schedule_reboot();
         }
         result.map_err(|_| ())?
+    }
+
+    /// 发送单条运行记录：32 字节二进制头 + 已落盘的 `sampleCount × 5` 字节采样点。
+    ///
+    /// 分块读取/发送：栈上只有 [`RECORD_STREAM_CHUNK`] 字节的块缓冲（不会一次开 8 KiB）；
+    /// 每块「读 flash → 释放借用 → 写 socket」严格分开，flash 借用不跨越 `await`。
+    async fn send_record(
+        &mut self,
+        socket: &mut TcpSocket<'_>,
+        id: u32,
+        record: &RecordInfo,
+    ) -> Result<(), ()> {
+        let count = record.count.min(RECORD_SLOT_SAMPLES);
+        let sample_bytes = count as usize * RECORD_SAMPLE_BYTES;
+        let length = sample_bytes as u32 + thermal_core::records::RECORD_SLOT_HEADER_BYTES as u32;
+        let mut head: heapless::String<192> = heapless::String::new();
+        write!(
+            head,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\n\r\n"
+        )
+        .map_err(|_| ())?;
+        send_response(socket, head.as_bytes()).await?;
+        let wire = thermal_core::records::encode_wire_header(record);
+        send_response(socket, &wire).await?;
+
+        let mut chunk = [0u8; RECORD_STREAM_CHUNK];
+        let mut sent = 0u32;
+        while sent < count {
+            let per_chunk = (RECORD_STREAM_CHUNK / RECORD_SAMPLE_BYTES) as u32;
+            let take = (count - sent).min(per_chunk);
+            let want = take as usize * RECORD_SAMPLE_BYTES;
+            let Some(read) = self.records.read_samples(id, sent, &mut chunk[..want]) else {
+                // 头已发出，无法再改状态码：只能断开连接让客户端判为失败。
+                return Err(());
+            };
+            if read == 0 {
+                return Err(());
+            }
+            send_response(socket, &chunk[..read]).await?;
+            sent += (read / RECORD_SAMPLE_BYTES) as u32;
+        }
+        Ok(())
     }
 
     /// 收完正文、写 inactive 槽、校验并切槽，返回要回给手机的状态码。
@@ -472,12 +595,24 @@ async fn respond(socket: &mut TcpSocket<'_>, code: u16) -> Result<(), ()> {
         HTTP_PAYLOAD_TOO_LARGE => "Payload Too Large",
         HTTP_CONFLICT => "Conflict",
         HTTP_INTERNAL_ERROR => "Internal Server Error",
+        HTTP_SERVICE_UNAVAILABLE => "Service Unavailable",
         _ => "Error",
     };
     let mut head: heapless::String<96> = heapless::String::new();
     let _ = write!(
         head,
         "HTTP/1.1 {code} {reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    send_response(socket, head.as_bytes()).await
+}
+
+/// 503 + `Retry-After`：OTA 进行中时运行记录数据接口暂时不可用。
+async fn respond_retry_after(socket: &mut TcpSocket<'_>) -> Result<(), ()> {
+    let mut head: heapless::String<128> = heapless::String::new();
+    let _ = write!(
+        head,
+        "HTTP/1.1 {} Service Unavailable\r\nConnection: close\r\nRetry-After: {}\r\nContent-Length: 0\r\n\r\n",
+        HTTP_SERVICE_UNAVAILABLE, RECORD_RETRY_AFTER_SECS
     );
     send_response(socket, head.as_bytes()).await
 }
@@ -588,9 +723,23 @@ fn parse_head(head: &str) -> (Request, Option<u32>) {
         if target == STATUS_PATH {
             return (Request::Status, content_length);
         }
+        // 运行记录：列表与单条数据都只读。`<id>` 必须是纯十进制数字，否则 404。
+        if target == RECORDS_PATH {
+            return (Request::Records, content_length);
+        }
+        if let Some(rest) = target.strip_prefix(RECORDS_PREFIX) {
+            return match rest.parse::<u32>() {
+                Ok(id) => (Request::Record { id }, content_length),
+                Err(_) => (Request::WrongPath, content_length),
+            };
+        }
         return (Request::WrongPath, content_length);
     }
     if method != "POST" {
+        return (Request::WrongMethod, content_length);
+    }
+    // 运行记录接口只支持 GET：其他方法（含 POST）一律 405，而不是 404。
+    if target == RECORDS_PATH || target.starts_with(RECORDS_PREFIX) {
         return (Request::WrongMethod, content_length);
     }
     if target != OTA_PATH {

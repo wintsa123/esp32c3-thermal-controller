@@ -50,6 +50,7 @@ extern crate alloc;
 mod app;
 mod hw;
 mod ota;
+mod records;
 mod store;
 
 #[cfg(feature = "radio")]
@@ -228,6 +229,20 @@ async fn radio_app(peripherals: Peripherals) {
 // 应用状态
 // ---------------------------------------------------------------------------
 
+/// 运行记录推进方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordAction {
+    /// 普通一步：按风扇工作状态开始/结束记录并落盘采样。
+    Step,
+    /// 复位/关机类事件：结束当前记录（落盘 + 关闭检查点）。
+    Finish,
+}
+
+/// 运行记录错误 → 日志短文本。
+fn records_error_text(error: thermal_core::records::RecordError) -> &'static str {
+    records::error_text(error)
+}
+
 /// 初始化完成后主循环需要持有的全部状态。
 ///
 /// 引入无线之前这些量都是 `main` 的局部变量；为了让「无线（异步）」与「无无线（阻塞）」
@@ -240,6 +255,8 @@ struct App<'d> {
     flash: RefCell<FlashStorage<'d>>,
     #[allow(dead_code)]
     storage: Option<store::Storage>,
+    /// 运行记录（时间序列）：页缓冲 + 8 槽环形落盘状态。
+    records: RefCell<records::RecordStore>,
     /// BLE → 主循环的待办（仅无线构建）。
     #[cfg(feature = "radio")]
     mailbox: RefCell<radio::Mailbox>,
@@ -430,10 +447,14 @@ impl<'d> App<'d> {
             shared.wifi_provisioning.set_enabled(false);
         }
 
+        // ---- 9. 运行记录：扫描 8 个槽位，页缓冲 4 KiB 放堆上（控制环起来后才建记录）----
+        let records = records::RecordStore::new(storage.as_ref(), &mut flash);
+
         Self {
             shared: RefCell::new(shared),
             flash: RefCell::new(flash),
             storage,
+            records: RefCell::new(records),
             #[cfg(feature = "radio")]
             mailbox: RefCell::new(radio::Mailbox::new()),
             #[cfg(feature = "radio")]
@@ -463,18 +484,30 @@ impl<'d> App<'d> {
         crate::radio::diag::push_printed(args);
     }
 
-    /// 主循环的一步：先把 BLE 投递的待办应用/持久化，再轮询 UART 与温控 tick。
+    /// 主循环的一步：先应用 BLE 待办，再轮询 UART 与温控 tick，最后推进运行记录。
     ///
     /// **不含任何 `await`**，因此内部所有 `RefCell` 借用都不会跨越挂起点。
     fn step(&self, start: Instant, last_tick_ms: &mut u64) {
+        let now_ms = start.elapsed().as_millis();
+
         #[cfg(feature = "radio")]
         self.drain_mailbox();
 
-        // UART 行命令（非阻塞，保留 CR/LF 一起交给 thermal-core 判定）
-        if let Some(console) = self.console.borrow_mut().as_mut() {
-            if let Some(line) = console.poll_line() {
+        // UART 行命令（非阻塞，保留 CR/LF 一起交给 thermal-core 判定）。
+        // 先解析再处理：`DOWNLOAD` 会在应答后立刻软复位，必须先结束运行记录。
+        let line = match self.console.borrow_mut().as_mut() {
+            Some(console) => console.poll_line(),
+            None => None,
+        };
+        if let Some(line) = line {
+            let command = protocol::parse_uart_line(&line);
+            if matches!(command, protocol::UartCommand::Download) {
+                self.pump_records(now_ms, RecordAction::Finish);
+            }
+            let mut console = self.console.borrow_mut();
+            if let Some(console) = console.as_mut() {
                 let mut boot_select = self.boot_select.borrow_mut();
-                handle_line(console, &mut boot_select, &line, &self.delay);
+                handle_line(console, &mut boot_select, command, &self.delay);
             }
         }
 
@@ -488,7 +521,6 @@ impl<'d> App<'d> {
         }
 
         // 本地温控 tick
-        let now_ms = start.elapsed().as_millis();
         if now_ms.saturating_sub(*last_tick_ms) >= TICK_MS
             || self.shared.borrow().temporary_update_due(now_ms)
         {
@@ -556,8 +588,99 @@ impl<'d> App<'d> {
             };
             if can_restart {
                 self.log(format_args!("config: PWM 频率已变更，软件复位使其生效\r\n"));
+                // 复位前结束运行记录（落盘 + 关闭检查点）。
+                self.pump_records(now_ms, RecordAction::Finish);
                 self.delay.delay_millis(20);
                 esp_hal::system::software_reset();
+            }
+        }
+
+        // 运行记录：按风扇工作状态开/停记录，把 tick 里取到的采样交给记录模块。
+        self.pump_records(now_ms, RecordAction::Step);
+    }
+
+    /// 运行记录状态推进：风扇工作段开始/结束、3 s 采样落盘、OTA/复位请求。
+    ///
+    /// - [`RecordAction::Step`]：按 `Shared::fan_working` 的上升/下降沿开始/结束记录，
+    ///   把 tick 取到的采样交给记录模块，并处理 OTA 的「尽快落盘」请求；
+    /// - [`RecordAction::Finish`]：复位/关机类事件前结束当前记录（落盘 + 关闭检查点）。
+    ///
+    /// 全程同步，不跨越 `await` 持有任何 `RefCell` 借用。
+    fn pump_records(&self, now_ms: u64, action: RecordAction) {
+        let Some(storage) = self.storage.as_ref() else {
+            return;
+        };
+        let (fan_working, pending, flush_requested, finish_requested, hold) = {
+            let mut shared = self.shared.borrow_mut();
+            (
+                shared.fan_working,
+                shared.record_pending.take(),
+                core::mem::take(&mut shared.record_flush_requested),
+                core::mem::take(&mut shared.record_finish_requested),
+                shared.record_hold,
+            )
+        };
+        let mut records = self.records.borrow_mut();
+        let mut flash = self.flash.borrow_mut();
+
+        // 复位/关机类事件：结束记录后不再采样。
+        if matches!(action, RecordAction::Finish) || finish_requested {
+            if finish_requested {
+                // 即将复位（蓝牙自愈复位有 100 ms 窗口）：在真正复位前禁止再开新记录。
+                self.shared.borrow_mut().record_hold = true;
+            }
+            if records.is_recording() {
+                if let Err(error) = records.finish(storage, &mut flash, now_ms) {
+                    self.log(format_args!(
+                        "record: 结束记录失败（{}）\r\n",
+                        records_error_text(error)
+                    ));
+                }
+            }
+            return;
+        }
+
+        // 已请求结束记录、等待复位：不再开始新记录。
+        if hold {
+            return;
+        }
+
+        if fan_working {
+            // 风扇开始工作：立刻开一条新记录（身份头 + 清空槽位）。
+            if !records.is_recording() {
+                let uptime_sec = (now_ms / 1000).min(u64::from(u32::MAX)) as u32;
+                if let Err(error) = records.begin(storage, &mut flash, uptime_sec, now_ms) {
+                    self.log(format_args!(
+                        "record: 开始记录失败（{}）\r\n",
+                        records_error_text(error)
+                    ));
+                    return;
+                }
+            }
+            if let Some(sample) = pending {
+                if let Err(error) = records.push_sample(storage, &mut flash, sample, now_ms) {
+                    self.log(format_args!(
+                        "record: 采样落盘失败（{}）\r\n",
+                        records_error_text(error)
+                    ));
+                }
+            }
+            // OTA 开始：把当前缓冲尽快落盘（记录继续）。
+            if flush_requested {
+                if let Err(error) = records.flush(storage, &mut flash, now_ms) {
+                    self.log(format_args!(
+                        "record: 落盘失败（{}）\r\n",
+                        records_error_text(error)
+                    ));
+                }
+            }
+        } else if records.is_recording() {
+            // 两个风扇都不再工作：结束这条记录。
+            if let Err(error) = records.finish(storage, &mut flash, now_ms) {
+                self.log(format_args!(
+                    "record: 结束记录失败（{}）\r\n",
+                    records_error_text(error)
+                ));
             }
         }
     }
@@ -615,12 +738,14 @@ impl<'d> App<'d> {
         let mut last_tick_ms: u64 = 0;
         loop {
             self.step(start, &mut last_tick_ms);
-            if self
+            let rebooting = self
                 .shared
                 .borrow()
                 .ota_reboot_at
-                .is_some_and(|at| at <= embassy_time::Instant::now())
-            {
+                .is_some_and(|at| at <= embassy_time::Instant::now());
+            if rebooting {
+                // OTA 成功后复位前结束运行记录（落盘 + 关闭检查点）。
+                self.pump_records(start.elapsed().as_millis(), RecordAction::Finish);
                 esp_hal::system::software_reset();
             }
             // 让出执行器：无线分支在两次轮询之间运行。
@@ -636,7 +761,7 @@ impl<'d> App<'d> {
         use radio::{
             ble,
             http::{OtaServer, HTTP_PORT},
-            wifi, BleBridge, OtaBridge, TokenBridge, WifiBridge,
+            wifi, BleBridge, OtaBridge, RecordBridge, TokenBridge, WifiBridge,
         };
 
         // 大对象放堆上：trouble-host 的 HostResources 与网络栈资源都不适合放任务栈。
@@ -685,6 +810,13 @@ impl<'d> App<'d> {
         let mut ap_token = TokenBridge::new(&token);
         let mut ap_ota = OtaBridge::new(&self.shared, &self.flash, &self.mailbox);
         let mut ble_ota = OtaBridge::new(&self.shared, &self.flash, &self.mailbox);
+        // 运行记录只读接口：列表来自 RAM 元数据，数据从 flash 槽位分块读取。
+        let mut record_bridge = RecordBridge::new(
+            &self.shared,
+            &self.records,
+            self.storage.as_ref(),
+            &self.flash,
+        );
 
         self.log(format_args!(
             "radio: 已启动（每 {} ms 轮询本地温控）\r\n",
@@ -705,7 +837,7 @@ impl<'d> App<'d> {
                 ble_resources,
             ),
             async {
-                OtaServer::new(&mut ap_token, &mut ap_ota)
+                OtaServer::new(&mut ap_token, &mut ap_ota, &mut record_bridge)
                     .serve(ap, HTTP_PORT)
                     .await
             },
@@ -719,17 +851,18 @@ impl<'d> App<'d> {
     }
 }
 
-/// 处理一行 UART 命令。
+/// 处理一条 UART 命令。
 ///
 /// `thermal_core::protocol::parse_uart_line` 要求把行终止符一起传入（`"DOWNLOAD\r\n"` 等），
-/// `hw::uart::Console::poll_line` 返回的就是含终止符的整行。
+/// `hw::uart::Console::poll_line` 返回的就是含终止符的整行；解析放在 `step` 里完成，
+/// 以便 `DOWNLOAD` 在应答前先把运行记录落盘。
 fn handle_line(
     console: &mut Console<'static>,
     boot_select: &mut Option<GPIO9<'static>>,
-    line: &str,
+    command: protocol::UartCommand,
     delay: &Delay,
 ) {
-    match protocol::parse_uart_line(line) {
+    match command {
         // 空行忽略。
         protocol::UartCommand::Empty => {}
 

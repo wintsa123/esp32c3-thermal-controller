@@ -22,6 +22,7 @@ pub mod history;
 pub mod ntc;
 pub mod ota;
 pub mod protocol;
+pub mod records;
 pub mod status;
 pub mod store;
 

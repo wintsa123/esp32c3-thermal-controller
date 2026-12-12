@@ -50,6 +50,8 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.Base64
@@ -91,6 +93,8 @@ class MainActivity : Activity() {
     // 字节已全部发完：设备正在校验并切换启动分区，此阶段不接受中止。
     @Volatile private var uploadFlushPhase = false
     @Volatile private var wifiUpload: WifiOtaClient? = null
+    // 运行记录接口一次只处理一个请求：串行化避免用户连续点按记录时把设备热点压满。
+    private var recordsBusy = false
     // 蓝牙直传目前没有接线到 dispatch（见 cancelUpload 的说明），保留引用以便接入后复用同一中止动作。
     @Volatile private var bleUpload: BleOtaTransfer? = null
     private var pendingInsets: Pair<Int, Int>? = null
@@ -400,6 +404,9 @@ class MainActivity : Activity() {
         fun thermalApiVersion(): Int = 1
 
         @JavascriptInterface
+        fun recordsApiVersion(): Int = 1
+
+        @JavascriptInterface
         fun invoke(action: String, payloadJson: String, requestId: String) {
             // WebView JS 接口运行在线程池中；UI 与 GATT 状态统一回到主线程。
             mainHandler.post {
@@ -477,6 +484,8 @@ class MainActivity : Activity() {
             "exportAppLogs" -> exportAppLogs(requestId, payload.opt("text") as? String)
             "getThermalCapabilities" -> result(requestId, true, JSONObject().put("supported", ble.supportsThermal()))
             "readThermalHistory" -> readThermalHistory(requestId, payload.opt("output") as? String)
+            "fetchRecords" -> fetchRecords(requestId, payload)
+            "fetchRecord" -> fetchRecord(requestId, payload)
             "replaceThermalCurves" -> writeThermalCommand(requestId, UUID_CONFIG,
                 ThermalBridgePayloads.curvesCommand(payload.optJSONArray("groups")), "曲线分组或节点格式无效。")
             "setTemporaryFan" -> writeThermalCommand(requestId, UUID_CONTROL,
@@ -691,6 +700,128 @@ class MainActivity : Activity() {
                 else result(requestId, true, history)
             }
         }
+    }
+
+    // ———— 运行记录接口（设备热点 HTTP，经原生代理；页面来自 file://，不能直接 fetch） ————
+
+    private fun fetchRecords(requestId: String, payload: JSONObject) {
+        val ipv4 = payload.optString("ipv4")
+        if (!validIPv4(ipv4)) {
+            result(requestId, false, "设备热点地址无效，请重新连接设备并开启热点。")
+            return
+        }
+        runRecordTask(requestId) {
+            val connection = openRecordsConnection(ipv4, "/api/v1/records", RECORDS_LIST_TIMEOUT_MS)
+            try {
+                val code = connection.responseCode
+                if (code != HttpURLConnection.HTTP_OK) {
+                    throw WifiOtaFailure(recordHttpError(code, connection.getHeaderField("Retry-After"), "记录列表"))
+                }
+                val body = readRecordBody(connection, RECORDS_LIST_MAX_BYTES)
+                try {
+                    JSONObject(String(body, StandardCharsets.UTF_8))
+                } catch (_: JSONException) {
+                    throw WifiOtaFailure("设备返回的记录列表不是有效 JSON。")
+                }
+            } finally {
+                connection.disconnect()
+            }
+        }
+    }
+
+    private fun fetchRecord(requestId: String, payload: JSONObject) {
+        val ipv4 = payload.optString("ipv4")
+        val id = payload.optLong("id", -1L)
+        if (!validIPv4(ipv4)) {
+            result(requestId, false, "设备热点地址无效，请重新连接设备并开启热点。")
+            return
+        }
+        if (id < 0 || id > 0xffff_ffffL) {
+            result(requestId, false, "记录编号无效。")
+            return
+        }
+        runRecordTask(requestId) {
+            val connection = openRecordsConnection(ipv4, "/api/v1/records/$id", RECORD_DOWNLOAD_TIMEOUT_MS)
+            try {
+                val code = connection.responseCode
+                if (code != HttpURLConnection.HTTP_OK) {
+                    throw WifiOtaFailure(recordHttpError(code, connection.getHeaderField("Retry-After"), "单条记录"))
+                }
+                val bytes = readRecordBody(connection, RECORD_MAX_BYTES)
+                if (bytes.size < RECORD_HEADER_BYTES) throw WifiOtaFailure("设备返回的记录数据不完整。")
+                // 记录最大 8 KiB（32 + 1632 × 5），Base64 后仍在一次 evaluateJavascript 的稳妥范围内；
+                // 选 Base64 而不是临时文件：不需要额外的文件生命周期管理与清理，也不会在私有目录留下记录副本。
+                JSONObject().put("byteLength", bytes.size)
+                    .put("base64", Base64.getEncoder().encodeToString(bytes))
+            } finally {
+                connection.disconnect()
+            }
+        }
+    }
+
+    private fun runRecordTask(requestId: String, task: () -> JSONObject) {
+        if (recordsBusy) {
+            result(requestId, false, "已有记录请求正在进行，请稍后重试。")
+            return
+        }
+        recordsBusy = true
+        ioExecutor.execute {
+            val outcome = runCatching(task)
+            mainHandler.post {
+                recordsBusy = false
+                if (isDestroyed) return@post
+                outcome.onSuccess { result(requestId, true, it) }
+                    .onFailure { error ->
+                        appendAppLog("[记录] 读取失败（${error.javaClass.simpleName}）。")
+                        result(requestId, false, recordErrorMessage(error))
+                    }
+            }
+        }
+    }
+
+    private fun openRecordsConnection(ipv4: String, path: String, timeoutMs: Int): HttpURLConnection {
+        val manager = getSystemService(ConnectivityManager::class.java)
+            ?: throw WifiOtaFailure("Android 网络服务不可用。")
+        return WifiOtaClient(manager) { appendAppLog("[记录] $it") }.openHotspotGet(ipv4, path, timeoutMs)
+    }
+
+    /** 单次读取上限在读取过程里也复查，避免设备未声明 Content-Length 时无限读取。 */
+    private fun readRecordBody(connection: HttpURLConnection, limit: Int): ByteArray {
+        if (connection.contentLengthLong > limit) throw WifiOtaFailure("设备返回的数据超过单次读取上限。")
+        connection.inputStream.use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(4096)
+            var total = 0
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > limit) throw WifiOtaFailure("设备返回的数据超过单次读取上限。")
+                output.write(buffer, 0, count)
+            }
+            return output.toByteArray()
+        }
+    }
+
+    private fun recordHttpError(code: Int, retryAfterHeader: String?, target: String): String = when (code) {
+        // 详情 404 = 记录在列表读取之后被新记录覆盖；列表 404 通常意味着固件还没有该接口。
+        404 -> if (target == "记录列表") "设备没有运行记录接口（HTTP 404），请升级固件。" else "该记录已被新记录覆盖。"
+        405 -> "设备固件不支持记录接口（HTTP 405），请升级固件。"
+        503 -> {
+            // OTA 进行中固件回 503；遵守 Retry-After，让用户知道大概多久后能再试。
+            val seconds = retryAfterHeader?.trim()?.toLongOrNull()?.coerceIn(1L, 3600L)
+            if (seconds == null) "设备正在升级固件，记录接口暂不可用，请稍后重试。"
+            else "设备正在升级固件，记录接口暂不可用，请约 $seconds 秒后重试。"
+        }
+        else -> "设备返回意外的记录应答（HTTP $code）。"
+    }
+
+    private fun recordErrorMessage(error: Throwable): String = when (error) {
+        is WifiOtaFailure -> error.message ?: "读取设备记录失败。"
+        is SocketTimeoutException -> "读取设备记录超时，请确认手机已连接到设备热点后重试。"
+        is SecurityException -> "读取设备记录受 Android 网络权限限制，请检查应用是否可以访问本地网络。"
+        is IOException -> "连接设备热点失败，请确认已在手机 Wi-Fi 设置中连接设备热点后重试。"
+        else -> "读取设备记录失败，请查看应用日志。"
     }
 
     private fun writeThermalCommand(requestId: String, uuid: UUID, command: JSONObject?, invalidMessage: String) {
@@ -1529,6 +1660,14 @@ class MainActivity : Activity() {
         private const val OTA_IMAGE_MAX_BYTES = 1_966_080
         private const val OTA_BASE64_MAX_CHARS = ((OTA_IMAGE_MAX_BYTES + 2) / 3) * 4
         private const val OTA_IMAGE_LENGTH_ERROR = "固件大小需大于 0 且不超过 1,966,080 字节。"
+        // 记录接口：列表轻量（15 s），单条含二进制（30 s）；两者都限制单次读取字节数。
+        private const val RECORDS_LIST_TIMEOUT_MS = 15_000
+        private const val RECORD_DOWNLOAD_TIMEOUT_MS = 30_000
+        private const val RECORDS_LIST_MAX_BYTES = 65_536
+        private const val RECORD_HEADER_BYTES = 32
+        // 记录采样点 5 字节（temp i8 + rpmA u16 + rpmB u16），容量 1632 点 → 32 + 1632 × 5 = 8192 字节，再留 1 KiB 余量。
+        private const val RECORD_MAX_SAMPLES = 1632
+        private const val RECORD_MAX_BYTES = RECORD_HEADER_BYTES + RECORD_MAX_SAMPLES * 5 + 1024
         private const val REQUEST_BLUETOOTH = 7401
         private const val REQUEST_FILE_PICKER = 7402
         private const val REQUEST_DOCUMENT_EXPORT = 7403
