@@ -32,7 +32,7 @@
 
 - APK：1.1.14 / versionCode 15（内置页面修订 17，`webRevision` 默认值 14 → 17）；`update/app-1.1.14.apk`，大小 1,377,795 字节，sha256 `d40be2c34c7e8b2f5ddaaaee177dfd7a018ef8ab0ecfd8972b2ef7c79556632c`；Debug 签名证书与已装 1.1.13 相同（CN=Android Debug，sha256 `d7bcb7c3…80fce9`），可直接覆盖安装。
 - HTML：1.1.14 / 修订 17 / minApk 15，`update/web-r17.zip`，255,038 字节，sha256 `6775fe8e63014dd2423312b1c38b7fbf0ff980748572625afc681704ccd683fd`；已回读校验回读压缩包与源码一致。
-- `update/release.json` sequence 6，`update/manifest.json` 已重签并用发布公钥校验签名；APK/HTML/固件哈希与大小全部一致。**尚未 git push**。
+- `update/release.json` sequence 6，`update/manifest.json` 已重签并用发布公钥校验签名；APK/HTML/固件哈希与大小全部一致。**已推送到 GitHub**：`main` 提交 `d15ca33`；推送后回读 raw：manifest 为 sequence 6 且签名有效，`app-1.1.14.apk`（1,377,795 字节）与 `web-r17.zip`（255,038 字节）的 sha256 与本地一致。
 
 ### 验证
 
