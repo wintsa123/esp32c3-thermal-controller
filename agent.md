@@ -36,11 +36,18 @@
 - 用 Edge headless + 假原生桥复核：拖动一半时 `innerWidth` 保持 412 且底栏可见、两个标签高亮渐变；接线说明 5 行显示；特殊接线/两口并用界面与设备页 `≈508 RPM` 换算正常；曲线编辑器右侧 RPM 轴与节点换算正常。
 - 真机待验证：不同 WebView 宽度下的底栏与高亮、实际风扇自检/水泵临时满速检测（含断连时的恢复路径）、转速换算显示。
 
-### HTML 发布（本地已生成，待推送）
+### HTML 发布（已推送）
 
 - `update/web-r16.zip`（页面修订 16）+ `update/release.json`（sequence 5）+ 重签 `update/manifest.json`；`apk` 条目保持 1.1.13 / revision 14 不变，`firmware` 条目保持 1.1.9 / revision 0。
 - 已用发布公钥本地校验：签名有效；`web-r16.zip` 大小 252,351 字节，sha256 `1f59a22b561e685dbe8c0dc46e5f647641caeffdccea292c1872a009ebc35106`；APK/固件哈希与现有文件一致。
-- **尚未 `git push`**；推送后 GitHub raw 约 5 分钟缓存生效，已装 1.1.13 的设备在更新中心会看到 HTML 修订 16，APK 行保持“当前没有可用更新”。
+- **已推送到 GitHub**：`main` 分支提交 `7282a4f`。`web-r16.zip` 已从 raw.githubusercontent.com 回读，大小与 sha256 和本地完全一致；manifest.json 受 raw CDN 约 5 分钟缓存影响，推送后短暂仍可能读到 sequence 4，稍后重试即为 sequence 5。
+- 已装 1.1.13 的设备在更新中心会看到 HTML 修订 16，APK 行保持“当前没有可用更新”。
+
+### 真机待验证
+
+- 不同 WebView 宽度下拖动一半：底栏可见、两标签高亮渐变、松手后落到目标页。
+- 风扇自检检测转速、水泵临时写 100% 曲线检测并恢复（尤其检测中蓝牙断开、恢复失败提示）。
+- 特殊接线两口并用保存后设备回读、以及与固件 `fan_en_group`/频率约束的实机行为。
 
 ## 2026-12-12 手机端 Web 修复（HTML 修订 15）
 
