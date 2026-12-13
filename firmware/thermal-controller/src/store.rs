@@ -55,7 +55,8 @@ const CONFIG_SLOTS: [u32; 2] = [0x0000, 0x2000];
 #[cfg(feature = "radio")]
 const BLE_BOND_SLOTS: [u32; 2] = [0x8000, 0xA000];
 /// 独立双槽，配置、旧凭据、BLE 配对槽及分区表均不迁移。
-#[cfg(feature = "radio")]
+///
+/// 定时重启也要在无无线构建里持久化，因此不按 `radio` feature 裁剪。
 const HOTSPOT_SLOTS: [u32; 2] = [0xC000, 0xE000];
 // `0x4000`、`0x6000` 是旧版路由器凭据槽：本模块既不读也不写；运行记录模块已把它们
 // 连同 `0x10000..0x20000` 一起回收为 10 个 8 KiB 槽位（首次使用前整槽擦除，
@@ -81,6 +82,32 @@ pub enum StoreError {
     /// 配置序列化失败。
     Json,
 }
+
+/// 定时重启设置（App 下发；设备只按倒计时执行，不依赖联网对时）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RebootSettings {
+    pub enabled: bool,
+    /// 0 = 每天，1 = 每周。
+    pub mode: u8,
+    /// 0 = 周一 … 6 = 周日（每天模式忽略）。
+    pub weekday: u8,
+    pub hour: u8,
+    pub minute: u8,
+    /// 距下一次重启的秒数。
+    pub delay_secs: u32,
+}
+
+/// 设备级设置：热点开关 + 定时重启。与旧的「单字节热点开关」记录兼容。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeviceSettings {
+    pub hotspot_enabled: bool,
+    pub reboot: RebootSettings,
+}
+
+/// 设置记录 body 版本 2（版本 1 是旧固件的一字节热点开关）。
+const SETTINGS_BODY_VERSION: u8 = 2;
+/// 设置记录 body 长度（版本 2）。
+const SETTINGS_BODY_LEN: usize = 11;
 
 /// `storage` 分区的访问器。只保存一个 32 字节的分区表条目，不借用 flash。
 pub struct Storage {
@@ -187,33 +214,38 @@ impl Storage {
         self.write_next(flash, &CONFIG_SLOTS, json.as_bytes())
     }
 
+    /// 读取设备级设置；旧版一字节热点记录仍可读（定时重启视为关闭）。
+    pub fn load_settings(&self, flash: &mut FlashStorage<'_>) -> DeviceSettings {
+        self.best_slot(flash, &HOTSPOT_SLOTS, SETTINGS_BODY_LEN)
+            .and_then(|slot| parse_settings_body(&slot.body))
+            .unwrap_or_default()
+    }
+
+    /// 保存设备级设置（热点开关 + 定时重启）。
+    pub fn save_settings(
+        &self,
+        flash: &mut FlashStorage<'_>,
+        settings: &DeviceSettings,
+    ) -> Result<(), StoreError> {
+        self.write_next(flash, &HOTSPOT_SLOTS, &settings_body(settings))
+    }
+
     /// 返回最后保存的热点开关；首次运行或两个槽均无有效记录时默认关闭。
     #[cfg(feature = "radio")]
     pub fn load_hotspot_enabled(&self, flash: &mut FlashStorage<'_>) -> bool {
-        let [a, b] = HOTSPOT_SLOTS.map(|base| self.read_slot(flash, base, 1));
-        let slots = if a.as_ref().map(|slot| slot.seq) >= b.as_ref().map(|slot| slot.seq) {
-            [a, b]
-        } else {
-            [b, a]
-        };
-        slots
-            .into_iter()
-            .flatten()
-            .find_map(|slot| match slot.body.as_slice() {
-                [0] => Some(false),
-                [1] => Some(true),
-                _ => None,
-            })
-            .unwrap_or(false)
+        self.load_settings(flash).hotspot_enabled
     }
 
+    /// 只更新热点开关，保留已有的定时重启设置。
     #[cfg(feature = "radio")]
     pub fn save_hotspot_enabled(
         &self,
         flash: &mut FlashStorage<'_>,
         enabled: bool,
     ) -> Result<(), StoreError> {
-        self.write_next(flash, &HOTSPOT_SLOTS, &[u8::from(enabled)])
+        let mut settings = self.load_settings(flash);
+        settings.hotspot_enabled = enabled;
+        self.save_settings(flash, &settings)
     }
 
     /// 读取加密配对的二进制密钥记录；只交给 BLE 安全管理器，不得输出到日志或协议。
@@ -353,6 +385,50 @@ impl Storage {
             .map_err(|_| StoreError::Storage)?;
         Ok(())
     }
+}
+
+/// 解析设置记录 body。版本 1 只有热点开关字节；版本 2 追加定时重启字段。
+fn parse_settings_body(body: &[u8]) -> Option<DeviceSettings> {
+    match body {
+        [hotspot] if *hotspot <= 1 => Some(DeviceSettings {
+            hotspot_enabled: *hotspot == 1,
+            reboot: RebootSettings::default(),
+        }),
+        [version, hotspot, enabled, mode, weekday, hour, minute, d0, d1, d2, d3]
+            if *version == SETTINGS_BODY_VERSION && *hotspot <= 1 && *enabled <= 1 =>
+        {
+            Some(DeviceSettings {
+                hotspot_enabled: *hotspot == 1,
+                reboot: RebootSettings {
+                    enabled: *enabled == 1,
+                    mode: *mode,
+                    weekday: *weekday,
+                    hour: *hour,
+                    minute: *minute,
+                    delay_secs: u32::from_le_bytes([*d0, *d1, *d2, *d3]),
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// 序列化为版本 2 的设置记录 body。
+fn settings_body(settings: &DeviceSettings) -> [u8; SETTINGS_BODY_LEN] {
+    let delay = settings.reboot.delay_secs.to_le_bytes();
+    [
+        SETTINGS_BODY_VERSION,
+        u8::from(settings.hotspot_enabled),
+        u8::from(settings.reboot.enabled),
+        settings.reboot.mode,
+        settings.reboot.weekday,
+        settings.reboot.hour,
+        settings.reboot.minute,
+        delay[0],
+        delay[1],
+        delay[2],
+        delay[3],
+    ]
 }
 
 /// 一个通过校验的槽。

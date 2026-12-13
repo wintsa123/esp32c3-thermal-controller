@@ -6,9 +6,9 @@ use common::CONFIG_EXAMPLE;
 use thermal_core::config::{ConfigError, DeviceConfig};
 use thermal_core::protocol::{
     check_snapshot, parse_control, parse_uart_line, parse_wifi_credentials, read_frame, ControlOp,
-    FrameError, UartCommand, WriteAssembler, WriteProgress, ATT_WRITE_MAX, CHUNK_MAX, CMD_SNAPSHOT,
-    READ_LAST, READ_MORE, UART_ERR_COMMAND, UART_ERR_EXECUTION, UART_OK_DOWNLOAD, WRITE_DATA,
-    WRITE_START,
+    FrameError, RebootMode, RebootSchedule, UartCommand, WriteAssembler, WriteProgress, ATT_WRITE_MAX,
+    CHUNK_MAX, CMD_SNAPSHOT, READ_LAST, READ_MORE, UART_ERR_COMMAND, UART_ERR_EXECUTION,
+    UART_OK_DOWNLOAD, WRITE_DATA, WRITE_START,
 };
 
 #[test]
@@ -369,6 +369,54 @@ fn control_rename_and_authorize() {
         )),
         Ok(ControlOp::Rename("温".repeat(24)))
     );
+}
+
+#[test]
+fn control_reboot_and_schedule() {
+    assert_eq!(
+        parse_control(r#"{"schemaVersion":1,"op":"system.reboot"}"#),
+        Ok(ControlOp::Reboot)
+    );
+    assert_eq!(
+        parse_control(
+            r#"{"schemaVersion":1,"op":"reboot.schedule","enabled":true,"mode":"daily","weekday":0,"hour":3,"minute":30,"delaySeconds":3600}"#
+        ),
+        Ok(ControlOp::SetRebootSchedule(RebootSchedule {
+            enabled: true,
+            mode: RebootMode::Daily,
+            weekday: 0,
+            hour: 3,
+            minute: 30,
+            delay_seconds: 3600,
+        }))
+    );
+    assert_eq!(
+        parse_control(
+            r#"{"schemaVersion":1,"op":"reboot.schedule","enabled":false,"mode":"weekly","weekday":6,"hour":0,"minute":0,"delaySeconds":604800}"#
+        ),
+        Ok(ControlOp::SetRebootSchedule(RebootSchedule {
+            enabled: false,
+            mode: RebootMode::Weekly,
+            weekday: 6,
+            hour: 0,
+            minute: 0,
+            delay_seconds: 604800,
+        }))
+    );
+
+    for json in [
+        r#"{"schemaVersion":1,"op":"reboot.schedule","enabled":true,"hour":3,"minute":0,"delaySeconds":60}"#,
+        r#"{"schemaVersion":1,"op":"reboot.schedule","enabled":true,"mode":"monthly","weekday":0,"hour":3,"minute":0,"delaySeconds":60}"#,
+        r#"{"schemaVersion":1,"op":"reboot.schedule","enabled":true,"mode":"daily","weekday":7,"hour":3,"minute":0,"delaySeconds":60}"#,
+        r#"{"schemaVersion":1,"op":"reboot.schedule","enabled":true,"mode":"daily","weekday":0,"hour":24,"minute":0,"delaySeconds":60}"#,
+        r#"{"schemaVersion":1,"op":"reboot.schedule","enabled":true,"mode":"daily","weekday":0,"hour":3,"minute":60,"delaySeconds":60}"#,
+        r#"{"schemaVersion":1,"op":"reboot.schedule","enabled":true,"mode":"daily","weekday":0,"hour":3,"minute":0,"delaySeconds":0}"#,
+        r#"{"schemaVersion":1,"op":"reboot.schedule","enabled":true,"mode":"daily","weekday":0,"hour":3,"minute":0,"delaySeconds":1209601}"#,
+        r#"{"schemaVersion":1,"op":"reboot.schedule","enabled":true,"mode":"daily","weekday":0,"hour":3,"minute":0,"delaySeconds":60,"extra":1}"#,
+        r#"{"schemaVersion":2,"op":"system.reboot"}"#,
+    ] {
+        assert!(parse_control(json).is_err(), "应拒绝 CONTROL 对象 {json}");
+    }
 }
 
 #[test]

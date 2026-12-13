@@ -91,6 +91,7 @@ function boot(t, platform, updateApi = false, options = {}) {
     window.AndroidBridge = {
       updateApiVersion: () => updateApi ? 1 : 0,
       wifiApiVersion: () => 1,
+      systemApiVersion: () => 1,
       invoke(action, payload, id) { requests.push({ action, payload: JSON.parse(payload), id }); }
     };
   } else {
@@ -224,8 +225,8 @@ const wifiOff = { enabled: false, apActive: false };
 const wifiOn = { enabled: true, apActive: true, ssid: 'Thermo-Test', password: '01234567', apIpv4: '192.168.4.1' };
 const legacySta = { connected: true, ipv4: '192.168.1.25' };
 
-function sendStatus(page, wifi, ota) {
-  page.emit('status', { schemaVersion: 1, wifi, ota });
+function sendStatus(page, wifi, ota, extra = {}) {
+  page.emit('status', { schemaVersion: 1, wifi, ota, ...extra });
   page.reply(page.next('readStatus'), true, {});
 }
 
@@ -1337,6 +1338,89 @@ test('在线固件下载后出现在「固件」组件里，点上传走已下�
   await page.advance(0);
   // 上传完成后清空选择，避免误以为还能重复上传同一个镜像。
   assert.equal(page.get('firmware-name').textContent, '选择固件文件');
+});
+
+test('App 重启后已下载固件自动回到「固件」组件，可强制重新下载', async t => {
+  const page = boot(t, 'android', true);
+  const snapshot = downloaded => ({
+    configured: true, apkVersion: '1.1.14', apkCode: 15, htmlVersion: '1.1.14', htmlRevision: 17,
+    apk: null, html: null,
+    firmware: { version: '1.1.9', revision: 0, size: 1038944, compatible: true, downloaded }
+  });
+  page.reply(page.next('updatePageReady', { pageId: 'test-page' }), true, snapshot(true));
+  await page.advance(0);
+  await openConnection(page, wifiOff);
+  // 设备状态到达后，已下载记录应自动填回「固件」组件，而不是只显示“已下载”却无处上传。
+  page.emit('status', {
+    schemaVersion: 1, firmwareVersion: '1.1.9', wifi: wifiOff, ota: { state: 'idle' },
+    reboot: { enabled: false, mode: null, weekday: 0, hour: 3, minute: 0, nextInSeconds: null }
+  });
+  await page.advance(0);
+  if (page.requests.some(request => request.action === 'checkUpdates')) {
+    page.reply(page.take('checkUpdates').id, true, snapshot(true));
+    await page.advance(0);
+  }
+  assert.match(page.get('firmware-name').textContent, /1\.1\.9/);
+  assert.match(page.get('firmware-size').textContent, /KiB/);
+  const redownload = page.get('firmware-redownload');
+  assert.equal(redownload.hidden, false);
+  assert.equal(redownload.disabled, false);
+  // 重新下载带 force，绕过原生“已缓存”短路。
+  page.get('firmware-redownload').click();
+  await page.advance(0);
+  const downloadRequest = page.take('downloadUpdate');
+  assert.equal(downloadRequest.payload.force, true);
+  page.reply(downloadRequest.id, true, snapshot(true));
+  await page.advance(0);
+  assert.match(page.get('firmware-name').textContent, /1\.1\.9/);
+});
+
+test('设备重启：定时重启按手机时间算延迟，立即重启需要二次确认', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, wifiOff);
+  page.emit('status', {
+    schemaVersion: 1, wifi: wifiOff, ota: { state: 'idle' },
+    reboot: { enabled: false, mode: null, weekday: 0, hour: 3, minute: 0, nextInSeconds: null }
+  });
+  await page.advance(0);
+  // 固件支持 reboot 字段后，设置控件可用。
+  assert.equal(page.get('reboot-enabled').disabled, false);
+  assert.equal(page.get('reboot-state').textContent, '已连接');
+  page.get('reboot-enabled').checked = true;
+  page.get('reboot-enabled').dispatch('change', { currentTarget: page.get('reboot-enabled') });
+  page.get('reboot-mode').value = 'weekly';
+  page.get('reboot-mode').dispatch('change', { currentTarget: page.get('reboot-mode') });
+  assert.equal(page.get('reboot-weekday-field').hidden, false);
+  page.get('reboot-weekday').value = '2';
+  page.get('reboot-weekday').dispatch('input', { currentTarget: page.get('reboot-weekday') });
+  page.get('reboot-time').value = '04:30';
+  page.get('reboot-time').dispatch('input', { currentTarget: page.get('reboot-time') });
+  const saving = page.get('reboot-save').click();
+  await page.advance(0);
+  const schedule = page.take('setRebootSchedule');
+  assert.equal(schedule.payload.enabled, true);
+  assert.equal(schedule.payload.mode, 'weekly');
+  assert.equal(schedule.payload.weekday, 2);
+  assert.equal(schedule.payload.hour, 4);
+  assert.equal(schedule.payload.minute, 30);
+  assert.ok(schedule.payload.delaySeconds > 0 && schedule.payload.delaySeconds <= 604800);
+  page.reply(schedule.id, true, {});
+  await saving;
+  assert.equal(page.get('toast').textContent, '定时重启已保存');
+  // 立即重启：第一次点击只进入确认态，第二次才下发指令。
+  const rebootButton = page.get('reboot-now');
+  rebootButton.click();
+  assert.equal(rebootButton.textContent, '再次点击确认重启');
+  assert.match(page.get('reboot-message').textContent, /再次点击/);
+  rebootButton.click();
+  await page.advance(0);
+  const rebootRequest = page.take('rebootDevice');
+  page.reply(rebootRequest.id, true, { message: '设备正在重启' });
+  await page.advance(0);
+  assert.match(page.get('reboot-message').textContent, /设备正在重启/);
+  page.emit('disconnected', {});
+  await page.advance(0);
+  assert.equal(page.get('reboot-state').textContent, '未连接设备');
 });
 
 test('运行统计与曲线页结构：记录在前、实时卡/旧面板已删除、曲线页有标签与导入弹窗', () => {

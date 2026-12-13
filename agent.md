@@ -2,6 +2,50 @@
 
 本文件记录每轮交办的改动范围、结论与验证结果，供下一位 agent 接续。最新记录写在最上面。
 
+## 2026-12-13 设备重启/定时重启 + 固件下载恢复（固件 1.1.10 / APK 1.1.15 / HTML 修订 18）
+
+### 范围
+
+- 设备重启必须由固件执行，因此本轮同时发布 **固件 1.1.10**、**APK 1.1.15（versionCode 16）**、**HTML 修订 18（minApk 16）**。HTML r18 依赖新 APK 的 `systemApiVersion()`；旧 APK 收不到 r18（minApk 16），旧固件会隐藏/禁用定时重启并提示升级。
+- 涉及：`firmware/thermal-core`（CONTROL 协议与测试）、`firmware/thermal-controller`（store/main/radio）、`mobile/web`、`mobile/android`（MainActivity/OnlineUpdates）、`protocol/README.md`、测试与文档。
+
+### 本轮改动
+
+1. **设置页新增「设备重启」**
+   - 立即重启：二次确认（5 秒内再次点击才下发），固件先回 ACK、结束并落盘运行记录，再软复位；OTA 或临时风扇控制期间拒绝。
+   - 定时重启：可选每天/每周、星期（每周时）与 HH:MM；显示“已启用：每天 03:30；设备约 N 小时后重启”。
+2. **定时重启的设备端实现（固件 1.1.10）**
+   - 新增 CONTROL `system.reboot`、`reboot.schedule`；`reboot.schedule` 字段 `enabled/mode(daily|weekly)/weekday/hour/minute/delaySeconds`，严格校验。
+   - 设备没有 RTC/联网对时：App 保存时用手机本地时间算出 `delaySeconds`（距下一次的秒数），固件只按倒计时执行。到点后先落盘下一周期（每天 86400 / 每周 604800 秒）再复位，连续运行期间自动顺延；App 每次连接会静默校准一次（偏差 >5 分钟才写 flash）。
+   - 定时重启设置保存在 `storage` 分区原热点双槽记录中，body 版本 2（旧的一字节热点记录仍可读）；到点若正在 OTA 或临时风扇控制，顺延一分钟后重试。
+   - `STATUS.reboot {enabled,mode,weekday,hour,minute,nextInSeconds}` 供 App 展示；旧固件没有该字段。
+3. **修复“更新 App 后已下载固件无法继续上传/重新下载”**
+   - 页面启动/连接后只要在线固件记录为 `downloaded=true`，自动把该镜像填回「固件」文件组件（显示版本、大小），可直接点「上传固件」；不再只显示“已下载”却无处上传。
+   - 在线区新增「重新下载」按钮；原生 `downloadUpdate` 增加 `force` 参数，跳过“已缓存直接返回”，真正重新下载并校验。
+   - 上传完成后清空文件组件；本地 `.bin` 仍可覆盖在线来源。
+
+### 版本与发布（本地已生成，待推送）
+
+- 固件：1.1.10 / revision 0，`update/firmware-1.1.10.bin`，1,054,528 字节，sha256 `47614ca505f9fef8c2491d30304f1914e97179f035cc1b8ce33a2f89f5fc1ce0`。
+- APK：1.1.15 / versionCode 16（内置页面修订 18），`update/app-1.1.15.apk`，1,386,267 字节，sha256 `4cdbbe0dc8fc0cb3e14890182974ffcfaeca947f173d17b4ce55f48fe106b332`；Debug 证书与 1.1.14 相同，可覆盖安装。
+- HTML：1.1.15 / 修订 18 / minApk 16，`update/web-r18.zip`，258,283 字节，sha256 `17c3191f62856bdf25a0c9f7643d32a44dcd9479cc9988915f255a504ca354a3`。
+- `update/release.json` sequence 7，`update/manifest.json` 已重签并用发布公钥校验：APK/HTML/固件哈希与大小一致，签名有效。**尚未 git push**。
+
+### 验证
+
+- Web：`node --test scripts/test-mobile-ble-bridge.cjs scripts/test-thermal-tools.cjs scripts/test-mobile-updates.cjs` **73 项全部通过**（新增：已下载固件自动填回组件、重新下载 `force:true`、定时重启参数与延迟计算、立即重启二次确认、断开后状态复位）。
+- 固件：`cargo test -p thermal-core` 全部通过（新增 `system.reboot` / `reboot.schedule` 合法与非法用例）；`cargo build -p thermal-controller --release --target riscv32imc-unknown-none-elf --features radio` 成功；`espflash save-image` 产出 1,054,528 字节镜像，镜像头版本为 1.1.10。
+- Android：`:app:assembleDebug` 成功，APK 版本 1.1.15 / versionCode 16，签名证书不变；APK 内 `assets/app.js`、`assets/index.html` 与 `mobile/web` 哈希一致。
+- 预览：设置页「设备重启」面板显示已连接、定时每天 03:30、约 2 小时后重启；「固件」组件显示 1.1.10 已下载并可上传。
+
+### 真机待验证 / 已知边界
+
+- 定时重启依赖 App 下发倒计时：设备长时间断电/离线后，下一次触发会按上次剩余或一个完整周期起算，需打开 App 自动校准；没有 RTC 无法在完全离线时保持绝对墙钟。
+- 定时/立即重启前的运行记录落盘与重启后记录检查点是否完整。
+- OTA 进行中定时重启顺延、临时风扇控制期间拒绝/顺延。
+- 旧固件（<1.1.10）需先通过固件更新升级，才能使用设置页定时重启；旧 APK 收不到 HTML r18。
+- 下一轮构建 APK 时 `webRevision` 默认值改为 18；下一固件版本从 1.1.10 起。
+
 ## 2026-12-13 设备热点移入固件升级页 + 一键连接 Wi-Fi + 固件组件（APK 1.1.14 / HTML 修订 17）
 
 ### 范围

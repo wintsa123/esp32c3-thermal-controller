@@ -441,6 +441,9 @@ class MainActivity : Activity() {
         fun wifiApiVersion(): Int = 1
 
         @JavascriptInterface
+        fun systemApiVersion(): Int = 1
+
+        @JavascriptInterface
         fun invoke(action: String, payloadJson: String, requestId: String) {
             // WebView JS 接口运行在线程池中；UI 与 GATT 状态统一回到主线程。
             mainHandler.post {
@@ -541,6 +544,46 @@ class MainActivity : Activity() {
                     result(requestId, false, "无法打开系统 Wi-Fi 设置。")
                 }
             }
+            "rebootDevice" -> {
+                if (firmwareUploadActive) result(requestId, false, "固件升级中，不能重启设备。")
+                else {
+                    val command = JSONObject().put("schemaVersion", 1).put("op", "system.reboot")
+                    ble.writeJson(UUID_CONTROL, command) { error ->
+                        if (error == null) result(requestId, true,
+                            JSONObject().put("message", "设备正在重启，请稍后重新连接蓝牙。"))
+                        else result(requestId, false, error)
+                    }
+                }
+            }
+            "setRebootSchedule" -> {
+                val enabled = payload.opt("enabled") as? Boolean
+                val mode = payload.optString("mode").takeIf { it == "daily" || it == "weekly" }
+                val weekday = payload.optInt("weekday", -1)
+                val hour = payload.optInt("hour", -1)
+                val minute = payload.optInt("minute", -1)
+                val delaySeconds = payload.optLong("delaySeconds", -1)
+                when {
+                    firmwareUploadActive -> result(requestId, false, "固件升级中，暂不能修改定时重启。")
+                    enabled == null || mode == null || weekday !in 0..6 || hour !in 0..23 ||
+                        minute !in 0..59 || delaySeconds !in 1..1_209_600L ->
+                        result(requestId, false, "定时重启参数无效。")
+                    else -> {
+                        val command = JSONObject()
+                            .put("schemaVersion", 1)
+                            .put("op", "reboot.schedule")
+                            .put("enabled", enabled)
+                            .put("mode", mode)
+                            .put("weekday", weekday)
+                            .put("hour", hour)
+                            .put("minute", minute)
+                            .put("delaySeconds", delaySeconds)
+                        ble.writeJson(UUID_CONTROL, command) { error ->
+                            if (error == null) result(requestId, true, JSONObject())
+                            else result(requestId, false, error)
+                        }
+                    }
+                }
+            }
             "updatePageReady", "getUpdateState", "checkUpdates", "downloadUpdate", "deferHtmlUpdate",
             "applyHtmlUpdate", "installDownloadedApk" -> handleUpdates(action, payload, requestId)
             "loadAppLogs" -> {
@@ -603,7 +646,8 @@ class MainActivity : Activity() {
                     return
                 }
                 runUpdateTask(requestId, "正在下载更新…") {
-                    val asset = onlineUpdates.download(kind, revision, version, page, firmware) { percent ->
+                    val asset = onlineUpdates.download(kind, revision, version, page, firmware,
+                        force = payload.optBoolean("force")) { percent ->
                         emitEvent("updateProgress", JSONObject().put("kind", kind).put("percent", percent))
                     }
                     emitEvent("updateDownloaded", JSONObject()

@@ -229,6 +229,10 @@ pub trait BleHandlers {
     fn set_wifi_enabled(&mut self, enabled: bool) -> Result<(), ()>;
     /// 签发一次性 HTTP OTA 上传令牌。
     fn authorize_ota(&mut self) -> Result<(), ()>;
+    /// 立即重启设备（先 ACK，再由主循环结束记录并复位）。
+    fn reboot(&mut self) -> Result<(), ()>;
+    /// 保存定时重启设置并请求主循环重新校准倒计时。
+    fn set_reboot_schedule(&mut self, schedule: thermal_core::protocol::RebootSchedule) -> Result<(), ()>;
     /// 复位前请求立即结束运行记录（落盘 + 关闭检查点；默认无操作）。
     fn request_records_finish(&mut self) {}
 }
@@ -414,6 +418,10 @@ fn commit(
                 Ok(protocol::ControlOp::FanStop) => {
                     handlers.stop_fan();
                     Ok(())
+                }
+                Ok(protocol::ControlOp::Reboot) => handlers.reboot(),
+                Ok(protocol::ControlOp::SetRebootSchedule(schedule)) => {
+                    handlers.set_reboot_schedule(schedule)
                 }
                 Err(_) => Err(()),
             },

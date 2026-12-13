@@ -258,6 +258,43 @@ const PASSWORD_MIN_BYTES: usize = 8;
 /// 这里取 63 以符合 WPA2-PSK 的规范长度）。
 const PASSWORD_MAX_BYTES: usize = 63;
 
+/// 定时重启周期。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebootMode {
+    Daily,
+    Weekly,
+}
+
+/// App 下发的定时重启设置。
+///
+/// 设备没有联网对时，也不假设存在 RTC：`delay_seconds` 是 App 按手机本地时间算出的
+/// “距下一次应重启时刻的秒数”，设备只保存配置并按倒计时执行；到点重启后设备按
+/// [`Self::interval_seconds`] 自动顺延下一周期。重新连接 App 时会重新校准倒计时。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebootSchedule {
+    pub enabled: bool,
+    pub mode: RebootMode,
+    /// 0 = 周一 … 6 = 周日；daily 模式忽略该字段（仍会校验范围）。
+    pub weekday: u8,
+    pub hour: u8,
+    pub minute: u8,
+    /// 距下一次重启的秒数（1..=[`REBOOT_DELAY_MAX_SECONDS`]）。
+    pub delay_seconds: u32,
+}
+
+impl RebootSchedule {
+    /// 一个周期的秒数：每天 86 400，每周 604 800。
+    pub fn interval_seconds(self) -> u32 {
+        match self.mode {
+            RebootMode::Daily => 86_400,
+            RebootMode::Weekly => 604_800,
+        }
+    }
+}
+
+/// 允许的最大首次倒计时（14 天），大于一个周周期，给 App 计算下次触发留余量。
+pub const REBOOT_DELAY_MAX_SECONDS: u32 = 1_209_600;
+
 /// CONTROL 特征对象（`protocol/README.md` 第「控制对象」节）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlOp {
@@ -266,6 +303,10 @@ pub enum ControlOp {
     WifiSetEnabled(bool),
     FanStart(FanMode, OutputId),
     FanStop,
+    /// 立即重启设备（先 ACK，再结束运行记录并软复位）。
+    Reboot,
+    /// 保存定时重启设置并重新校准倒计时。
+    SetRebootSchedule(RebootSchedule),
 }
 
 /// 以 op 选择严格信封，拒绝缺失、重复与多余字段。
@@ -290,6 +331,35 @@ enum ControlWire {
     },
     #[serde(rename = "fan.stop")]
     FanStop { schema_version: u32 },
+    #[serde(rename = "system.reboot")]
+    Reboot { schema_version: u32 },
+    #[serde(rename = "reboot.schedule")]
+    RebootSchedule {
+        schema_version: u32,
+        enabled: bool,
+        mode: RebootModeWire,
+        weekday: u8,
+        hour: u8,
+        minute: u8,
+        delay_seconds: u32,
+    },
+}
+
+/// 定时重启周期的线上表示。
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RebootModeWire {
+    Daily,
+    Weekly,
+}
+
+impl From<RebootModeWire> for RebootMode {
+    fn from(mode: RebootModeWire) -> Self {
+        match mode {
+            RebootModeWire::Daily => RebootMode::Daily,
+            RebootModeWire::Weekly => RebootMode::Weekly,
+        }
+    }
 }
 
 /// 解析并完整校验 CONTROL 命令。
@@ -322,6 +392,26 @@ pub fn parse_control(json: &str) -> Result<ControlOp, ConfigError> {
             ControlOp::FanStart(FanMode::FullSpeed, output),
         ),
         ControlWire::FanStop { schema_version } => (schema_version, ControlOp::FanStop),
+        ControlWire::Reboot { schema_version } => (schema_version, ControlOp::Reboot),
+        ControlWire::RebootSchedule {
+            schema_version,
+            enabled,
+            mode,
+            weekday,
+            hour,
+            minute,
+            delay_seconds,
+        } => (
+            schema_version,
+            ControlOp::SetRebootSchedule(RebootSchedule {
+                enabled,
+                mode: mode.into(),
+                weekday,
+                hour,
+                minute,
+                delay_seconds,
+            }),
+        ),
     };
     if version != SCHEMA_VERSION || matches!(op, ControlOp::FanStart(_, OutputId::Pump)) {
         return Err(ConfigError::ControlOp);
@@ -329,6 +419,16 @@ pub fn parse_control(json: &str) -> Result<ControlOp, ConfigError> {
     if let ControlOp::Rename(name) = &op {
         if !(1..=CONTROL_NAME_MAX_CHARS).contains(&name.chars().count()) {
             return Err(ConfigError::DeviceName);
+        }
+    }
+    if let ControlOp::SetRebootSchedule(schedule) = &op {
+        if schedule.weekday > 6
+            || schedule.hour > 23
+            || schedule.minute > 59
+            || schedule.delay_seconds == 0
+            || schedule.delay_seconds > REBOOT_DELAY_MAX_SECONDS
+        {
+            return Err(ConfigError::ControlOp);
         }
     }
     Ok(op)

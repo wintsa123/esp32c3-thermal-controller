@@ -90,11 +90,14 @@ internal class OnlineUpdates(private val context: Context) {
         }
     }
 
-    fun download(kind: String, revision: Int, version: String, page: Artifact?, firmware: String?, progress: (Int) -> Unit): Artifact {
+    fun download(
+        kind: String, revision: Int, version: String, page: Artifact?, firmware: String?,
+        force: Boolean = false, progress: (Int) -> Unit
+    ): Artifact {
         val asset = releases[kind]?.takeIf { releasesExpiry > Instant.now() && it.revision == revision && it.version == version }
             ?: throw UpdateFailure("发布版本已变更，请重新检查。")
         if (!newer(asset, page, firmware)) throw UpdateFailure("此更新不适用于当前版本或设备。")
-        if (stored(kind) == asset && inStorage(asset)) {
+        if (!force && stored(kind) == asset && inStorage(asset)) {
             if (kind == "html") return asset
             val file = if (kind == "apk") apkFile(asset) else firmwareFile()
             if (runCatching { verifyCached(file, asset) }.isSuccess) return asset

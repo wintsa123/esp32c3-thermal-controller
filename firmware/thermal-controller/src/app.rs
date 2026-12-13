@@ -37,6 +37,19 @@ pub const fn index_of(id: OutputId) -> usize {
 /// 共享状态。由 `main` 独占持有并逐 tick 传给 [`tick`]。
 ///
 /// 无线模块需要的字段（配置、故障、OTA 状态、凭据令牌）都在这里；
+/// 定时重启的对外状态（由 App 主循环维护，供 BLE/HTTP 状态快照展示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RebootState {
+    pub enabled: bool,
+    /// 0 = 每天，1 = 每周。
+    pub mode: u8,
+    pub weekday: u8,
+    pub hour: u8,
+    pub minute: u8,
+    /// 距下一次重启的秒数；未启用或未校准时为 `None`。
+    pub next_in_seconds: Option<u32>,
+}
+
 /// 跨线程共享时由 lead/fw-radio 决定封装方式（当前实现是单线程超级循环）。
 ///
 /// `ota_*` / `wifi_*` / `ipv4` 等字段只在 `feature = "radio"` 打开时被读写，
@@ -54,6 +67,8 @@ pub struct Shared {
     /// 三路输出状态（顺序同 [`OUTPUT_ORDER`]）。
     pub outputs: [OutputStatus; 3],
     pub history: History,
+    /// 定时重启设置与下一次触发倒计时。
+    pub reboot: RebootState,
     /// 本 tick 判定的"风扇是否在工作"（`OutputCommand.power`，任一风扇供电即 true）。
     /// 运行记录只在工作期间采样：上升沿开一条新记录、下降沿结束记录。
     pub fan_working: bool,
@@ -122,6 +137,7 @@ impl Shared {
                 },
             ],
             history: History::default(),
+            reboot: RebootState::default(),
             fan_working: false,
             record_elapsed_ms: 0,
             record_pending: None,

@@ -132,7 +132,9 @@
     devices: new Map(), connected: null, connecting: false, disconnecting: false, config: defaultConfig(), status: null,
     pending: new Map(), listeners: new Map(), nextId: 0, scanStarted: false,
     file: null, authPending: false, wifiBusy: false, configBusy: false, savedConfig: null,
-    bridgeAvailable: false, updateApiAvailable: false, wifiApiAvailable: false, updateState: null,
+    bridgeAvailable: false, updateApiAvailable: false, wifiApiAvailable: false, systemApiAvailable: false, updateState: null,
+    // 设备重启（新 APK 提供 rebootDevice/setRebootSchedule）。
+    reboot: { dirty: false, busy: false, savedAt: 0, syncDone: false, confirmUntil: 0, confirmTimer: null },
     // 设备热点一键连接（新 APK 提供 connectHotspot/hotspotWifiState 桥接动作）。
     hotspotWifi: { supported: false, connecting: false, connected: false, message: '' },
     lastHotspotCheck: 0,
@@ -250,13 +252,15 @@
     return typeof version === 'string' && version ? version : null;
   }
 
-  function updatePayload(kind, artifact) {
-    return {
+  function updatePayload(kind, artifact, force = false) {
+    const payload = {
       kind,
       revision: kind === 'firmware' ? 0 : artifact.revision,
       version: artifact.version,
       firmwareVersion: currentFirmwareVersion()
     };
+    if (force && kind === 'firmware') payload.force = true;
+    return payload;
   }
 
   function updateMessage(id, text, visible = true) {
@@ -445,11 +449,13 @@
     const check = document.getElementById('firmware-check');
     check.disabled = !supported || !state.connected || !connectedVersion || checking || downloading || state.authPending;
     const download = document.getElementById('firmware-download');
+    const redownload = document.getElementById('firmware-redownload');
     const message = document.getElementById('firmware-update-message');
     if (!artifact) {
       document.getElementById('online-firmware-summary').textContent = connectedVersion
         ? '尚未查询在线固件。' : '连接设备并读取 BLE 状态后，才能按设备版本检查兼容固件。';
       download.hidden = true;
+      redownload.hidden = true;
       // 在线固件记录消失时，不能把它的文件继续留在「固件」组件里。
       if (state.firmwareSource === 'online') clearFirmwareSelection();
     } else {
@@ -464,10 +470,13 @@
           : `发现固件 ${artifact.version}${size} · 修订 0`;
       download.hidden = downloaded || !compatible;
       download.disabled = checking || downloading || state.authPending || !compatible;
+      redownload.hidden = !downloaded || !compatible;
+      redownload.disabled = checking || downloading || state.authPending || !compatible;
       if (uploaded) updateMessage('firmware-update-message', '此版本已上传，请重新连接设备并核对固件版本。');
       else if (downloaded) updateMessage('firmware-update-message', '在线固件已下载到手机，可在下方「固件」中点「上传固件」继续。');
-      // 在线固件版本变化后，已填在「固件」组件里的旧版本要换成新下载的镜像。
-      if (downloaded && state.firmwareSource === 'online' && state.file?.version !== artifact.version) {
+      // App 重启后已下载记录仍在：自动填回「固件」组件，避免只有“已下载”却无处上传/无法重下。
+      if (downloaded && compatible && !uploaded && state.firmwareSource !== 'local' &&
+          state.file?.version !== artifact.version) {
         selectOnlineFirmware(artifact);
       }
       if (!downloaded && state.firmwareSource === 'online') clearFirmwareSelection();
@@ -592,7 +601,7 @@
     } catch (_) { /* 在线检查会报告具体错误。 */ }
   }
 
-  async function downloadOnlineUpdate(kind, artifact) {
+  async function downloadOnlineUpdate(kind, artifact, force = false) {
     if (!state.updateApiAvailable || state.updateOperations.has(kind) || !artifact?.compatible) return;
     if (kind === 'firmware' && !currentFirmwareVersion()) {
       updateMessage('firmware-update-message', '请先连接设备并读取 BLE 固件版本。');
@@ -608,7 +617,7 @@
     renderOnlineFirmware();
     renderUpdateProgress(kind, { percent: 0 });
     try {
-      const result = await updateRequest('downloadUpdate', updatePayload(kind, artifact));
+      const result = await updateRequest('downloadUpdate', updatePayload(kind, artifact, force));
       applyUpdateSnapshot(result);
       renderUpdateChrome();
       if (rowKind) renderUpdateRow(rowKind);
@@ -1041,6 +1050,7 @@
     document.getElementById('disconnect-button').disabled = !connected || state.authPending;
     updateConfigAvailability();
     updateNetworkAvailability();
+    renderRebootPanel();
   }
 
   function updateConfigAvailability() {
@@ -1163,6 +1173,173 @@
     if (state.hotspotWifi.message.startsWith('已连接')) state.hotspotWifi.message = '';
     if (!state.wifiApiAvailable || !wasActive) return;
     try { await nativeRequest('disconnectHotspot'); } catch (_) { /* 忽略释放失败 */ }
+  }
+
+  // ———— 设备重启：立即重启 + 每天/每周定时重启 ————
+  const REBOOT_WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
+
+  function rebootStatus() {
+    return state.status?.reboot || null;
+  }
+
+  function parseRebootTime(value) {
+    const match = /^(\d{1,2}):(\d{2})$/.exec(String(value || '').trim());
+    if (!match) return null;
+    const hour = Number(match[1]);
+    const minute = Number(match[2]);
+    return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 ? { hour, minute } : null;
+  }
+
+  // 用手机本地时间算“距下一次应重启”的秒数；0=周一…6=周日。
+  function rebootDelaySeconds(mode, weekday, hour, minute) {
+    const now = new Date();
+    const next = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute, 0, 0);
+    if (mode === 'weekly') {
+      const target = (Number(weekday) + 1) % 7; // JS getDay: 0=周日
+      next.setDate(next.getDate() + ((target - now.getDay() + 7) % 7));
+      if (next <= now) next.setDate(next.getDate() + 7);
+    } else if (next <= now) {
+      next.setDate(next.getDate() + 1);
+    }
+    return Math.max(1, Math.round((next.getTime() - now.getTime()) / 1000));
+  }
+
+  function rebootTimeText(mode, weekday, hour, minute) {
+    const hh = String(hour).padStart(2, '0');
+    const mm = String(minute).padStart(2, '0');
+    return mode === 'weekly' ? `每周${REBOOT_WEEKDAYS[weekday] || '一'} ${hh}:${mm}` : `每天 ${hh}:${mm}`;
+  }
+
+  function formatRebootDelay(seconds) {
+    const total = Math.max(0, Number(seconds) || 0);
+    if (total >= 86400) return `${Math.floor(total / 86400)} 天 ${Math.floor((total % 86400) / 3600)} 小时`;
+    if (total >= 3600) return `${Math.floor(total / 3600)} 小时 ${Math.floor((total % 3600) / 60)} 分钟`;
+    return `${Math.max(1, Math.round(total / 60))} 分钟`;
+  }
+
+  function rebootFormValues() {
+    const enabled = document.getElementById('reboot-enabled').checked;
+    const mode = document.getElementById('reboot-mode').value === 'weekly' ? 'weekly' : 'daily';
+    const weekday = Number(document.getElementById('reboot-weekday').value) || 0;
+    const time = parseRebootTime(document.getElementById('reboot-time').value) || { hour: 3, minute: 0 };
+    return { enabled, mode, weekday, hour: time.hour, minute: time.minute };
+  }
+
+  function renderRebootPanel() {
+    const reboot = rebootStatus();
+    const supported = state.systemApiAvailable;
+    const connected = !!state.connected;
+    const firmwareSupports = !!reboot;
+    const busy = state.reboot.busy || state.authPending || state.disconnecting || state.wifiBusy ||
+      !!thermal?.hasTemporaryControl();
+    document.getElementById('reboot-state').textContent = !connected ? '未连接设备'
+      : !firmwareSupports ? '固件不支持' : state.reboot.busy ? '正在重启…' : '已连接';
+    const support = document.getElementById('reboot-support-note');
+    const supportText = !supported ? '当前应用版本不支持设备重启，请先更新 App。'
+      : !firmwareSupports ? '当前固件不支持设备重启，请先升级固件。' : '';
+    support.textContent = supportText;
+    support.hidden = !supportText;
+    const nowButton = document.getElementById('reboot-now');
+    nowButton.disabled = !supported || !firmwareSupports || !connected || busy;
+    nowButton.textContent = state.reboot.busy ? '设备正在重启…' : '立即重启设备';
+    const editable = supported && firmwareSupports && connected && !busy;
+    for (const id of ['reboot-enabled', 'reboot-mode', 'reboot-weekday', 'reboot-time', 'reboot-save']) {
+      document.getElementById(id).disabled = !editable;
+    }
+    document.getElementById('reboot-weekday-field').hidden = document.getElementById('reboot-mode').value !== 'weekly';
+    // 用户正在编辑或刚保存后不回填，避免覆盖输入。
+    const recentlySaved = Date.now() - state.reboot.savedAt < 5000;
+    if (firmwareSupports && !state.reboot.dirty && !recentlySaved) {
+      document.getElementById('reboot-enabled').checked = reboot.enabled === true;
+      document.getElementById('reboot-mode').value = reboot.mode === 'weekly' ? 'weekly' : 'daily';
+      document.getElementById('reboot-weekday').value = String(Math.min(6, Math.max(0, Number(reboot.weekday) || 0)));
+      const hh = String(Math.min(23, Math.max(0, Number(reboot.hour) || 0))).padStart(2, '0');
+      const mm = String(Math.min(59, Math.max(0, Number(reboot.minute) || 0))).padStart(2, '0');
+      document.getElementById('reboot-time').value = `${hh}:${mm}`;
+    }
+    const next = document.getElementById('reboot-next');
+    if (!firmwareSupports) next.textContent = '';
+    else if (!reboot.enabled) next.textContent = '定时重启已关闭。';
+    else {
+      const desc = rebootTimeText(reboot.mode, Number(reboot.weekday) || 0,
+        Number(reboot.hour) || 0, Number(reboot.minute) || 0);
+      const remain = Number(reboot.nextInSeconds);
+      next.textContent = Number.isFinite(remain)
+        ? `已启用：${desc}；设备约 ${formatRebootDelay(remain)}后重启。` : `已启用：${desc}。`;
+    }
+    maybeResyncReboot();
+  }
+
+  // 设备断电/长时间离线后倒计时会偏移；每次页面会话按手机时间静默校准一次。
+  function maybeResyncReboot() {
+    const reboot = rebootStatus();
+    if (!state.systemApiAvailable || !state.connected || !reboot?.enabled || state.reboot.syncDone) return;
+    if (state.reboot.busy || state.reboot.dirty || Date.now() - state.reboot.savedAt < 5000) return;
+    const mode = reboot.mode === 'weekly' ? 'weekly' : 'daily';
+    const weekday = Math.min(6, Math.max(0, Number(reboot.weekday) || 0));
+    const hour = Math.min(23, Math.max(0, Number(reboot.hour) || 0));
+    const minute = Math.min(59, Math.max(0, Number(reboot.minute) || 0));
+    const target = rebootDelaySeconds(mode, weekday, hour, minute);
+    const current = Number(reboot.nextInSeconds);
+    state.reboot.syncDone = true;
+    if (Number.isFinite(current) && Math.abs(current - target) <= 300) return;
+    nativeRequest('setRebootSchedule', {
+      enabled: true, mode, weekday, hour, minute, delaySeconds: target
+    }).catch(() => { /* 校准失败不打扰用户；保存时仍会重新下发。 */ });
+  }
+
+  async function saveRebootSchedule() {
+    if (!state.systemApiAvailable || !state.connected || state.reboot.busy || thermal?.hasTemporaryControl()) return;
+    clearError();
+    const values = rebootFormValues();
+    const delaySeconds = rebootDelaySeconds(values.mode, values.weekday, values.hour, values.minute);
+    state.reboot.busy = true;
+    renderRebootPanel();
+    try {
+      await nativeRequest('setRebootSchedule', { ...values, delaySeconds });
+      state.reboot.dirty = false;
+      state.reboot.savedAt = Date.now();
+      state.reboot.syncDone = true;
+      updateMessage('reboot-message', values.enabled
+        ? `已保存：${rebootTimeText(values.mode, values.weekday, values.hour, values.minute)}。`
+        : '已关闭定时重启。');
+      showToast(values.enabled ? '定时重启已保存' : '定时重启已关闭');
+    } catch (error) {
+      updateMessage('reboot-message', `保存失败：${error.message}`);
+    } finally {
+      state.reboot.busy = false;
+      updateNetworkAvailability();
+      renderRebootPanel();
+    }
+  }
+
+  function requestRebootNow() {
+    if (!state.systemApiAvailable || !state.connected || state.reboot.busy || thermal?.hasTemporaryControl()) return;
+    const now = Date.now();
+    if (now >= state.reboot.confirmUntil) {
+      // 两步确认，避免误触把温控中断数秒。
+      state.reboot.confirmUntil = now + 5000;
+      document.getElementById('reboot-now').textContent = '再次点击确认重启';
+      updateMessage('reboot-message', '重启会中断温控约数秒；再次点击“确认重启”执行。');
+      clearTimeout(state.reboot.confirmTimer);
+      state.reboot.confirmTimer = setTimeout(() => {
+        state.reboot.confirmUntil = 0;
+        renderRebootPanel();
+      }, 5000);
+      return;
+    }
+    state.reboot.confirmUntil = 0;
+    clearTimeout(state.reboot.confirmTimer);
+    state.reboot.busy = true;
+    renderRebootPanel();
+    nativeRequest('rebootDevice').then(result => {
+      updateMessage('reboot-message', result?.message || '设备正在重启，请稍后重新连接蓝牙。');
+      renderRebootPanel();
+    }).catch(error => {
+      state.reboot.busy = false;
+      updateMessage('reboot-message', `重启失败：${error.message}`);
+      renderRebootPanel();
+    });
   }
 
   function updateNetworkAvailability() {
@@ -1303,6 +1480,10 @@
       state.statusRequestPending = false;
       state.connected = null;
       state.status = null;
+      state.reboot.busy = false;
+      state.reboot.syncDone = false;
+      state.reboot.confirmUntil = 0;
+      clearTimeout(state.reboot.confirmTimer);
       thermal?.onConnectionChange();
       state.lastFirmwareVersion = null;
       state.savedConfig = null;
@@ -1367,6 +1548,7 @@
     renderStatus(status);
     if (thermal) updateConfigAvailability();
     updateNetworkAvailability();
+    renderRebootPanel();
     // 热点刚启动/关闭时补一次 Wi-Fi 连接状态；其余轮询由 refreshHotspotWifiState 自己节流。
     if (state.detail === 'ota' && state.wifiApiAvailable &&
         (previousApActive !== (status.wifi?.apActive === true))) {
@@ -3236,6 +3418,17 @@
   document.getElementById('firmware-download').addEventListener('click', () => {
     void downloadOnlineUpdate('firmware', state.updateState?.firmware);
   });
+  document.getElementById('firmware-redownload').addEventListener('click', () => {
+    void downloadOnlineUpdate('firmware', state.updateState?.firmware, true);
+  });
+  for (const id of ['reboot-enabled', 'reboot-mode', 'reboot-weekday', 'reboot-time']) {
+    document.getElementById(id).addEventListener(
+      id === 'reboot-enabled' || id === 'reboot-mode' ? 'change' : 'input',
+      () => { state.reboot.dirty = true; renderRebootPanel(); }
+    );
+  }
+  document.getElementById('reboot-save').addEventListener('click', () => { void saveRebootSchedule(); });
+  document.getElementById('reboot-now').addEventListener('click', requestRebootNow);
 
   document.getElementById('home-link').addEventListener('click', event => {
     event.preventDefault();
@@ -3382,6 +3575,11 @@
       window.AndroidBridge.wifiApiVersion?.() === 1;
   } catch (_) { state.wifiApiAvailable = false; }
   state.hotspotWifi.supported = state.wifiApiAvailable;
+  // 设备重启/定时重启需要新 APK；旧壳隐藏操作并提示更新应用。
+  try {
+    state.systemApiAvailable = typeof window.AndroidBridge?.invoke === 'function' &&
+      window.AndroidBridge.systemApiVersion?.() === 1;
+  } catch (_) { state.systemApiAvailable = false; }
   let thermalApiAvailable = false;
   try {
     thermalApiAvailable = typeof window.AndroidBridge?.invoke === 'function' && window.AndroidBridge.thermalApiVersion() === 1;
@@ -3443,6 +3641,8 @@
     disconnectHotspot: () => nativeRequest('disconnectHotspot'),
     hotspotWifiState: ipv4 => nativeRequest('hotspotWifiState', { ipv4 }),
     openWifiSettings: () => nativeRequest('openWifiSettings'),
+    rebootDevice: () => nativeRequest('rebootDevice'),
+    setRebootSchedule: schedule => nativeRequest('setRebootSchedule', schedule),
     rename: name => nativeRequest('rename', { name }),
     authorizeOTA: () => nativeRequest('authorizeOTA'),
     uploadFirmware: (ipv4, fileName, base64, token) => nativeRequest('uploadFirmware', { ipv4, fileName, base64, token })

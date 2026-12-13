@@ -70,7 +70,7 @@ use esp_hal::{
 use esp_hal::ram;
 use thermal_core::{DeviceConfig, channel::ChannelPlan, config::OutputId, protocol};
 
-use app::Shared;
+use app::{RebootState, Shared};
 use hw::{
     buzzer::Buzzer,
     ntc::Ntc,
@@ -255,6 +255,14 @@ struct App<'d> {
     flash: RefCell<FlashStorage<'d>>,
     #[allow(dead_code)]
     storage: Option<store::Storage>,
+    /// 设备级设置（热点开关 + 定时重启）。
+    settings: RefCell<store::DeviceSettings>,
+    /// 下一次定时重启的单调时钟毫秒数（`None` = 未启用或已触发）。
+    reboot_deadline_ms: RefCell<Option<u64>>,
+    /// 已请求重启、等待 BLE ACK 发完的复位时刻。
+    reboot_at_ms: RefCell<Option<u64>>,
+    /// 是否已经为当前设置打印过“定时重启已启用”日志。
+    reboot_armed_logged: core::cell::Cell<bool>,
     /// 运行记录（时间序列）：页缓冲 + 8 槽环形落盘状态。
     records: RefCell<records::RecordStore>,
     /// BLE → 主循环的待办（仅无线构建）。
@@ -337,6 +345,12 @@ impl<'d> App<'d> {
                 DeviceConfig::defaults()
             }
         };
+
+        // 设备级设置：热点开关 + 定时重启。旧固件只有一字节热点记录，定时重启视为关闭。
+        let settings = storage
+            .as_ref()
+            .map(|storage| storage.load_settings(&mut flash))
+            .unwrap_or_default();
 
         // ---- 4. PWM：频率与通道挂载都来自配置，完成后各口释放 / 各 EN 断电 ----
         let frequencies = [
@@ -434,6 +448,17 @@ impl<'d> App<'d> {
 
         // ---- 8. 共享状态 ----
         let mut shared = Shared::new(config);
+        shared.reboot = RebootState {
+            enabled: settings.reboot.enabled,
+            mode: settings.reboot.mode,
+            weekday: settings.reboot.weekday,
+            hour: settings.reboot.hour,
+            minute: settings.reboot.minute,
+            next_in_seconds: settings
+                .reboot
+                .enabled
+                .then_some(settings.reboot.delay_secs),
+        };
         shared.hardware_fault = pwm.is_none();
         #[cfg(feature = "radio")]
         if let Some(storage) = storage.as_ref() {
@@ -454,6 +479,10 @@ impl<'d> App<'d> {
             shared: RefCell::new(shared),
             flash: RefCell::new(flash),
             storage,
+            settings: RefCell::new(settings),
+            reboot_deadline_ms: RefCell::new(None),
+            reboot_at_ms: RefCell::new(None),
+            reboot_armed_logged: core::cell::Cell::new(false),
             records: RefCell::new(records),
             #[cfg(feature = "radio")]
             mailbox: RefCell::new(radio::Mailbox::new()),
@@ -491,7 +520,8 @@ impl<'d> App<'d> {
         let now_ms = start.elapsed().as_millis();
 
         #[cfg(feature = "radio")]
-        self.drain_mailbox();
+        self.drain_mailbox(now_ms);
+        self.service_reboot(now_ms);
 
         // UART 行命令（非阻塞，保留 CR/LF 一起交给 thermal-core 判定）。
         // 先解析再处理：`DOWNLOAD` 会在应答后立刻软复位，必须先结束运行记录。
@@ -696,11 +726,11 @@ impl<'d> App<'d> {
         }
     }
 
-    /// 无线：把 BLE 投递的配置/凭据落到持久化层并应用。
+    /// 无线：把 BLE 投递的配置/凭据落地并应用。
     ///
     /// CONFIG 校验在 BLE 侧同步完成，这里应用并持久化。
     #[cfg(feature = "radio")]
-    fn drain_mailbox(&self) {
+    fn drain_mailbox(&self, now_ms: u64) {
         let pending = radio::take_pending(&self.mailbox);
 
         // rename 等已就地生效的改动：只补一次持久化。
@@ -717,6 +747,129 @@ impl<'d> App<'d> {
                 .apply_config(config.clone(), pwm.as_ref());
             drop(pwm);
             self.persist_config(&config);
+        }
+
+        // 立即重启：BLE 侧已先发出 ACK；留 300 ms 让写响应离开协议栈再复位。
+        if pending.reboot_now {
+            self.log(format_args!("reboot: 收到立即重启请求\r\n"));
+            *self.reboot_at_ms.borrow_mut() = Some(now_ms.saturating_add(300));
+        }
+
+        // 定时重启设置：BLE 侧已持久化，这里更新内存并重新校准倒计时。
+        if let Some(schedule) = pending.reboot_schedule {
+            let delay_ms = u64::from(schedule.delay_seconds) * 1000;
+            *self.reboot_deadline_ms.borrow_mut() = schedule
+                .enabled
+                .then_some(now_ms.saturating_add(delay_ms));
+            self.reboot_armed_logged.set(false);
+            {
+                let mut settings = self.settings.borrow_mut();
+                settings.reboot = store::RebootSettings {
+                    enabled: schedule.enabled,
+                    mode: if matches!(schedule.mode, thermal_core::protocol::RebootMode::Weekly) {
+                        1
+                    } else {
+                        0
+                    },
+                    weekday: schedule.weekday,
+                    hour: schedule.hour,
+                    minute: schedule.minute,
+                    delay_secs: schedule.delay_seconds,
+                };
+            }
+            let mut shared = self.shared.borrow_mut();
+            shared.reboot.enabled = schedule.enabled;
+            shared.reboot.mode = if matches!(schedule.mode, thermal_core::protocol::RebootMode::Weekly) { 1 } else { 0 };
+            shared.reboot.weekday = schedule.weekday;
+            shared.reboot.hour = schedule.hour;
+            shared.reboot.minute = schedule.minute;
+            shared.reboot.next_in_seconds = schedule.enabled.then_some(schedule.delay_seconds);
+            drop(shared);
+            self.log(format_args!(
+                "reboot: 定时重启设置已更新（{}）\r\n",
+                if schedule.enabled { "启用" } else { "关闭" }
+            ));
+        }
+    }
+
+    /// 保存设备级设置（失败只记日志，不 panic）。
+    fn persist_settings(&self) {
+        let settings = *self.settings.borrow();
+        if let Some(storage) = self.storage.as_ref() {
+            let mut flash = self.flash.borrow_mut();
+            if storage.save_settings(&mut flash, &settings).is_err() {
+                self.log(format_args!("settings: 保存失败\r\n"));
+            }
+        }
+    }
+
+    /// 维护定时重启倒计时；到点后结束运行记录并软复位。
+    ///
+    /// 设备没有 RTC/联网对时：倒计时由 App 用手机时间算好并下发，周期重启后固件按
+    /// 「每天/每周」的固定秒数顺延，因此连续运行期间不需要手机在线。
+    fn service_reboot(&self, now_ms: u64) {
+        // 立即重启与到点重启共用复位窗口：先结束运行记录再复位。
+        let at = *self.reboot_at_ms.borrow();
+        if let Some(at) = at {
+            if now_ms >= at {
+                self.log(format_args!("reboot: 结束运行记录并复位\r\n"));
+                self.pump_records(now_ms, RecordAction::Finish);
+                self.delay.delay_millis(20);
+                esp_hal::system::software_reset();
+            }
+        }
+
+        let mut deadline = *self.reboot_deadline_ms.borrow();
+        let settings = *self.settings.borrow();
+        if deadline.is_none() && settings.reboot.enabled {
+            let interval = if settings.reboot.mode == 1 { 604_800u32 } else { 86_400u32 };
+            // 首次上电若没有有效倒计时（旧记录/异常写入），按一个完整周期起算，避免开机即重启。
+            let delay_secs = if settings.reboot.delay_secs > 0 {
+                settings.reboot.delay_secs
+            } else {
+                interval
+            };
+            deadline = Some(now_ms.saturating_add(u64::from(delay_secs) * 1000));
+            if !self.reboot_armed_logged.replace(true) {
+                self.log(format_args!(
+                    "reboot: 定时重启已启用，{} 秒后执行\r\n",
+                    delay_secs
+                ));
+            }
+        }
+        if let Some(at) = deadline {
+            if now_ms >= at {
+                let busy = {
+                    let shared = self.shared.borrow();
+                    shared.ota_busy() || shared.temporary_busy()
+                };
+                if busy {
+                    // 固件升级/刷写或临时风扇控制期间不得复位；顺延一分钟后再检查。
+                    deadline = Some(now_ms.saturating_add(60_000));
+                    self.log(format_args!("reboot: 升级或临时控制中，定时重启顺延\r\n"));
+                } else {
+                    // 先落盘下一周期，再进入复位窗口：重启后按周期继续，无需手机对时。
+                    let interval = if settings.reboot.mode == 1 { 604_800u32 } else { 86_400u32 };
+                    {
+                        let mut current = self.settings.borrow_mut();
+                        current.reboot.delay_secs = interval;
+                    }
+                    self.persist_settings();
+                    self.shared.borrow_mut().reboot.next_in_seconds = Some(interval);
+                    self.log(format_args!("reboot: 定时重启触发\r\n"));
+                    deadline = None;
+                    *self.reboot_at_ms.borrow_mut() = Some(now_ms.saturating_add(200));
+                }
+            }
+        }
+        *self.reboot_deadline_ms.borrow_mut() = deadline;
+        let next = deadline.map(|at| {
+            let remaining = at.saturating_sub(now_ms);
+            ((remaining + 999) / 1000).min(u64::from(u32::MAX)) as u32
+        });
+        let current = self.shared.borrow().reboot.next_in_seconds;
+        if current != next {
+            self.shared.borrow_mut().reboot.next_in_seconds = next;
         }
     }
 

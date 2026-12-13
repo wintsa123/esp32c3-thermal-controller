@@ -23,6 +23,8 @@ CONTROL 特征只接受以下 JSON，均带 `schemaVersion: 1` 且不允许未�
 {"schemaVersion":1,"op":"rename","name":"温控器"}
 {"schemaVersion":1,"op":"wifi.setEnabled","enabled":true}
 {"schemaVersion":1,"op":"ota.authorize"}
+{"schemaVersion":1,"op":"system.reboot"}
+{"schemaVersion":1,"op":"reboot.schedule","enabled":true,"mode":"daily","weekday":0,"hour":3,"minute":30,"delaySeconds":3600}
 {"schemaVersion":1,"op":"fan.selfTest","output":"fan_a"}
 {"schemaVersion":1,"op":"fan.fullSpeed","output":"fan_b"}
 {"schemaVersion":1,"op":"fan.stop"}
@@ -33,6 +35,8 @@ JSON 对象的**字段顺序不敏感**，两端按字段名解析，不能按�
 - `rename`：`name` 校验与 `deviceName` 相同（1..24 个 Unicode 字符，且 UTF-8 编码后不超过 96 字节），成功后持久化并同步到配置对象与状态对象。
 - `wifi.setEnabled`：`enabled` 必须为 JSON 布尔值。开关保存在现有 `storage` 分区，使用独立双槽和 CRC，不改动原数据布局。只有保存成功才返回末帧成功 ACK；保存失败返回写入错误，不应用新设定。ACK 确认的是设定已保存，不代表热点已启停；客户端应轮询 `STATUS`，以 `wifi.apActive` 和 `wifi.error` 确认结果。
 - `ota.authorize`：为 Wi-Fi HTTP OTA 签发一次性上传令牌，结果只通过状态对象的 `ota.uploadToken` 返回，令牌不出现在日志或配置读回中。
+- `system.reboot`：立即重启设备。固件先回复写 ACK，再结束并保存运行记录、软复位；OTA 或临时控制进行中拒绝。客户端收到 ACK 后应等待 BLE 断开并重新连接，不能把 ACK 当成已完成。
+- `reboot.schedule`：每天/每周定时重启设置。`enabled` 为布尔；`mode` 为 `daily` 或 `weekly`；`weekday` 0..6（0=周一，`daily` 忽略）；`hour` 0..23；`minute` 0..59；`delaySeconds` 为 App 按手机本地时间算出的距下一次重启秒数（1..1209600）。固件只保存配置并按倒计时执行，不依赖联网对时；到点重启后按 `daily`=86400 / `weekly`=604800 秒自动顺延下一周期。重新连接 App 时会重新校准倒计时。写失败不 ACK。
 - 未知 `op`、缺失字段、多余字段、版本不符或超长一律整体拒绝，且不得部分应用。
 
 #### 临时风扇控制
@@ -139,11 +143,14 @@ JSON 对象均带 `schemaVersion: 1`。未知版本、字段、输出 ID 或越�
   "wifi": {"connected":false,"ipv4":null,"enabled":false,"apActive":false,
     "ssid":null,"password":null,"apIpv4":null,"error":null},
   "ota": {"state":"idle","progressPercent":0,"error":null,"uploadToken":null,
-    "transports":{"wifi":true,"ble":true}}
+    "transports":{"wifi":true,"ble":true}},
+  "reboot": {"enabled":false,"mode":null,"weekday":0,"hour":3,"minute":0,"nextInSeconds":null}
 }
 ```
 
 故障字符串：`ntc_short`、`ntc_open`、`adc_error`、`over_temperature`。温度不可用时 `temperatureC` 为 `null`。超温和探头/ADC 故障必须在设备端蜂鸣报警并请求风扇全速；温控任务不得依赖手机或网络在线。
+
+`reboot` 为定时重启状态：`enabled` 表示是否启用；`mode` 取 `daily` / `weekly`（关闭时为 `null`）；`weekday` 0..6（0=周一）；`hour`/`minute` 为设定的本地时刻；`nextInSeconds` 为固件按倒计时报告的距下次重启秒数（关闭或未校准时为 `null`）。旧固件没有此字段，客户端应隐藏定时重启操作并提示升级固件。
 
 支持临时风扇控制的固件会在加密 BLE `STATUS` 中增加以下字段；旧固件可没有此字段。状态仍受 1024 字节上限约束，且不包含温区统计：
 

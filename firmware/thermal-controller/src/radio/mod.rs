@@ -16,6 +16,7 @@ use thermal_core::config::{DeviceConfig, OutputId, replace_curves};
 use thermal_core::control::OperationInterlock;
 use thermal_core::fan_test::{self, FanMode};
 use thermal_core::ota::{TokenError, UploadToken};
+use thermal_core::protocol::RebootSchedule;
 use thermal_core::status::OtaState;
 
 use crate::app::Shared;
@@ -26,7 +27,7 @@ pub mod diag;
 pub mod http;
 pub mod wifi;
 
-use crate::store::Storage;
+use crate::store::{RebootSettings, Storage};
 use wifi::HotspotCredentials;
 
 /// 无线网络协议栈所需的套接字数量（HTTP OTA 上传使用）。
@@ -47,6 +48,10 @@ pub struct Mailbox {
     pub config: Option<DeviceConfig>,
     /// `Shared::config` 已被就地修改（例如 rename），需要重新持久化。
     pub persist_config: bool,
+    /// 立即重启请求（通过 CONTROL `system.reboot`）。
+    pub reboot_now: bool,
+    /// 待应用的定时重启设置（已持久化，主循环据此校准倒计时）。
+    pub reboot_schedule: Option<RebootSchedule>,
 }
 
 impl Mailbox {
@@ -102,6 +107,7 @@ pub fn status_json(shared: &Shared) -> Option<String> {
             serde_json::json!({"wifi": true, "ble": true}),
         );
     }
+    insert_reboot_state(root, shared);
 
     let json = serde_json::to_string(&report).ok()?;
     (json.len() <= thermal_core::STATUS_MAX_BYTES).then_some(json)
@@ -136,10 +142,35 @@ pub fn status_json_redacted(shared: &Shared) -> Option<String> {
             serde_json::json!({"wifi": true, "ble": true}),
         );
     }
+    insert_reboot_state(root, shared);
 
     let json = serde_json::to_string(&report).ok()?;
     // 脱敏后不会比完整版更长，但保持同一上限检查，BLE 与 HTTP 的契约一致。
     (json.len() <= thermal_core::STATUS_MAX_BYTES).then_some(json)
+}
+
+/// 把定时重启状态插入状态对象（完整版与脱敏版共用；不是凭据）。
+fn insert_reboot_state(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    shared: &Shared,
+) {
+    let reboot = &shared.reboot;
+    let mode = if reboot.enabled {
+        serde_json::Value::from(if reboot.mode == 1 { "weekly" } else { "daily" })
+    } else {
+        serde_json::Value::Null
+    };
+    root.insert(
+        "reboot".into(),
+        serde_json::json!({
+            "enabled": reboot.enabled,
+            "mode": mode,
+            "weekday": reboot.weekday,
+            "hour": reboot.hour,
+            "minute": reboot.minute,
+            "nextInSeconds": reboot.next_in_seconds,
+        }),
+    );
 }
 
 /// 状态对象 → `serde_json::Value`（公共前缀）。
@@ -293,6 +324,44 @@ impl ble::BleHandlers for BleBridge<'_, '_> {
     fn request_records_finish(&mut self) {
         // BLE host runner 退出会软复位（自愈）：复位前结束当前运行记录。
         self.shared.borrow_mut().record_finish_requested = true;
+    }
+
+    fn reboot(&mut self) -> Result<(), ()> {
+        let shared = self.shared.borrow();
+        if shared.ota_busy() || shared.temporary_busy() {
+            return Err(());
+        }
+        drop(shared);
+        self.mailbox.borrow_mut().reboot_now = true;
+        Ok(())
+    }
+
+    fn set_reboot_schedule(&mut self, schedule: RebootSchedule) -> Result<(), ()> {
+        if self.shared.borrow().ota_busy() {
+            return Err(());
+        }
+        let storage = self.storage.ok_or(())?;
+        let mut flash = self.flash.borrow_mut();
+        let mut settings = storage.load_settings(&mut flash);
+        settings.reboot = RebootSettings {
+            enabled: schedule.enabled,
+            mode: if matches!(schedule.mode, thermal_core::protocol::RebootMode::Weekly) {
+                1
+            } else {
+                0
+            },
+            weekday: schedule.weekday,
+            hour: schedule.hour,
+            minute: schedule.minute,
+            delay_secs: schedule.delay_seconds,
+        };
+        // 先持久化再 ACK；写失败保留原设置，App 可重试。
+        storage
+            .save_settings(&mut flash, &settings)
+            .map_err(|_| ())?;
+        drop(flash);
+        self.mailbox.borrow_mut().reboot_schedule = Some(schedule);
+        Ok(())
     }
 
     fn authorize_ota(&mut self) -> Result<(), ()> {
@@ -599,6 +668,10 @@ pub struct Pending {
     pub config: Option<DeviceConfig>,
     /// `Shared::config` 需要重新持久化。
     pub persist_config: bool,
+    /// 立即重启请求。
+    pub reboot_now: bool,
+    /// 待校准的定时重启设置。
+    pub reboot_schedule: Option<RebootSchedule>,
 }
 
 /// 取出邮箱里的持久化/应用待办（凭据解析结果留给 Wi-Fi 任务）。
@@ -607,5 +680,7 @@ pub fn take_pending(mailbox: &RefCell<Mailbox>) -> Pending {
     Pending {
         config: mailbox.config.take(),
         persist_config: core::mem::take(&mut mailbox.persist_config),
+        reboot_now: core::mem::take(&mut mailbox.reboot_now),
+        reboot_schedule: mailbox.reboot_schedule.take(),
     }
 }

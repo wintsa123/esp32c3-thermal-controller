@@ -175,6 +175,13 @@ main.view-settling .view{transition:none!important;animation:none!important}
 .hotspot-wifi-row .network-state{margin-left:auto}
 .hotspot-wifi-row .button{flex:none}
 @media(max-width:430px){.hotspot-wifi-row .button{width:100%}}
+/* 设备重启：立即重启按钮 + 每天/每周定时重启表单。 */
+.reboot-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0}
+.reboot-field{display:grid;gap:7px;color:#adbbc0;font-size:12px}
+.reboot-field select,.reboot-field input[type="time"]{width:100%;background:#0d1519;color:#e8f0f1;border:1px solid #2c3b41;border-radius:9px;padding:10px 11px;outline:none}
+.reboot-switch{display:flex;align-items:center;justify-content:space-between;grid-column:1/-1;padding:2px 0}
+.reboot-switch input{width:22px;height:22px;accent-color:var(--mint);flex:none}
+@media(max-width:430px){.reboot-grid{grid-template-columns:1fr}}
 .file-picker{display:flex;align-items:center;gap:13px;padding:15px;border:1px dashed #3d5950;border-radius:12px;background:#111d1b;cursor:pointer;margin-top:17px}
 .file-picker:hover{border-color:#8cd6ae}
 .file-icon{width:35px;height:35px;display:grid;place-items:center;border-radius:10px;background:#234133;color:var(--mint);font-size:20px}

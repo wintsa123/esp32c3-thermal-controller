@@ -288,6 +288,32 @@
           </div>
         </section>
 
+        <!-- 设备重启：立即重启与每天/每周定时重启；定时重启由设备按倒计时执行。 -->
+        <section class="panel detail-target" id="reboot-panel" aria-labelledby="reboot-title">
+          <div class="panel-heading">
+            <div><p class="eyebrow">SETTINGS / REBOOT</p><h2 id="reboot-title">设备重启</h2></div>
+            <span class="network-state" id="reboot-state" role="status">未连接设备</span>
+          </div>
+          <p class="panel-copy">立即重启会中断温控约数秒；定时重启由设备执行，重启前会结束并保存运行记录。</p>
+          <p class="panel-copy" id="reboot-support-note" hidden></p>
+          <div class="update-actions">
+            <button class="button button-secondary" id="reboot-now" type="button" disabled>立即重启设备</button>
+          </div>
+          <p class="panel-copy update-message" id="reboot-message" role="status" hidden></p>
+          <section class="network-block" id="reboot-schedule" aria-labelledby="reboot-schedule-title">
+            <h3 id="reboot-schedule-title">定时重启</h3>
+            <p class="panel-copy" id="reboot-schedule-note">设备没有联网对时：连接 App 时会用手机时间校准；连续运行期间按每天/每周自动顺延。</p>
+            <div class="reboot-grid">
+              <label class="reboot-field reboot-switch"><span>启用定时重启</span><input id="reboot-enabled" type="checkbox" role="switch" aria-label="启用定时重启" disabled></label>
+              <label class="reboot-field"><span>周期</span><select id="reboot-mode" disabled><option value="daily">每天</option><option value="weekly">每周</option></select></label>
+              <label class="reboot-field" id="reboot-weekday-field" hidden><span>星期</span><select id="reboot-weekday" disabled><option value="0">周一</option><option value="1">周二</option><option value="2">周三</option><option value="3">周四</option><option value="4">周五</option><option value="5">周六</option><option value="6">周日</option></select></label>
+              <label class="reboot-field"><span>时刻</span><input id="reboot-time" type="time" value="03:00" aria-label="定时重启时刻" disabled></label>
+            </div>
+            <div class="update-actions"><button class="button button-primary" id="reboot-save" type="button" disabled>保存定时重启</button></div>
+            <p class="panel-copy" id="reboot-next" role="status"></p>
+          </section>
+        </section>
+
         <!-- 更新中心：原二级页内容内联为设置页卡片；APK 与 HTML 始终是两套独立状态。 -->
         <section class="panel detail-target" id="updates-panel" aria-labelledby="updates-title">
           <div class="panel-heading">
@@ -400,6 +426,7 @@
             <div class="update-actions">
               <button class="button button-secondary" id="firmware-check" type="button" disabled>查询固件</button>
               <button class="button button-primary" id="firmware-download" type="button" hidden disabled>下载固件</button>
+              <button class="button button-secondary" id="firmware-redownload" type="button" hidden disabled>重新下载</button>
             </div>
             <p class="panel-copy update-message" id="firmware-update-message" role="status" hidden></p>
             <div class="progress-wrap" id="firmware-update-progress-wrap" hidden>
