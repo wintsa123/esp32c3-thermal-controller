@@ -268,7 +268,7 @@
         <section class="intro">
           <p class="eyebrow">SETTINGS · 设备与网络</p>
           <h1>设置</h1>
-          <p>管理蓝牙连接、设备热点、应用更新与固件升级。</p>
+          <p>管理蓝牙连接、应用更新与固件升级。</p>
         </section>
 
         <section class="panel device-panel detail-target" id="device-panel" aria-labelledby="device-title" tabindex="-1">
@@ -286,31 +286,6 @@
             <span class="status-dot"></span><span id="connected-device-name">—</span>
             <button class="text-button" id="read-config-button" type="button">读取配置</button>
           </div>
-        </section>
-
-        <!-- 设备热点：原二级页内容内联为设置页卡片，常驻可见。 -->
-        <section class="panel detail-target" id="wifi-panel" aria-labelledby="wifi-title">
-          <div class="panel-heading wifi-heading">
-            <div><p class="eyebrow">SETTINGS / NETWORK</p><h2 id="wifi-title">设备热点</h2></div>
-            <div class="wifi-control">
-              <span class="network-state" id="wifi-state" role="status">未连接设备</span>
-              <label class="switch" title="启用设备热点">
-                <input id="wifi-toggle" type="checkbox" role="switch" aria-controls="wifi-hotspot" aria-describedby="wifi-state wifi-guide" aria-label="启用设备热点" disabled>
-                <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
-              </label>
-            </div>
-          </div>
-          <p class="panel-copy">通过蓝牙控制主板的独立 Wi-Fi 热点，热点本身不提供外网。</p>
-          <p class="panel-copy" id="wifi-guide">开启后请在手机的 Wi-Fi 设置中连接该热点。</p>
-          <p class="panel-copy" id="ota-idle-note">设备热点空闲 10 分钟会自动关闭，传输与刷写期间除外；被关闭后可在设置页重新开启。</p>
-          <section class="network-block" id="wifi-hotspot" aria-labelledby="wifi-hotspot-title" hidden>
-            <h3 id="wifi-hotspot-title">主板热点</h3>
-            <p class="panel-copy">请在手机 Wi-Fi 设置中使用以下信息连接主板。</p>
-            <dl class="wifi-credentials">
-              <div><dt>热点名称</dt><dd><span id="wifi-ap-ssid">—</span><button class="button button-quiet button-small wifi-copy" id="wifi-copy-ssid" type="button" data-copy-target="wifi-ap-ssid" aria-label="复制热点名称" disabled>复制</button></dd></div>
-              <div><dt>热点密码</dt><dd><span id="wifi-ap-password">—</span><button class="button button-quiet button-small wifi-copy" id="wifi-copy-password" type="button" data-copy-target="wifi-ap-password" aria-label="复制热点密码" disabled>复制</button></dd></div>
-            </dl>
-          </section>
         </section>
 
         <!-- 更新中心：原二级页内容内联为设置页卡片；APK 与 HTML 始终是两套独立状态。 -->
@@ -360,7 +335,7 @@
 
         <div class="detail-links">
           <button class="detail-link" type="button" data-open-detail="ota" aria-controls="detail-ota">
-            <span class="port-copy"><strong>固件升级</strong><small>下载在线固件或通过设备热点上传本地文件</small></span><span class="port-arrow" aria-hidden="true"></span>
+            <span class="port-copy"><strong>固件升级</strong><small>开启设备热点并上传固件</small></span><span class="port-arrow" aria-hidden="true"></span>
           </button>
           <button class="detail-link" type="button" data-open-detail="logs" aria-controls="detail-logs">
             <span class="port-copy"><strong>诊断日志</strong><small>查看和导出应用日志</small></span><span class="port-arrow" aria-hidden="true"></span>
@@ -373,20 +348,58 @@
         <header class="intro detail-heading">
           <p class="eyebrow">SETTINGS / FIRMWARE</p>
           <h1 id="ota-title">固件升级</h1>
-          <p>保持蓝牙连接，通过设备热点上传固件。</p>
+          <p>开启设备热点并自动连接，保持蓝牙连接上传固件。</p>
         </header>
+
+        <!-- 设备热点：开关、一键连接与凭据都放在固件升级页。 -->
+        <section class="panel" id="wifi-panel" aria-labelledby="wifi-title">
+          <div class="panel-heading wifi-heading">
+            <div><p class="eyebrow">FIRMWARE / HOTSPOT</p><h2 id="wifi-title">设备热点</h2></div>
+            <div class="wifi-control">
+              <span class="network-state" id="wifi-state" role="status">未连接设备</span>
+              <label class="switch" title="启用设备热点">
+                <input id="wifi-toggle" type="checkbox" role="switch" aria-controls="hotspot-wifi wifi-hotspot" aria-describedby="wifi-state wifi-guide" aria-label="启用设备热点" disabled>
+                <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+              </label>
+            </div>
+          </div>
+          <p class="panel-copy">通过蓝牙控制主板的独立 Wi-Fi 热点，热点本身不提供外网。</p>
+          <p class="panel-copy" id="wifi-guide">开启热点后点「连接热点」自动加入设备 Wi-Fi。</p>
+          <p class="panel-copy" id="ota-idle-note">设备热点空闲 10 分钟会自动关闭，传输与刷写期间除外；被关闭后可在此页重新开启。</p>
+          <section class="network-block hotspot-wifi" id="hotspot-wifi" aria-labelledby="hotspot-wifi-title" hidden>
+            <h3 id="hotspot-wifi-title">设备热点 Wi-Fi</h3>
+            <p class="panel-copy">点「连接热点」自动加入主板 Wi-Fi，不需要在系统设置里搜索或输入密码。</p>
+            <div class="hotspot-wifi-row">
+              <span class="hotspot-ssid" id="hotspot-wifi-ssid">—</span>
+              <span class="network-state" id="hotspot-wifi-state" role="status">未连接</span>
+              <button class="button button-primary button-small" id="hotspot-wifi-connect" type="button" disabled>连接热点</button>
+            </div>
+            <p class="panel-copy update-message" id="hotspot-wifi-message" role="status" hidden></p>
+            <div class="update-actions" id="hotspot-wifi-actions" hidden>
+              <button class="button button-secondary button-small" id="hotspot-wifi-settings" type="button">打开系统 Wi-Fi 设置</button>
+            </div>
+          </section>
+          <section class="network-block" id="wifi-hotspot" aria-labelledby="wifi-hotspot-title" hidden>
+            <h3 id="wifi-hotspot-title">手动连接信息</h3>
+            <p class="panel-copy">自动连接失败时，可在系统 Wi-Fi 设置中使用以下名称和密码手动连接。</p>
+            <dl class="wifi-credentials">
+              <div><dt>热点名称</dt><dd><span id="wifi-ap-ssid">—</span><button class="button button-quiet button-small wifi-copy" id="wifi-copy-ssid" type="button" data-copy-target="wifi-ap-ssid" aria-label="复制热点名称" disabled>复制</button></dd></div>
+              <div><dt>热点密码</dt><dd><span id="wifi-ap-password">—</span><button class="button button-quiet button-small wifi-copy" id="wifi-copy-password" type="button" data-copy-target="wifi-ap-password" aria-label="复制热点密码" disabled>复制</button></dd></div>
+            </dl>
+          </section>
+        </section>
+
         <div class="panel">
           <div class="panel-heading"><h2>上传固件</h2><span class="network-state" id="ota-address">热点地址 —</span></div>
           <p class="panel-copy" id="ota-hint">通过设备热点升级时，请保持蓝牙连接。</p>
           <section class="update-entry firmware-source" id="online-firmware" aria-labelledby="online-firmware-title" hidden>
             <h3 id="online-firmware-title">在线固件</h3>
-            <p class="panel-copy">先让手机联网查询并下载，再连接设备热点上传。下载后上传不需要外网。</p>
+            <p class="panel-copy">先让手机联网查询并下载；下载完成后会出现在下方「固件」中，连接设备热点后点「上传固件」继续。下载后上传不需要外网。</p>
             <p class="panel-copy" id="online-firmware-current">当前设备版本 —</p>
             <p class="panel-copy" id="online-firmware-summary" role="status"></p>
             <div class="update-actions">
               <button class="button button-secondary" id="firmware-check" type="button" disabled>查询固件</button>
               <button class="button button-primary" id="firmware-download" type="button" hidden disabled>下载固件</button>
-              <button class="button button-primary" id="firmware-upload" type="button" hidden disabled>上传已下载固件</button>
             </div>
             <p class="panel-copy update-message" id="firmware-update-message" role="status" hidden></p>
             <div class="progress-wrap" id="firmware-update-progress-wrap" hidden>
@@ -395,9 +408,9 @@
             </div>
           </section>
           <section class="update-entry firmware-source" aria-labelledby="local-firmware-title">
-            <h3 id="local-firmware-title">本地固件</h3>
+            <h3 id="local-firmware-title">固件</h3>
             <label class="file-picker" for="firmware-file"><span class="file-icon" aria-hidden="true">↑</span><span><strong id="firmware-name">选择固件文件</strong><small id="firmware-size">仅支持 .bin 文件，不会上传到公网</small></span><input id="firmware-file" type="file" accept=".bin,application/octet-stream"></label>
-            <div class="update-actions"><button class="button button-primary" id="ota-button" type="button" disabled>上传本地固件</button></div>
+            <div class="update-actions"><button class="button button-primary" id="ota-button" type="button" disabled>上传固件</button></div>
           </section>
           <div class="progress-wrap" id="ota-progress-wrap" hidden><div class="progress-label"><span id="ota-progress-label">准备中</span><span id="ota-progress-value">0%</span></div><progress id="ota-progress" aria-labelledby="ota-progress-label" max="100" value="0"></progress></div>
           <div class="update-actions" id="ota-cancel-actions" hidden><button class="button button-secondary" id="ota-cancel-button" type="button">停止传输</button></div>

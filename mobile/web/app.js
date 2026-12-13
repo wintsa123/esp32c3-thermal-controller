@@ -132,7 +132,12 @@
     devices: new Map(), connected: null, connecting: false, disconnecting: false, config: defaultConfig(), status: null,
     pending: new Map(), listeners: new Map(), nextId: 0, scanStarted: false,
     file: null, authPending: false, wifiBusy: false, configBusy: false, savedConfig: null,
-    bridgeAvailable: false, updateApiAvailable: false, updateState: null,
+    bridgeAvailable: false, updateApiAvailable: false, wifiApiAvailable: false, updateState: null,
+    // 设备热点一键连接（新 APK 提供 connectHotspot/hotspotWifiState 桥接动作）。
+    hotspotWifi: { supported: false, connecting: false, connected: false, message: '' },
+    lastHotspotCheck: 0,
+    // 固件来源：'local'（本机文件）或 'online'（更新中心下载后自动带入下方「固件」组件）。
+    firmwareSource: null, downloadedFirmware: null,
     updateCheckPromise: null, updateReadyPromise: null, updateOperations: new Set(),
     // 每行独立加载阶段：'check' | 'download' | 'install' | 'apply' | 'defer'；互不影响。
     updateRowPhase: { apk: null, html: null, firmware: null },
@@ -196,7 +201,8 @@
         state.pending.delete(id);
         reject(new Error('设备响应超时，请检查连接后重试。'));
       }, ['uploadFirmware', 'uploadDownloadedFirmware'].includes(action) ? 360000
-        : action === 'downloadUpdate' ? 210000
+        : action === 'connectHotspot' ? 90000
+          : action === 'downloadUpdate' ? 210000
           : ['checkUpdates', 'updatePageReady'].includes(action) ? 30000
             // 原生侧连接超时 8 s + 读超时 15 s / 30 s；网页兜底再加排队与 IPC 余量。
             : action === 'fetchRecords' ? 30000
@@ -439,14 +445,13 @@
     const check = document.getElementById('firmware-check');
     check.disabled = !supported || !state.connected || !connectedVersion || checking || downloading || state.authPending;
     const download = document.getElementById('firmware-download');
-    const upload = document.getElementById('firmware-upload');
     const message = document.getElementById('firmware-update-message');
     if (!artifact) {
       document.getElementById('online-firmware-summary').textContent = connectedVersion
         ? '尚未查询在线固件。' : '连接设备并读取 BLE 状态后，才能按设备版本检查兼容固件。';
       download.hidden = true;
-      upload.hidden = true;
-      message.hidden = true;
+      // 在线固件记录消失时，不能把它的文件继续留在「固件」组件里。
+      if (state.firmwareSource === 'online') clearFirmwareSelection();
     } else {
       const compatible = artifact.compatible === true;
       const downloaded = artifact.downloaded === true;
@@ -459,11 +464,13 @@
           : `发现固件 ${artifact.version}${size} · 修订 0`;
       download.hidden = downloaded || !compatible;
       download.disabled = checking || downloading || state.authPending || !compatible;
-      upload.hidden = !downloaded || !compatible || uploaded;
-      upload.disabled = !state.connected || !connectedVersion || !wifiEndpoint() ||
-        state.authPending || state.wifiBusy || state.configBusy || state.disconnecting ||
-        thermal?.hasTemporaryControl() || checking || downloading;
       if (uploaded) updateMessage('firmware-update-message', '此版本已上传，请重新连接设备并核对固件版本。');
+      else if (downloaded) updateMessage('firmware-update-message', '在线固件已下载到手机，可在下方「固件」中点「上传固件」继续。');
+      // 在线固件版本变化后，已填在「固件」组件里的旧版本要换成新下载的镜像。
+      if (downloaded && state.firmwareSource === 'online' && state.file?.version !== artifact.version) {
+        selectOnlineFirmware(artifact);
+      }
+      if (!downloaded && state.firmwareSource === 'online') clearFirmwareSelection();
     }
     if (!connectedVersion && !artifact) check.disabled = true;
   }
@@ -609,7 +616,9 @@
       renderOnlineFirmware();
       const downloaded = result?.[kind]?.downloaded === true;
       if (downloaded && kind === 'firmware') {
-        updateMessage('firmware-update-message', '固件已安全下载到手机。连接设备热点后可上传；无需保持外网。');
+        updateMessage('firmware-update-message', '固件已安全下载到手机。可在下方「固件」中点「上传固件」继续；无需保持外网。');
+        // 下载完成的在线固件直接带入下方「固件」文件组件，用户点一次上传即可。
+        selectOnlineFirmware(result.firmware);
       }
       showToast(kind === 'html' ? '页面更新已下载' : kind === 'apk' ? 'APK 已下载，请到更新中心安装' : '固件已下载');
     } catch (error) {
@@ -949,9 +958,12 @@
     clearError();
     const detail = options.detail && document.querySelector(`#view-${target} [data-detail="${options.detail}"]`);
     const leavingThermal = state.detail === 'thermal';
+    const leavingOta = state.detail === 'ota';
     state.view = target;
     state.detail = detail?.dataset.detail || null;
     if (leavingThermal && state.detail !== 'thermal') thermal?.leave();
+    // 离开固件升级页就释放 App 申请的热点网络，避免手机一直停在无外网的设备 Wi-Fi 上。
+    if (leavingOta && state.detail !== 'ota') void releaseHotspotWifi();
     state.detailOrigin = detail ? options.origin || null : null;
     for (const view of VIEWS) {
       const panel = viewPanel(view);
@@ -979,6 +991,7 @@
     window.scrollTo({ top: 0, behavior: 'auto' });
     updateConfigAvailability();
     updateNetworkAvailability();
+    if (state.detail === 'ota' && state.wifiApiAvailable) void refreshHotspotWifiState();
     if (state.detail === 'thermal') thermal?.enter();
     if (state.detail === 'curves') thermal?.onCurvesEnter?.();
   }
@@ -1066,6 +1079,92 @@
     return enabled ? '设备热点启动失败，可关闭后重试。' : '设备热点关闭失败，请检查设备状态。';
   }
 
+  // 设备热点 Wi-Fi：凭据只在 AP 已启动且固件回传 SSID/8 位密码时可用。
+  function hotspotCredentials() {
+    const wifi = hotspotState();
+    if (!wifi || wifi.enabled !== true || wifi.apActive !== true || wifi.error) return null;
+    if (typeof wifi.ssid !== 'string' || !wifi.ssid) return null;
+    if (typeof wifi.password !== 'string' || !/^\d{8}$/.test(wifi.password)) return null;
+    return { ssid: wifi.ssid, password: wifi.password, ipv4: validIPv4(wifi.apIpv4) ? wifi.apIpv4 : null };
+  }
+
+  function renderHotspotWifi() {
+    const section = document.getElementById('hotspot-wifi');
+    const credentials = hotspotCredentials();
+    const available = !!state.connected && !!credentials;
+    section.hidden = !available;
+    if (!available) return;
+    const supported = state.wifiApiAvailable;
+    const busy = state.hotspotWifi.connecting;
+    const connected = state.hotspotWifi.connected;
+    document.getElementById('hotspot-wifi-ssid').textContent = credentials.ssid;
+    const stateLabel = document.getElementById('hotspot-wifi-state');
+    stateLabel.textContent = !supported ? '需手动连接'
+      : busy ? '连接中…' : connected ? '已连接' : '未连接';
+    const button = document.getElementById('hotspot-wifi-connect');
+    button.disabled = !supported || busy || state.authPending || state.disconnecting || state.wifiBusy;
+    button.hidden = !supported;
+    button.textContent = busy ? '正在连接…' : connected ? '重新连接' : '连接热点';
+    const fallback = supported && !busy && !connected && !!state.hotspotWifi.message;
+    document.getElementById('hotspot-wifi-actions').hidden = !fallback;
+    const text = !supported
+      ? '当前应用版本不支持自动连接；请用下方名称和密码在系统 Wi-Fi 设置中手动连接。'
+      : state.hotspotWifi.message;
+    const message = document.getElementById('hotspot-wifi-message');
+    message.textContent = text;
+    message.hidden = !text;
+  }
+
+  async function connectHotspotWifi() {
+    const credentials = hotspotCredentials();
+    if (!credentials) { showError('请先开启设备热点并等待凭据生效。'); return; }
+    if (!state.wifiApiAvailable) { showError('当前应用版本不支持自动连接热点。'); return; }
+    if (state.hotspotWifi.connecting) return;
+    clearError();
+    state.hotspotWifi.connecting = true;
+    state.hotspotWifi.message = '';
+    updateNetworkAvailability();
+    try {
+      await nativeRequest('connectHotspot', { ssid: credentials.ssid, password: credentials.password, ipv4: credentials.ipv4 || '' });
+      state.hotspotWifi.connected = true;
+      state.hotspotWifi.message = '已连接设备热点，可以下载或上传固件。';
+      showToast('已连接设备热点');
+    } catch (error) {
+      state.hotspotWifi.connected = false;
+      state.hotspotWifi.message = `自动连接失败：${error.message}`;
+    } finally {
+      state.hotspotWifi.connecting = false;
+      updateNetworkAvailability();
+    }
+  }
+
+  async function refreshHotspotWifiState(force = false) {
+    const credentials = hotspotCredentials();
+    if (!state.wifiApiAvailable || !state.connected || !credentials) return;
+    const now = Date.now();
+    if (!force && now - state.lastHotspotCheck < 5000) return;
+    state.lastHotspotCheck = now;
+    try {
+      const result = await nativeRequest('hotspotWifiState', { ipv4: credentials.ipv4 || '' });
+      if (!state.connected) return;
+      const connected = result?.connected === true;
+      if (connected !== state.hotspotWifi.connected) {
+        state.hotspotWifi.connected = connected;
+        if (!connected && state.hotspotWifi.message.startsWith('已连接')) state.hotspotWifi.message = '';
+        updateNetworkAvailability();
+      }
+    } catch (_) { /* 旧壳/权限不足时保持手动方式，不打断页面。 */ }
+  }
+
+  async function releaseHotspotWifi() {
+    const wasActive = state.hotspotWifi.connected || state.hotspotWifi.connecting;
+    state.hotspotWifi.connected = false;
+    state.hotspotWifi.connecting = false;
+    if (state.hotspotWifi.message.startsWith('已连接')) state.hotspotWifi.message = '';
+    if (!state.wifiApiAvailable || !wasActive) return;
+    try { await nativeRequest('disconnectHotspot'); } catch (_) { /* 忽略释放失败 */ }
+  }
+
   function updateNetworkAvailability() {
     const wifi = hotspotState();
     const connected = !!state.connected;
@@ -1095,12 +1194,20 @@
       : wifi.error ? hotspotError(wifi.enabled)
       : wifi.apActive ? (wifi.enabled ? '热点已开启' : '热点关闭中')
       : wifi.enabled ? '热点启动中' : '热点已关闭';
-    // 引导文案随热点状态变化：热点在设置页内联后，用户不必再进二级页看说明。
+    // 热点已关闭（或凭据失效）时，自动连接状态也随之失效。
+    if (!hasCredentials && state.hotspotWifi.connected) {
+      state.hotspotWifi.connected = false;
+      if (state.hotspotWifi.message.startsWith('已连接')) state.hotspotWifi.message = '';
+    }
+    renderHotspotWifi();
+    // 引导文案随热点状态变化：自动连接优先，失败时仍可用下方名称/密码手动连接。
     document.getElementById('wifi-guide').textContent = !connected ? '请先在上方通过蓝牙连接设备。'
       : !wifi ? '当前固件不支持设备热点，升级固件后可用。'
       : wifi.error ? hotspotError(wifi.enabled)
-      : hasCredentials ? `请在手机的 Wi-Fi 设置中连接 ${wifi.ssid}，并输入下方密码。`
-      : wifi.enabled ? '热点正在启动；启动后请在手机的 Wi-Fi 设置中连接它。'
+      : hasCredentials ? (state.wifiApiAvailable
+        ? (state.hotspotWifi.connected ? `已连接设备热点 ${wifi.ssid}。` : '点「连接热点」自动加入设备 Wi-Fi；连接后无需手动输入密码。')
+        : `请在手机的 Wi-Fi 设置中连接 ${wifi.ssid}，并使用下方密码。`)
+      : wifi.enabled ? '热点正在启动；启动后即可连接设备 Wi-Fi。'
       : '打开上方开关后热点才会开启，热点关闭不影响蓝牙连接。';
 
     const android = typeof window.AndroidBridge?.invoke === 'function';
@@ -1112,8 +1219,12 @@
       : ipv4 ? `设备热点 · ${ipv4}` : '热点地址 —';
     document.getElementById('ota-hint').textContent = !android && state.bridgeAvailable ? '当前 iOS 应用不支持固件升级，请使用 Android 或串口升级。'
       : !connected ? '请先在设置页连接设备蓝牙。'
-      : ipv4 ? (hasCredentials ? `请先在手机系统设置连接热点 ${wifi.ssid}，并保持设备蓝牙连接。` : '请先在手机系统设置连接设备热点，并保持设备蓝牙连接。')
-      : '请在设置页开启设备热点，并在手机的 Wi-Fi 设置中连接。';
+      : ipv4 ? (state.hotspotWifi.connected
+        ? `已连接设备热点${wifi?.ssid ? ` ${wifi.ssid}` : ''}，可以上传固件。`
+        : state.wifiApiAvailable
+          ? '请先在上方「设备热点」点「连接热点」，再上传固件。'
+          : (hasCredentials ? `请先在手机系统设置连接热点 ${wifi.ssid}，并保持设备蓝牙连接。` : '请先在手机系统设置连接设备热点，并保持设备蓝牙连接。'))
+      : '请在上方开启设备热点并连接设备 Wi-Fi。';
     document.getElementById('firmware-file').disabled = !android || state.authPending;
     document.getElementById('disconnect-button').disabled = !connected || state.authPending || state.disconnecting;
     updateOtaCancelAvailability();
@@ -1199,11 +1310,21 @@
       state.outputRpm = {};
       state.outputSpecial = {};
       state.detectMessage = '';
+      void releaseHotspotWifi();
       applyDraft(defaultConfig());
       document.getElementById('connected-device').hidden = true;
       document.getElementById('device-list').hidden = false;
       setConnection(false, '未连接');
       renderStatus(null);
+    } else if (name === 'hotspotWifi') {
+      const connected = value?.state === 'connected';
+      state.hotspotWifi.connected = connected;
+      if (value?.state === 'lost' || value?.state === 'failed') {
+        state.hotspotWifi.message = value?.message || '设备热点连接已断开，可在上方重新连接。';
+      } else if (connected) {
+        state.hotspotWifi.message = '';
+      }
+      updateNetworkAvailability();
     } else if (name === 'status') {
       applyStatus(value);
     } else if (name === 'otaProgress') {
@@ -1241,10 +1362,16 @@
 
   function applyStatus(status) {
     if (!state.connected || !status || status.schemaVersion !== 1) return;
+    const previousApActive = state.status?.wifi?.apActive === true;
     state.status = status;
     renderStatus(status);
     if (thermal) updateConfigAvailability();
     updateNetworkAvailability();
+    // 热点刚启动/关闭时补一次 Wi-Fi 连接状态；其余轮询由 refreshHotspotWifiState 自己节流。
+    if (state.detail === 'ota' && state.wifiApiAvailable &&
+        (previousApActive !== (status.wifi?.apActive === true))) {
+      void refreshHotspotWifiState(true);
+    }
     const firmwareVersion = currentFirmwareVersion();
     if (firmwareVersion && firmwareVersion !== state.lastFirmwareVersion) {
       state.lastFirmwareVersion = firmwareVersion;
@@ -2849,19 +2976,60 @@
         return wifi.apActive === enabled;
       });
       showToast(enabled ? '设备热点已开启' : '设备热点已关闭');
+      if (enabled && state.detail === 'ota') void refreshHotspotWifiState(true);
+      else if (!enabled) void releaseHotspotWifi();
     } catch (error) { showError(error.message); }
     finally { state.wifiBusy = false; updateNetworkAvailability(); }
   }
 
-  function setSelectedFile(file) {
-    state.file = null;
+  function updateFirmwarePicker(name, detail) {
+    document.getElementById('firmware-name').textContent = name;
+    document.getElementById('firmware-size').textContent = detail;
+  }
+
+  // 在线固件下载完成后，直接把它显示在下方「固件」文件组件里；用户点「上传固件」继续。
+  function selectOnlineFirmware(artifact) {
+    if (!artifact || artifact.downloaded !== true || artifact.compatible !== true) return;
+    state.firmwareSource = 'online';
+    state.downloadedFirmware = { version: artifact.version, size: Number(artifact.size) || 0 };
+    state.file = {
+      online: true, version: artifact.version, size: Number(artifact.size) || 0,
+      name: `firmware-${artifact.version}.bin`
+    };
     document.getElementById('firmware-file').value = '';
-    if (!file) return updateNetworkAvailability();
-    if (!file.name.toLowerCase().endsWith('.bin')) { showOtaResult('请选择 .bin 固件镜像。', true); return updateNetworkAvailability(); }
-    if (file.size <= 0 || file.size > 1966080) { showOtaResult('固件大小需大于 0 且不超过 1,966,080 字节（1.875 MiB）。', true); return updateNetworkAvailability(); }
+    updateFirmwarePicker(`固件 ${artifact.version}（在线已下载）`,
+      `${(Number(artifact.size) / 1024).toFixed(1)} KiB · 已下载到手机，点「上传固件」继续`);
+    document.getElementById('ota-result').hidden = true;
+    updateNetworkAvailability();
+  }
+
+  function clearFirmwareSelection() {
+    state.firmwareSource = null;
+    state.file = null;
+    const input = document.getElementById('firmware-file');
+    if (input) input.value = '';
+    updateFirmwarePicker('选择固件文件', '仅支持 .bin 文件，不会上传到公网');
+    updateNetworkAvailability();
+  }
+
+  function setSelectedFile(file) {
+    document.getElementById('firmware-file').value = '';
+    if (!file) {
+      // 取消选择：有已下载的在线固件就恢复显示，否则清空。
+      const artifact = state.updateState?.firmware;
+      if (artifact?.downloaded === true && artifact.compatible === true &&
+          state.uploadedFirmwareKey !== `${artifact.version}:0`) {
+        selectOnlineFirmware(artifact);
+      } else {
+        clearFirmwareSelection();
+      }
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.bin')) { showOtaResult('请选择 .bin 固件镜像。', true); return; }
+    if (file.size <= 0 || file.size > 1966080) { showOtaResult('固件大小需大于 0 且不超过 1,966,080 字节（1.875 MiB）。', true); return; }
+    state.firmwareSource = 'local';
     state.file = file;
-    document.getElementById('firmware-name').textContent = file.name;
-    document.getElementById('firmware-size').textContent = `${(file.size / 1024).toFixed(1)} KiB · 仅在本机处理`;
+    updateFirmwarePicker(file.name, `${(file.size / 1024).toFixed(1)} KiB · 仅在本机处理`);
     document.getElementById('ota-result').hidden = true;
     updateNetworkAvailability();
   }
@@ -2881,22 +3049,22 @@
     return btoa(binary);
   }
 
-  async function authorizeAndUpload(source = 'local') {
+  async function authorizeAndUpload() {
     if (state.authPending || state.wifiBusy || state.configBusy || state.disconnecting || thermal?.hasTemporaryControl()) return;
     clearError();
-    const online = source === 'online';
     const artifact = state.updateState?.firmware;
+    const online = state.firmwareSource === 'online' && state.file?.online === true;
     const file = online ? null : state.file;
     const connection = state.connected;
     const ipv4 = wifiEndpoint();
     if (online && (!artifact || artifact.revision !== 0 || artifact.compatible !== true || artifact.downloaded !== true)) {
-      return updateMessage('firmware-update-message', '请先下载适用于当前设备的在线固件。');
+      return updateMessage('firmware-update-message', '在线固件尚未下载完成，请先下载。');
     }
     if (!online && (!file || file.size <= 0 || file.size > 1966080 || !file.name.toLowerCase().endsWith('.bin'))) {
-      return showOtaResult('请先选择有效的 .bin 固件文件（最大 1,966,080 字节）。', true);
+      return showOtaResult('请先在「固件」中选择有效的 .bin 文件（最大 1,966,080 字节）。', true);
     }
     if (!connection) return showOtaResult('请先通过蓝牙配对并连接设备。', true);
-    if (!ipv4) return showOtaResult('请先开启设备热点，并在手机的 Wi-Fi 设置中连接。', true);
+    if (!ipv4) return showOtaResult('请先在上方开启设备热点并点「连接热点」。', true);
     state.authPending = true;
     updateConfigAvailability();
     updateNetworkAvailability();
@@ -2936,12 +3104,9 @@
       if (online) {
         state.uploadedFirmwareKey = `${artifact.version}:0`;
         updateMessage('firmware-update-message', result?.message || '设备已接收在线固件并将重启。请重新连接，核对固件版本。');
-      } else {
-        state.file = null;
-        document.getElementById('firmware-file').value = '';
-        document.getElementById('firmware-name').textContent = '选择固件文件';
-        document.getElementById('firmware-size').textContent = '仅支持 .bin 文件，不会上传到公网';
       }
+      // 上传完成后清空「固件」组件；在线固件仍保留“已上传”提示。
+      clearFirmwareSelection();
       showOtaResult(result?.message || '设备已接收固件并将重启。请重新连接，核对固件版本。');
       document.getElementById('ota-progress').value = 100;
       document.getElementById('ota-progress-value').textContent = '100%';
@@ -3043,6 +3208,10 @@
   const fanEnInfoButton = document.getElementById('fan-en-info');
   if (fanEnInfoButton) enhanceInfoButton(fanEnInfoButton, fanEnInfoButton.parentElement, fanEnHintText);
   document.getElementById('wifi-toggle').addEventListener('change', event => setWifiHotspot(event.currentTarget.checked));
+  document.getElementById('hotspot-wifi-connect').addEventListener('click', () => { void connectHotspotWifi(); });
+  document.getElementById('hotspot-wifi-settings').addEventListener('click', () => {
+    nativeRequest('openWifiSettings').catch(error => showError(error.message));
+  });
   document.getElementById('refresh-logs').addEventListener('click', loadLogs);
   document.getElementById('export-logs').addEventListener('click', exportLogs);
   document.getElementById('firmware-file').addEventListener('change', event => setSelectedFile(event.target.files?.[0] || null));
@@ -3067,7 +3236,6 @@
   document.getElementById('firmware-download').addEventListener('click', () => {
     void downloadOnlineUpdate('firmware', state.updateState?.firmware);
   });
-  document.getElementById('firmware-upload').addEventListener('click', () => authorizeAndUpload('online'));
 
   document.getElementById('home-link').addEventListener('click', event => {
     event.preventDefault();
@@ -3208,6 +3376,12 @@
     state.updateApiAvailable = typeof window.AndroidBridge?.invoke === 'function' &&
       window.AndroidBridge.updateApiVersion() === 1;
   } catch (_) { state.updateApiAvailable = false; }
+  // 设备热点一键连接需要新 APK 的原生 Wi-Fi 桥接；旧壳按手动连接提示，不显示连接按钮。
+  try {
+    state.wifiApiAvailable = typeof window.AndroidBridge?.invoke === 'function' &&
+      window.AndroidBridge.wifiApiVersion?.() === 1;
+  } catch (_) { state.wifiApiAvailable = false; }
+  state.hotspotWifi.supported = state.wifiApiAvailable;
   let thermalApiAvailable = false;
   try {
     thermalApiAvailable = typeof window.AndroidBridge?.invoke === 'function' && window.AndroidBridge.thermalApiVersion() === 1;
@@ -3265,6 +3439,10 @@
     readConfig: () => nativeRequest('readConfig'),
     saveConfig: config => nativeRequest('saveConfig', { config }),
     setWifiHotspot: enabled => nativeRequest('setWifiHotspot', { enabled }),
+    connectHotspot: (ssid, password, ipv4) => nativeRequest('connectHotspot', { ssid, password, ipv4 }),
+    disconnectHotspot: () => nativeRequest('disconnectHotspot'),
+    hotspotWifiState: ipv4 => nativeRequest('hotspotWifiState', { ipv4 }),
+    openWifiSettings: () => nativeRequest('openWifiSettings'),
     rename: name => nativeRequest('rename', { name }),
     authorizeOTA: () => nativeRequest('authorizeOTA'),
     uploadFirmware: (ipv4, fileName, base64, token) => nativeRequest('uploadFirmware', { ipv4, fileName, base64, token })

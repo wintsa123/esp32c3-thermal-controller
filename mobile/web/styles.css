@@ -169,6 +169,12 @@ main.view-settling .view{transition:none!important;animation:none!important}
 /* 凭据复制按钮：沿用 .button-quiet/.button-small 的风格，只收窄尺寸，不改变列表排布。 */
 .wifi-copy{margin-left:auto;flex:none;min-height:34px;padding:6px 11px;font-size:11px;white-space:nowrap}
 .wifi-copy[data-copied="true"]{color:var(--mint);border-color:#4a756e}
+/* 设备热点 Wi-Fi：显示设备 SSID + 连接状态 + 一键连接按钮。 */
+.hotspot-wifi-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:4px 0 8px}
+.hotspot-ssid{flex:1 1 140px;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:#101a22;color:#dcf5eb;font:12px var(--mono);overflow-wrap:anywhere}
+.hotspot-wifi-row .network-state{margin-left:auto}
+.hotspot-wifi-row .button{flex:none}
+@media(max-width:430px){.hotspot-wifi-row .button{width:100%}}
 .file-picker{display:flex;align-items:center;gap:13px;padding:15px;border:1px dashed #3d5950;border-radius:12px;background:#111d1b;cursor:pointer;margin-top:17px}
 .file-picker:hover{border-color:#8cd6ae}
 .file-icon{width:35px;height:35px;display:grid;place-items:center;border-radius:10px;background:#234133;color:var(--mint);font-size:20px}

@@ -63,6 +63,10 @@ class MainActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var webRoot: FrameLayout
     private lateinit var ble: BleClient
+    private lateinit var hotspotWifi: HotspotWifi
+    // Android 13+ 自动连接 Wi-Fi 需要 NEARBY_WIFI_DEVICES；把权限结果接回当前桥接请求。
+    private var wifiPermissionContinuation: (() -> Unit)? = null
+    private var wifiPermissionRequestId: String? = null
     private val onlineUpdates by lazy { OnlineUpdates(applicationContext) }
     private val updateExecutor = Executors.newSingleThreadExecutor()
     private var updateBusy = false
@@ -114,6 +118,7 @@ class MainActivity : Activity() {
         configureEdgeToEdge()
         configureBackNavigation()
         ble = BleClient()
+        hotspotWifi = HotspotWifi(this, { message -> appendAppLog(message) }, { event -> emitEvent("hotspotWifi", event) })
         appendAppLog("App 诊断日志开始。")
         val bondFilter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         // 配对状态是受保护的系统广播，但可能由独立 UID 的蓝牙进程发送。
@@ -339,6 +344,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         try { unregisterReceiver(bondReceiver) } catch (_: IllegalArgumentException) { }
+        hotspotWifi.close()
         ble.close()
         ioExecutor.shutdownNow()
         updateExecutor.shutdownNow()
@@ -366,9 +372,34 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Android 13+ 的 Wi-Fi 连接 API 需要 NEARBY_WIFI_DEVICES 运行时权限；旧版本没有该权限，
+     * 旧 Wi-Fi 路径所需的定位/状态权限已在蓝牙扫描与 Manifest 中覆盖，失败时由 HotspotWifi 返回可读错误。
+     */
+    private fun ensureWifiPermission(requestId: String, continuation: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED) {
+            wifiPermissionContinuation = continuation
+            wifiPermissionRequestId = requestId
+            requestPermissions(arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES), REQUEST_WIFI_PERMISSIONS)
+        } else {
+            continuation()
+        }
+    }
+
     @Deprecated("Required for the minSdk legacy Bluetooth permission flow")
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_WIFI_PERMISSIONS) {
+            val continuation = wifiPermissionContinuation
+            val requestId = wifiPermissionRequestId
+            wifiPermissionContinuation = null
+            wifiPermissionRequestId = null
+            val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            if (granted) continuation?.invoke()
+            else if (requestId != null) result(requestId, false, "需要“附近的设备”权限才能自动连接设备热点。")
+            return
+        }
         if (requestCode != REQUEST_BLUETOOTH) return
         val continuation = permissionContinuation
         permissionContinuation = null
@@ -405,6 +436,9 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun recordsApiVersion(): Int = 1
+
+        @JavascriptInterface
+        fun wifiApiVersion(): Int = 1
 
         @JavascriptInterface
         fun invoke(action: String, payloadJson: String, requestId: String) {
@@ -475,6 +509,38 @@ class MainActivity : Activity() {
             "uploadFirmware" -> uploadFirmware(payload, requestId, online = false)
             "uploadDownloadedFirmware" -> uploadFirmware(payload, requestId, online = true)
             "cancelUpload" -> cancelUpload(requestId)
+            "connectHotspot" -> {
+                val ssid = payload.opt("ssid") as? String
+                val password = payload.opt("password") as? String
+                val ipv4 = payload.opt("ipv4") as? String ?: ""
+                when {
+                    firmwareUploadActive -> result(requestId, false, "固件升级中，暂不能切换 Wi-Fi。")
+                    ssid.isNullOrBlank() || password.isNullOrBlank() -> result(requestId, false, "设备热点凭据无效。")
+                    else -> ensureWifiPermission(requestId) {
+                        appendAppLog("[热点] 收到自动连接设备热点请求。")
+                        hotspotWifi.connect(ssid, password, ipv4) { error ->
+                            if (error == null) result(requestId, true, JSONObject().put("ssid", ssid))
+                            else result(requestId, false, error)
+                        }
+                    }
+                }
+            }
+            "disconnectHotspot" -> {
+                hotspotWifi.disconnect()
+                result(requestId, true, JSONObject())
+            }
+            "hotspotWifiState" -> result(requestId, true,
+                hotspotWifi.state(payload.opt("ipv4") as? String ?: ""))
+            "openWifiSettings" -> {
+                try {
+                    startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+                    result(requestId, true, JSONObject())
+                } catch (_: ActivityNotFoundException) {
+                    result(requestId, false, "无法打开系统 Wi-Fi 设置。")
+                } catch (_: Exception) {
+                    result(requestId, false, "无法打开系统 Wi-Fi 设置。")
+                }
+            }
             "updatePageReady", "getUpdateState", "checkUpdates", "downloadUpdate", "deferHtmlUpdate",
             "applyHtmlUpdate", "installDownloadedApk" -> handleUpdates(action, payload, requestId)
             "loadAppLogs" -> {
@@ -1671,6 +1737,7 @@ class MainActivity : Activity() {
         private const val REQUEST_BLUETOOTH = 7401
         private const val REQUEST_FILE_PICKER = 7402
         private const val REQUEST_DOCUMENT_EXPORT = 7403
+        private const val REQUEST_WIFI_PERMISSIONS = 7404
         // 热点凭据之类的短文本；超长内容直接拒绝，避免把大文本塞进系统剪贴板。
         private const val CLIPBOARD_MAX_CHARS = 4096
         private const val THERMAL_UNAVAILABLE = "请连接支持温控工具的设备；旧固件需要先升级。"

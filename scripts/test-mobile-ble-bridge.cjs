@@ -52,8 +52,8 @@ function boot(t, platform, updateApi = false, options = {}) {
   const ports = Object.fromEntries(['fan_a', 'fan_b', 'pump', 'ntc'].map(portTarget => [portTarget, {
     ...element('button'), dataset: { portTarget }
   }]));
-  const links = Object.fromEntries(['curves', 'logs', 'updates'].map(openDetail => [openDetail, {
-    ...element('button'), dataset: { openDetail }, closest: () => ({ id: openDetail === 'logs' ? 'view-settings' : 'view-control' })
+  const links = Object.fromEntries(['curves', 'logs', 'updates', 'ota'].map(openDetail => [openDetail, {
+    ...element('button'), dataset: { openDetail }, closest: () => ({ id: openDetail === 'curves' ? 'view-control' : 'view-settings' })
   }]));
   const document = {
     getElementById(id) {
@@ -90,6 +90,7 @@ function boot(t, platform, updateApi = false, options = {}) {
   if (platform === 'android') {
     window.AndroidBridge = {
       updateApiVersion: () => updateApi ? 1 : 0,
+      wifiApiVersion: () => 1,
       invoke(action, payload, id) { requests.push({ action, payload: JSON.parse(payload), id }); }
     };
   } else {
@@ -1240,6 +1241,102 @@ test('检测转速：水泵临时写 100% 曲线读取最高转速后恢复原�
   page.reply(setup.id, true, {});
   await page.advance(0);
   assert.equal(grid.children[8].children[0].value, '1350');
+});
+
+test('设备热点搬到固件升级页：「固件」组件替代本地固件和单独上传按钮', () => {
+  assert.doesNotMatch(html, /firmware-upload/);
+  assert.doesNotMatch(html, /本地固件/);
+  assert.match(html, /id="detail-ota"[\s\S]*id="wifi-panel"[\s\S]*id="hotspot-wifi"[\s\S]*id="online-firmware"[\s\S]*id="local-firmware-title">固件</);
+  const settingsIndex = html.indexOf('id="view-settings"');
+  const detailIndex = html.indexOf('id="detail-ota"');
+  const wifiIndex = html.indexOf('id="wifi-panel"');
+  assert.ok(settingsIndex >= 0 && settingsIndex < detailIndex && detailIndex < wifiIndex);
+  assert.match(html, /id="ota-button"[^>]*>上传固件</);
+});
+
+test('设备热点 Wi-Fi：显示设备 SSID，一键连接后能反映断开事件', async t => {
+  const page = boot(t, 'android');
+  await openConnection(page, wifiOn);
+  page.openDetail('ota');
+  await page.advance(0);
+  // 进入固件升级页会查询当前 Wi-Fi 状态，并刷新一次更新快照。
+  page.reply(page.next('hotspotWifiState', { ipv4: '192.168.4.1' }), true, { connected: false });
+  await page.advance(0);
+  const connect = page.get('hotspot-wifi-connect');
+  assert.equal(page.get('hotspot-wifi').hidden, false);
+  assert.equal(page.get('hotspot-wifi-ssid').textContent, 'Thermo-Test');
+  assert.equal(page.get('hotspot-wifi-state').textContent, '未连接');
+  assert.equal(connect.hidden, false);
+  assert.equal(connect.disabled, false);
+  connect.click();
+  await page.advance(0);
+  page.reply(page.next('connectHotspot', {
+    ssid: 'Thermo-Test', password: '01234567', ipv4: '192.168.4.1'
+  }), true, { ssid: 'Thermo-Test' });
+  await page.advance(0);
+  assert.equal(page.get('hotspot-wifi-state').textContent, '已连接');
+  assert.equal(page.get('toast').textContent, '已连接设备热点');
+  assert.match(page.get('ota-hint').textContent, /已连接设备热点/);
+  // 设备热点丢失后回到未连接并给出可重试提示。
+  page.emit('hotspotWifi', { state: 'lost', message: '设备热点连接已断开，可在「设备热点」中重新连接。' });
+  assert.equal(page.get('hotspot-wifi-state').textContent, '未连接');
+  assert.match(page.get('hotspot-wifi-message').textContent, /已断开/);
+  assert.equal(page.get('hotspot-wifi-actions').hidden, false);
+});
+
+test('在线固件下载后出现在「固件」组件里，点上传走已下载固件动作', async t => {
+  const page = boot(t, 'android', true);
+  const snapshot = downloaded => ({
+    configured: true, apkVersion: '1.1.13', apkCode: 14, htmlVersion: '1.1.13', htmlRevision: 16,
+    apk: null, html: null,
+    firmware: { version: '1.1.9', revision: 0, size: 1038944, compatible: true, downloaded }
+  });
+  page.reply(page.next('updatePageReady', { pageId: 'test-page' }), true, snapshot(false));
+  await page.advance(0);
+  await openConnection(page, wifiOn);
+  page.emit('status', {
+    schemaVersion: 1, firmwareVersion: '1.1.9', wifi: wifiOn, ota: { state: 'idle' }, faults: []
+  });
+  await page.advance(0);
+  // 固件版本首次到达会触发一次在线检查。
+  page.reply(page.next('checkUpdates', { pageId: 'test-page', firmwareVersion: '1.1.9' }), true, snapshot(false));
+  await page.advance(0);
+  page.openDetail('ota');
+  await page.advance(0);
+  page.reply(page.next('hotspotWifiState', { ipv4: '192.168.4.1' }), true, { connected: false });
+  await page.advance(0);
+  // 进入固件升级页还会刷新一次更新状态。
+  while (page.requests.length && page.requests[0].action === 'getUpdateState') {
+    page.reply(page.take('getUpdateState').id, true, snapshot(false));
+    await page.advance(0);
+  }
+  page.get('firmware-download').click();
+  await page.advance(0);
+  page.reply(page.next('downloadUpdate', {
+    pageId: 'test-page', kind: 'firmware', revision: 0, version: '1.1.9', firmwareVersion: '1.1.9'
+  }), true, snapshot(true));
+  await page.advance(0);
+  // 下载完成后自动填入「固件」组件，并显示已下载提示。
+  assert.match(page.get('firmware-name').textContent, /1\.1\.9/);
+  assert.match(page.get('firmware-size').textContent, /KiB/);
+  assert.equal(page.get('ota-button').disabled, false);
+  assert.match(page.get('firmware-update-message').textContent, /下方「固件」/);
+  // 点「上传固件」使用已下载固件动作。
+  page.get('ota-button').click();
+  await page.advance(0);
+  page.reply(page.next('authorizeOTA'), true, {});
+  await page.advance(0);
+  page.emit('status', {
+    schemaVersion: 1, firmwareVersion: '1.1.9', wifi: wifiOn, ota: { state: 'authorized', uploadToken: 'tok' }, faults: []
+  });
+  page.reply(page.next('readStatus', {}), true, {});
+  await page.advance(0);
+  page.reply(page.next('uploadDownloadedFirmware', {
+    pageId: 'test-page', ipv4: '192.168.4.1', token: 'tok', version: '1.1.9', revision: 0
+  }), true, { message: '设备已接收在线固件并将重启。' });
+  await page.advance(0);
+  // 上传完成后清空选择，避免误以为还能重复上传同一个镜像。
+  assert.equal(page.get('firmware-name').textContent, '选择固件文件');
 });
 
 test('运行统计与曲线页结构：记录在前、实时卡/旧面板已删除、曲线页有标签与导入弹窗', () => {

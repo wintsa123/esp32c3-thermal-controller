@@ -2,6 +2,51 @@
 
 本文件记录每轮交办的改动范围、结论与验证结果，供下一位 agent 接续。最新记录写在最上面。
 
+## 2026-12-13 设备热点移入固件升级页 + 一键连接 Wi-Fi + 固件组件（APK 1.1.14 / HTML 修订 17）
+
+### 范围
+
+- 本轮需要 Android 原生改动（自动连接设备热点必须调用系统 Wi-Fi API），因此**发布新 APK 1.1.14（versionCode 15）**，同时发布 HTML 修订 17（`minApk 15`）。固件保持 1.1.9 / revision 0 不变。
+- 修改：`mobile/web/*`、`mobile/android`（MainActivity、Manifest、build.gradle.kts、新增 HotspotWifi.kt）、测试、文档。
+- iOS 不涉及自动连接实现：iOS 仍显示手动连接信息，隐藏一键连接按钮。
+
+### 本轮改动
+
+1. **设备热点开关移入固件升级页**
+   - 设置首页删除设备热点卡片；「设置 → 固件升级」页顶部新增完整的「设备热点」面板（开关、状态、说明、热点 Wi-Fi、手动连接信息）。
+   - 设置页介绍文案不再提设备热点；空闲自动关闭说明改为“可在此页重新开启”。
+2. **设备热点 Wi-Fi 一键连接**
+   - 热点面板新增「设备热点 Wi-Fi」行：显示设备 SSID、连接状态和「连接热点」按钮；点一下即自动加入设备热点，不需要用户搜索或输入密码。
+   - Android 10+：`WifiNetworkSpecifier` + `ConnectivityManager.requestNetwork`（系统弹窗确认，连接保持到离开固件升级页、热点丢失或 App 退出）；Android 8/9：旧 `WifiManager.addNetwork/enableNetwork` 路径。App 不绑定进程默认网络，热点 Wi-Fi 网络只用于 Wi-Fi OTA 的 `Network.openConnection`。
+   - 新增 `wifiApiVersion() === 1` 能力位与桥接动作 `connectHotspot` / `disconnectHotspot` / `hotspotWifiState` / `openWifiSettings`；Android 13+ 前置请求 `NEARBY_WIFI_DEVICES`，Manifest 增加 Wi-Fi 状态/连接权限。自动连接失败时保留「打开系统 Wi-Fi 设置」按钮和手动名称/密码。
+   - 离开固件升级页、关闭热点或蓝牙断开时释放 App 申请的热点网络，避免手机停留在无外网的设备 Wi-Fi；`hotspotWifi` 事件在网络丢失时把界面恢复为“未连接”。
+3. **「本地固件」改为「固件」**
+   - 固件页标题改为「固件」，不再出现“本地固件”文案。
+4. **下载的在线固件进入「固件」文件组件**
+   - 在线固件下载完成后自动填入「固件」文件组件（显示“固件 x.y.z（在线已下载）”与大小），用户直接点「上传固件」即可继续；上传使用原生的已下载固件动作。
+   - 删除在线区单独的「上传已下载固件」按钮；上传完成后清空组件，重新选择本地 `.bin` 会覆盖为本地来源。下载失败/版本失效时自动清除在线来源，避免误传旧镜像。
+5. **其它**
+   - 固件页「上传固件」按钮统一为一个入口；在线固件区说明改为“下载完成后会出现在下方「固件」中”。
+
+### 版本与发布
+
+- APK：1.1.14 / versionCode 15（内置页面修订 17，`webRevision` 默认值 14 → 17）；`update/app-1.1.14.apk`，大小 1,377,795 字节，sha256 `d40be2c34c7e8b2f5ddaaaee177dfd7a018ef8ab0ecfd8972b2ef7c79556632c`；Debug 签名证书与已装 1.1.13 相同（CN=Android Debug，sha256 `d7bcb7c3…80fce9`），可直接覆盖安装。
+- HTML：1.1.14 / 修订 17 / minApk 15，`update/web-r17.zip`，255,038 字节，sha256 `6775fe8e63014dd2423312b1c38b7fbf0ff980748572625afc681704ccd683fd`；已回读校验回读压缩包与源码一致。
+- `update/release.json` sequence 6，`update/manifest.json` 已重签并用发布公钥校验签名；APK/HTML/固件哈希与大小全部一致。**尚未 git push**。
+
+### 验证
+
+- `node --test scripts/test-mobile-ble-bridge.cjs scripts/test-thermal-tools.cjs scripts/test-mobile-updates.cjs`：**71 项全部通过**。新增：热点面板位置/文案结构、设备热点 SSID 与一键连接、连接成功/断开事件恢复、在线固件下载后自动填入「固件」组件、上传走 `uploadDownloadedFirmware`、上传后清空组件。
+- `node --check mobile/web/app.js` 通过；Gradle `:app:assembleDebug` 构建成功，APK 版本/签名正确，APK 内 `assets/app.js`、`assets/index.html`、`assets/curve-editor.js` 与 `mobile/web` 源码哈希一致。
+- Edge headless 预览：设备热点面板、SSID/连接状态/连接按钮、已下载在线固件进入「固件」组件、「上传固件」按钮可用；`firmware info` 截图见 `shots/firmware-ota-hotspot.png`、`firmware-ota-hotspot-connected.png`、`firmware-ota-firmware-picker.png`（临时目录，不入库）。
+
+### 真机待验证
+
+- Android 10+ 系统 Wi-Fi 连接弹窗与实际加入热点；Wi-Fi OTA 上传能否在 `requestNetwork` 得到的 app 专属网络上找到同网段网络（`ConnectivityManager.allNetworks`）。
+- Android 8/9 旧 `addNetwork` 路径；Android 13+ `NEARBY_WIFI_DEVICES` 授权。
+- 离开固件升级页后热点网络释放、热点自动关闭后的状态恢复。
+- 在线固件下载 → 文件组件 → 上传整条链路，以及上传中取消/失败后的组件状态。
+
 ## 2026-12-12 手机端 Web 第二轮修复（HTML 修订 16）
 
 ### 范围与发布约束
