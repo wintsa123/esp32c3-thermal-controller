@@ -29,7 +29,7 @@
 - 固件：1.1.10 / revision 0，`update/firmware-1.1.10.bin`，1,054,528 字节，sha256 `47614ca505f9fef8c2491d30304f1914e97179f035cc1b8ce33a2f89f5fc1ce0`。
 - APK：1.1.15 / versionCode 16（内置页面修订 18），`update/app-1.1.15.apk`，1,386,267 字节，sha256 `4cdbbe0dc8fc0cb3e14890182974ffcfaeca947f173d17b4ce55f48fe106b332`；Debug 证书与 1.1.14 相同，可覆盖安装。
 - HTML：1.1.15 / 修订 18 / minApk 16，`update/web-r18.zip`，258,283 字节，sha256 `17c3191f62856bdf25a0c9f7643d32a44dcd9479cc9988915f255a504ca354a3`。
-- `update/release.json` sequence 7，`update/manifest.json` 已重签并用发布公钥校验：APK/HTML/固件哈希与大小一致，签名有效。**尚未 git push**。
+- `update/release.json` sequence 7，`update/manifest.json` 已重签并用发布公钥校验：APK/HTML/固件哈希与大小一致，签名有效。**已推送到 GitHub**：`main` 提交 `a3450b7`；推送后回读 raw：manifest 为 sequence 7 且签名有效，`app-1.1.15.apk`（1,386,267 字节）、`web-r18.zip`（258,283 字节）与 `firmware-1.1.10.bin`（1,054,528 字节）的 sha256 均与本地一致。
 
 ### 验证
 
