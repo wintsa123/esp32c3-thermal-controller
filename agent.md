@@ -2,6 +2,31 @@
 
 本文件记录每轮交办的改动范围、结论与验证结果，供下一位 agent 接续。最新记录写在最上面。
 
+## 2026-12-15 Rev M 双路风扇硬件适配（revm-hardware）
+
+### 范围
+
+- 基于用户仓库提交 `c8d041b592f79fb82744179f93606664e1a789a4` 应用 Rev M 适配补丁。
+- Rev M 使用独立 GPIO 映射，与旧板固件不兼容。代码放在 `revm-hardware` 分支，现有 `main` 发布清单和 `update/` 文件保持不变。
+
+### 改动
+
+- 固件与 `thermal-core` 支持 A、B 两路独立供电 PWM；更新转速计数基线和异常高转速过滤。
+- 同步适配 Web 控制界面、Android 包名与硬件预览，以及对应测试。
+
+### 验证
+
+- Web 与移动端桥接测试 72 项通过。
+- `thermal-core` 主机测试通过；ESP32-C3 `radio` release 构建通过。
+- JS 语法检查通过；Android APK `:app:assembleDebug` 构建通过，包名 `com.thermocontrol.mobile.revm`、版本 `1.1.15-revm`，APK 内 `app.js` 与 `index.html` 和源码哈希一致。
+- 未进行实板下载、蓝牙、风扇负载或温升验收。
+
+### 成本核对
+
+- Rev L BOM 为 36 种、93 件；Rev M 为 38 种、105 件。
+- 按当前小批量料价，除 J1 输入端子替换外，其余 BOM 变更净增约 US$0.79。旧 WAGO C3819425 当前无可用单价，Rev M 总差额需以同口径采购报价复核。
+- 单板 BOM 消耗估值不包含 PCB、贴片和运费，不作为 JLC 正式报价。
+
 ## 2026-12-13 设备重启/定时重启 + 固件下载恢复（固件 1.1.10 / APK 1.1.15 / HTML 修订 18）
 
 ### 范围

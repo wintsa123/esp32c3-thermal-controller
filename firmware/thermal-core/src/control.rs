@@ -75,7 +75,7 @@ impl Faults {
 pub struct OutputCommand {
     /// 经最小启动占空比修正后的占空比（%）：4 线 = 接口释放比例，2/3 线 = EN 斩波占空比。
     pub duty_percent: f32,
-    /// `false` 表示组内输出都没有独立的第 4 脚 PWM 通道（全部走共用 EN 斩波）。
+    /// `false` 表示组内输出都没有独立的第 4 脚 PWM 通道（全部走各自 EN 斩波）。
     pub pwm_active: bool,
     /// 电源/供电是否请求上电（2/3 线即斩波占空比 > 0）。
     pub power: bool,
@@ -152,6 +152,12 @@ pub fn rpm_from_count(count: u32, window_ms: u32, ppr: u8) -> Option<u32> {
     })
 }
 
+/// 日常读数和自检共用此筛选。超出 App 满速记录范围的风扇窗口作无效处理。
+pub fn measured_rpm(id: OutputId, count: u32, window_ms: u32, ppr: u8) -> Option<u32> {
+    rpm_from_count(count, window_ms, ppr)
+        .filter(|&rpm| rpm > 0 && (id == OutputId::Pump || rpm <= 99_999))
+}
+
 /// 应用最小启动占空比：0 保持 0，非 0 且小于门限时抬升到门限。
 ///
 /// 结果钳位到 0..=100；非有限输入按 0 处理。
@@ -172,7 +178,7 @@ pub fn apply_min_start(duty_percent: f32, min_start_percent: u8) -> f32 {
     if duty < threshold { threshold } else { duty }
 }
 
-/// 组内输出是否全部为 2 线/3 线（没有独立控制脚，只能靠共用 EN 斩波调速）。
+/// 组内输出是否全部为 2 线/3 线（没有独立控制脚，只能靠各自 EN 斩波调速）。
 fn group_is_chopped(config: &DeviceConfig, group: &GroupConfig) -> bool {
     !group.outputs.is_empty()
         && group.outputs.iter().all(|id| {

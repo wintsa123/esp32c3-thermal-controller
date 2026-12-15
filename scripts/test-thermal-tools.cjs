@@ -311,9 +311,9 @@ test('曲线编辑器在记录满速转速时显示右侧 RPM 轴和节点预计
   }
 });
 
-test('fan eligibility distinguishes FG from independent PWM and shared power modes', () => {
+test('fan eligibility distinguishes FG from independent PWM and Rev M independent power modes', () => {
   for (const [mode, selfTest, fullSpeed] of [
-    ['three_wire', true, false], ['four_wire', true, true], ['two_wire', false, false], ['independent_pwm', false, true]
+    ['three_wire', true, true], ['four_wire', true, true], ['two_wire', false, true], ['independent_pwm', false, true]
   ]) {
     assert.equal(canUseFan(mode, 'self_test'), selfTest);
     assert.equal(canUseFan(mode, 'full_speed'), fullSpeed);
@@ -610,11 +610,11 @@ test('export panel still copies thermal JSON via the Android actions', async () 
   assert.equal(toasts.length, count, 'picker cancellation is not a successful save');
 });
 
-test('temporary UI shows shared power, target countdown, restoration, and null self-test result', async () => {
+test('temporary UI shows independent power, target countdown, restoration, and null self-test result', async () => {
   const { $, ui, state, requests } = mount();
   await tick();
-  assert.match($('thermal-fan-note-fan_a').textContent, /同时上电/);
-  assert.equal($('thermal-full-fan_a').disabled, true);
+  assert.match($('thermal-fan-note-fan_a').textContent, /独立满速/);
+  assert.equal($('thermal-full-fan_a').disabled, false);
   assert.equal($('thermal-full-fan_b').disabled, false);
   $('thermal-test-fan_a').fire();
   await tick();
@@ -678,7 +678,7 @@ function bootApp(thermalApiVersion) {
 
 function realisticConfig(threeWire) {
   const config = savedConfig();
-  // 三线时整组用斩波默认频率 250 Hz（风扇 A/B 共用 FAN_EN，必须同组同频）。
+  // 三线时整组用斩波默认频率 250 Hz（同组配置使用同频）。
   config.outputs = outputs.map((id, index) => ({ id, mode: threeWire && !index ? 'three_wire' : 'four_wire',
     frequencyHz: threeWire ? 250 : 25000, ppr: 2, minStartPercent: index === 2 ? 30 : 25 }));
   return config;
@@ -695,8 +695,8 @@ test('existing three-wire mode remains selectable and survives a normal settings
   port.fire();
   const [card] = $('outputs-editor').children;
   const [grid, note] = card.children;
-  // 顺序：负载接线、第三条线功能、特殊接线方式、负载控制方式、并联接口、PWM 频率、最小启动占空比、测速 PPR、满速转速。
-  const [lineField, thirdField, , , , frequency, start, ppr] = grid.children;
+  // 顺序：负载接线、第三条线功能、特殊接线方式、PWM 频率、最小启动占空比、测速 PPR、满速转速。
+  const [lineField, thirdField, , frequency, start, ppr] = grid.children;
   const lineSelect = lineField.children[0];
   const thirdSelect = thirdField.children[0];
   assert.equal(lineSelect.value, 'three');
@@ -704,7 +704,7 @@ test('existing three-wire mode remains selectable and survives a normal settings
   assert.equal(thirdSelect.value, 'tach');
   // 新语义：两线/三线由固件对 EN 供电线斩波调速（旧文案「不调制电源」已废弃）。
   assert.match(note.textContent, /EN 供电斩波/);
-  assert.match(note.textContent, /必须归入同一个组/);
+  assert.match(note.textContent, /可独立调速/);
   assert.equal(note.hidden, false);
   // 三种接线模式下频率与最小启动占空比都必须可见（旧行为是选到三线时隐藏）。
   assert.ok(!frequency.hidden);
@@ -758,7 +758,7 @@ test('三线 PWM 映射到 independent_pwm，且频率回到第 4 脚默认值',
   assert.equal(thirdField.hidden, false);
   thirdSelect.value = 'pwm';
   thirdSelect.fire('change');
-  assert.equal(fanGrid.children[5].children[0].value, 25000);
+  assert.equal(fanGrid.children[3].children[0].value, 25000);
   $('save-config-button-bottom').fire();
   await tick();
   assert.equal(requests.at(-1).action, 'saveConfig');

@@ -399,7 +399,7 @@ function outputField(page, index) {
   assert.equal(editor.children.length, 1);
   const [card] = editor.children;
   const [grid] = card.children;
-  // 顺序：负载接线、第三条线功能、特殊接线方式、负载控制方式、并联接口、PWM 频率、最小启动占空比、测速 PPR、满速转速。
+  // 顺序：负载接线、第三条线功能、特殊接线方式、PWM 频率、最小启动占空比、测速 PPR、满速转速。
   const [field] = grid.children[index].children;
   return field;
 }
@@ -420,7 +420,7 @@ test('曲线只显示设备确认的接口，保存单个接口不提交其他�
   page.tabs.back();
   page.openPort('fan_b');
   assert.equal(page.get('outputs-title').textContent, '风扇 B 设置');
-  const draft = outputField(page, 6);
+  const draft = outputField(page, 4);
   draft.valueAsNumber = 60;
   draft.dispatch('input');
   page.tabs.back();
@@ -461,7 +461,7 @@ test('单口 PWM 频率改变时单独分组，并保留原组其他接口及其
   await openConnection(page, wifiOff);
   page.tabs.show('control');
   page.openPort('fan_b');
-  const field = outputField(page, 5);
+  const field = outputField(page, 3);
   field.valueAsNumber = 18000;
   field.dispatch('input');
   const saving = page.get('save-config-button-bottom').click();
@@ -723,7 +723,7 @@ test('风扇设置长说明收进标题「?」气泡，气泡位置夹在视口�
   page.openPort('fan_a');
   const card = page.get('outputs-editor').children[0];
   const [grid] = card.children;
-  const frequency = grid.children[5];
+  const frequency = grid.children[3];
   // 输入框仍是第一个子节点，标题行与气泡排在后面。
   assert.equal(frequency.children[0].tag, 'input');
   const head = frequency.children[1];
@@ -957,26 +957,60 @@ test('手动断开后本次页面会话不再自动连接', async t => {
   assert.equal(page.label(), '未连接');
 });
 
-test('只把一只风扇改成两线/三线时本地拦截并提示先统一频率与接线', async t => {
+test('Rev M 两线 A 可与四线 B 分组并分别配置频率', async t => {
   const page = boot(t, 'android');
   await openConnection(page, wifiOff);
   page.tabs.show('control');
   page.openPort('fan_a');
   const [grid] = page.get('outputs-editor').children[0].children;
   const line = grid.children[0].children[0];
-  line.value = 'three';
+  line.value = 'two';
   line.dispatch('change');
-  // 频率联动把风扇 A 改为 250 Hz；风扇 B 仍是 25000，保存会因频率不同被自动拆组，
-  // 而共用 FAN_EN 要求两只风扇同组——本地先拦下，不能等设备返回 fan_en_group。
   page.get('save-config-button-bottom').click();
-  await page.advance(0);
-  assert.equal(page.requests.some(item => item.action === 'saveConfig'), false);
-  assert.equal(page.notice.hidden, false);
-  assert.match(page.notice.textContent, /共用同一路风扇电源/);
-  assert.match(page.notice.textContent, /改成一致后一起保存/);
+  const {config} = page.take('saveConfig').payload;
+  assert.equal(config.outputs[0].mode,'two_wire');
+  assert.equal(config.outputs[0].frequencyHz,250);
+  assert.equal(config.outputs[1].frequencyHz,25000);
+  assert.notEqual(config.groups.find(g=>g.outputs.includes('fan_a')).id,config.groups.find(g=>g.outputs.includes('fan_b')).id);
 });
 
-test('特殊接线：只接 PWM / PWM+测速 / 两口并用，保存时两个口同组同频', async t => {
+test('Rev M 双两线分组，拒绝高频供电且不改另一口', async t => {
+  const page = boot(t, 'android');
+  const initial = defaultConfig();
+  initial.outputs[0].mode = 'two_wire';
+  initial.outputs[0].frequencyHz = 250;
+  const group = initial.groups[0];
+  group.outputs = ['fan_a'];
+  group.tachOutput = null;
+  initial.groups.push({...group, id:'fan_b_only', outputs:['fan_b'], curve:[[25,0],[35,80],[60,100]]});
+  await openConnection(page, wifiOff, device, initial);
+  page.tabs.show('control');
+  page.openPort('fan_b');
+  const line = outputField(page, 0);
+  line.value = 'two';
+  line.dispatch('change');
+  const hz = outputField(page, 3);
+  assert.equal(Number(hz.max), 1000);
+  hz.valueAsNumber = 25000;
+  hz.dispatch('input');
+  await page.get('save-config-button-bottom').click();
+  assert.ok(!page.requests.some(r => r.action === 'saveConfig'));
+  hz.valueAsNumber = 400;
+  hz.dispatch('input');
+  const saving = page.get('save-config-button-bottom').click();
+  const write = page.take('saveConfig');
+  const {config} = write.payload;
+  assert.deepEqual(config.outputs[0], initial.outputs[0]);
+  assert.deepEqual(config.outputs[1], {...initial.outputs[1],mode:'two_wire',frequencyHz:400});
+  assert.deepEqual(config.groups, initial.groups);
+  page.reply(write.id, true, {});
+  await page.advance(0);
+  page.reply(page.take('saveOutputSetup').id, true, {});
+  page.reply(page.next('readConfig'), true, config);
+  await saving;
+});
+
+test('Rev M 特殊接线保留独立 PWM 且禁止并联', async t => {
   const page = boot(t, 'android');
   await openConnection(page, wifiOff);
   page.tabs.show('control');
@@ -986,17 +1020,13 @@ test('特殊接线：只接 PWM / PWM+测速 / 两口并用，保存时两个口
   const line = fields[0].children[0];
   const specialField = fields[2];
   const special = specialField.children[0];
-  const controlField = fields[3];
-  const partnerField = fields[4];
   assert.equal(specialField.hidden, true);
-  assert.equal(controlField.hidden, true);
 
   line.value = 'special';
   line.dispatch('change');
   assert.equal(line.value, 'special');
   assert.equal(specialField.hidden, false);
   assert.equal(special.value, 'pwm');
-  assert.equal(controlField.hidden, true);
   const firstSave = page.get('save-config-button-bottom').click();
   let write = page.take('saveConfig');
   assert.equal(write.payload.config.outputs[0].mode, 'independent_pwm');
@@ -1008,105 +1038,7 @@ test('特殊接线：只接 PWM / PWM+测速 / 两口并用，保存时两个口
   page.reply(page.next('readConfig'), true, write.payload.config);
   await firstSave;
 
-  // 改成两口并用：控制/测速口是当前风扇 A，供电口选水泵。
-  special.value = 'parallel';
-  special.dispatch('change');
-  assert.equal(controlField.hidden, false);
-  assert.equal(partnerField.hidden, false);
-  const control = controlField.children[0];
-  const partner = partnerField.children[0];
-  control.value = 'pwm_tach';
-  control.dispatch('change');
-  assert.deepEqual(partner.children.map(option => option.value), ['fan_b', 'pump']);
-  partner.value = 'pump';
-  partner.dispatch('change');
-
-  const secondSave = page.get('save-config-button-bottom').click();
-  write = page.take('saveConfig');
-  const config = write.payload.config;
-  assert.equal(config.outputs[0].mode, 'four_wire');
-  assert.equal(config.outputs[2].mode, 'independent_pwm');
-  assert.equal(config.outputs[0].frequencyHz, config.outputs[2].frequencyHz);
-  const pairGroup = config.groups.find(group => group.outputs.includes('fan_a'));
-  assert.deepEqual(pairGroup.outputs, ['fan_a', 'pump']);
-  assert.equal(pairGroup.tachOutput, 'fan_a');
-  page.reply(write.id, true, {});
-  await page.advance(0);
-  setup = page.take('saveOutputSetup');
-  const fanRecord = JSON.parse(setup.payload.outputs.fan_a);
-  const pumpRecord = JSON.parse(setup.payload.outputs.pump);
-  assert.equal(fanRecord[5].kind, 'parallel');
-  assert.deepEqual(fanRecord[5].pair, ['fan_a', 'pump']);
-  assert.deepEqual(pumpRecord[5].pair, ['fan_a', 'pump']);
-  page.reply(setup.id, true, {});
-  page.reply(page.next('readConfig'), true, config);
-  await secondSave;
-  assert.match(page.get('toast').textContent, /并联接口已并入同一组/);
-});
-
-test('两口并用（无 PWM）只允许风扇 A+B；水泵不提供无 PWM 选项', async t => {
-  const page = boot(t, 'android');
-  await openConnection(page, wifiOff);
-  page.tabs.show('control');
-  const grid = () => page.get('outputs-editor').children[0].children[0];
-  page.openPort('fan_a');
-  let fields = grid().children;
-  const line = fields[0].children[0];
-  line.value = 'special';
-  line.dispatch('change');
-  fields = grid().children;
-  const special = fields[2].children[0];
-  special.value = 'parallel';
-  special.dispatch('change');
-  fields = grid().children;
-  const control = fields[3].children[0];
-  const partner = fields[4].children[0];
-  control.value = 'none_pwm';
-  control.dispatch('change');
-  // 无 PWM 只能风扇 A + 风扇 B。
-  assert.deepEqual(partner.children.map(option => option.value), ['fan_b']);
-
-  // 水泵页面的负载控制方式里没有“无 PWM”这一项。
-  page.tabs.back();
-  page.openPort('pump');
-  fields = grid().children;
-  const pumpLine = fields[0].children[0];
-  pumpLine.value = 'special';
-  pumpLine.dispatch('change');
-  fields = grid().children;
-  const pumpControl = fields[3].children[0];
-  assert.deepEqual(pumpControl.children.map(option => option.value), ['pwm', 'pwm_tach']);
-});
-
-test('两口并用的供电口只读显示配对，不能在该页修改并联设置', async t => {
-  const page = boot(t, 'android');
-  const config = defaultConfig();
-  config.outputs = [
-    { id: 'fan_a', mode: 'four_wire', frequencyHz: 25000, minStartPercent: 25, ppr: 2 },
-    { id: 'fan_b', mode: 'four_wire', frequencyHz: 25000, minStartPercent: 25, ppr: 2 },
-    { id: 'pump', mode: 'independent_pwm', frequencyHz: 25000, minStartPercent: 30, ppr: 2 }
-  ];
-  config.groups = [
-    { id: 'fan_b_group', outputs: ['fan_b'], tachOutput: 'fan_b', curve: [[25, 0], [35, 25], [60, 100]] },
-    { id: 'fan_a_group', outputs: ['fan_a', 'pump'], tachOutput: 'fan_a', curve: [[25, 0], [35, 25], [60, 100]] }
-  ];
-  await openConnection(page, wifiOff, device, config, {
-    fan_a: '["four_wire",25000,25,2,1500,null]',
-    pump: '["independent_pwm",25000,30,2,1450,{"kind":"parallel","control":"pwm_tach","pair":["fan_a","pump"],"signal":"fan_a"}]'
-  });
-  page.tabs.show('control');
-  page.openPort('pump');
-  const grid = page.get('outputs-editor').children[0].children[0];
-  const fields = grid.children;
-  assert.equal(fields[0].children[0].value, 'special');
-  assert.equal(fields[0].children[0].disabled, true);
-  assert.equal(fields[2].children[0].disabled, true);
-  assert.equal(fields[3].children[0].disabled, true);
-  assert.equal(fields[4].children[0].disabled, true);
-  assert.match(page.get('outputs-editor').children[0].children[1].textContent, /由 风扇 A 的设置控制/);
-  // 供电口没有测速信号，检测按钮禁用；满速转速仍是本机记录值。
-  assert.equal(fields[8].children[1].children[1].disabled, true);
-  assert.equal(String(fields[8].children[0].value), '1450');
+  assert.equal(special.children.some(item => item.value === 'parallel'), false);
 });
 
 test('满速转速手填后随本机指纹保存，恢复后用于设备页占空比换算', async t => {
@@ -1116,7 +1048,7 @@ test('满速转速手填后随本机指纹保存，恢复后用于设备页占�
   page.tabs.show('control');
   page.openPort('fan_a');
   const grid = page.get('outputs-editor').children[0].children[0];
-  const rpmInput = grid.children[8].children[0];
+  const rpmInput = grid.children[6].children[0];
   assert.equal(rpmInput.value, '');
   rpmInput.value = '1500';
   rpmInput.dispatch('input');
@@ -1146,7 +1078,7 @@ test('满速转速手填后随本机指纹保存，恢复后用于设备页占�
   await page.advance(0);
   page.tabs.back();
   page.openPort('fan_a');
-  assert.equal(String(page.get('outputs-editor').children[0].children[0].children[8].children[0].value), '1500');
+  assert.equal(String(page.get('outputs-editor').children[0].children[0].children[6].children[0].value), '1500');
 });
 
 test('检测转速：风扇 A 走固件自检并把最高转速填入、记录到本机', async t => {
@@ -1155,7 +1087,7 @@ test('检测转速：风扇 A 走固件自检并把最高转速填入、记录�
   page.tabs.show('control');
   page.openPort('fan_a');
   const grid = page.get('outputs-editor').children[0].children[0];
-  const rpmWrapper = grid.children[8];
+  const rpmWrapper = grid.children[6];
   const rpmInput = rpmWrapper.children[0];
   const detect = rpmWrapper.children[1].children[1];
   assert.equal(detect.disabled, false);
@@ -1194,7 +1126,7 @@ test('检测转速：水泵临时写 100% 曲线读取最高转速后恢复原�
   page.tabs.show('control');
   page.openPort('pump');
   const grid = page.get('outputs-editor').children[0].children[0];
-  const rpmWrapper = grid.children[8];
+  const rpmWrapper = grid.children[6];
   const detect = rpmWrapper.children[1].children[1];
   detect.click();
   await page.advance(0);
@@ -1241,7 +1173,7 @@ test('检测转速：水泵临时写 100% 曲线读取最高转速后恢复原�
   assert.match(setup.payload.outputs.pump, /1[0-9]{3}/);
   page.reply(setup.id, true, {});
   await page.advance(0);
-  assert.equal(grid.children[8].children[0].value, '1350');
+  assert.equal(grid.children[6].children[0].value, '1350');
 });
 
 test('设备热点搬到固件升级页：「固件」组件替代本地固件和单独上传按钮', () => {

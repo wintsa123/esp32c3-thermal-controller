@@ -27,7 +27,7 @@ pub mod status;
 pub mod store;
 
 pub use boot::{BootAction, OtaImageState, SelfCheck};
-pub use channel::{fan_en_duty_percent, ChannelPlan, ChannelRoute};
+pub use channel::{ChannelPlan, ChannelRoute};
 pub use config::{ConfigError, DeviceConfig, GroupConfig, OutputConfig, OutputId, OutputMode};
 pub use control::{Faults, OutputCommand};
 pub use curve::Node;

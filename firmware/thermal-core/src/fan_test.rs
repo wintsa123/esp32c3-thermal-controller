@@ -26,36 +26,15 @@ impl FanMode {
         output != OutputId::Pump
             && match self {
                 Self::SelfTest => matches!(mode, OutputMode::ThreeWire | OutputMode::FourWire),
-                // 单口满速要求该口有**独立**调速通道：2/3 线只能共用一个 EN 斩波档位。
-                Self::FullSpeed => !mode.chopped(),
+                // Rev M 各风扇均有独立的电源通道。
+                Self::FullSpeed => true,
             }
     }
 }
 
-/// 若从断电临时打开共享 FAN_EN，不能让另一只无 PWM 的风扇也被迫满速。
-/// 自检允许共享上电（界面必须提示）；只测目标口，另一口保留自动命令。
-pub fn can_override(
-    config: &DeviceConfig,
-    mode: FanMode,
-    output: OutputId,
-    auto_fan_power: bool,
-) -> bool {
-    let Some(target) = config.output(output) else {
-        return false;
-    };
-    if !mode.supports(output, target.mode) {
-        return false;
-    }
-    let other = if output == OutputId::FanA {
-        OutputId::FanB
-    } else {
-        OutputId::FanA
-    };
-    mode != FanMode::FullSpeed
-        || auto_fan_power
-        || config
-            .output(other)
-            .is_some_and(|other| !other.mode.chopped())
+/// 仅覆盖指定风扇，另一路继续走自动温控。
+pub fn can_override(config: &DeviceConfig, mode: FanMode, output: OutputId) -> bool {
+    config.output(output).is_some_and(|target| mode.supports(output, target.mode))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]

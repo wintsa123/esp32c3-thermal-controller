@@ -34,7 +34,7 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:label="温控器"
+        android:label="温控器 Rev M"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="true">
         <provider

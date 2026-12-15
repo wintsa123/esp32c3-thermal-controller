@@ -1,11 +1,14 @@
-//! LEDC 通道挂载计划：2/3 线走 EN 斩波、4 线走第 4 脚控制脚、共用 FAN_EN 只能一个档位。
+//! LEDC 通道挂载计划：2/3 线走 EN 斩波、4 线走第 4 脚控制脚、每只风扇独立斩波。
 
-use thermal_core::channel::{fan_en_duty_percent, ChannelPlan, ChannelRoute};
+use thermal_core::channel::{ChannelPlan, ChannelRoute};
 use thermal_core::config::{DeviceConfig, OutputId, OutputMode};
 
 fn with_modes(fan_a: OutputMode, fan_b: OutputMode, pump: OutputMode) -> DeviceConfig {
     let mut config = DeviceConfig::defaults();
     for output in &mut config.outputs {
+        if fan_a.chopped() || fan_b.chopped() {
+            output.frequency_hz = 250;
+        }
         output.mode = match output.id {
             OutputId::FanA => fan_a,
             OutputId::FanB => fan_b,
@@ -40,7 +43,7 @@ fn independent_pwm_also_keeps_control_pins() {
 }
 
 #[test]
-fn first_chopped_fan_drives_fan_en() {
+fn fan_a_uses_its_own_switch() {
     // fan_a 两线、fan_b 四线：fan_a 占 GPIO6，fan_b 仍走 GPIO18。
     let config = with_modes(OutputMode::TwoWire, OutputMode::FourWire, OutputMode::FourWire);
     assert!(config.validate().is_ok());
@@ -60,8 +63,8 @@ fn first_chopped_fan_drives_fan_en() {
 }
 
 #[test]
-fn later_chopped_fan_does_not_take_fan_en_again() {
-    // fan_a 四线、fan_b 三线：按固定顺序，fan_b 是第一个 2/3 线风扇 → 占 GPIO6。
+fn fan_b_uses_its_own_switch() {
+    // fan_a 四线、fan_b 三线：按固定顺序，fan_b 单独使用 GPIO7。
     let config = with_modes(OutputMode::FourWire, OutputMode::ThreeWire, OutputMode::FourWire);
     assert!(config.validate().is_ok());
     let plan = ChannelPlan::for_config(&config);
@@ -75,7 +78,7 @@ fn later_chopped_fan_does_not_take_fan_en_again() {
     );
     assert!(plan.fan_en_chopped());
 
-    // 两只都是 3 线：只有 fan_a 占用 GPIO6，fan_b 保留在原控制脚并恒释放。
+    // 两只都是 3 线：fan_a 用 GPIO6，fan_b 用 GPIO7。
     let config = with_modes(OutputMode::ThreeWire, OutputMode::ThreeWire, OutputMode::FourWire);
     assert!(config.validate().is_ok());
     let plan = ChannelPlan::for_config(&config);
@@ -83,13 +86,13 @@ fn later_chopped_fan_does_not_take_fan_en_again() {
         plan.routes(),
         [
             ChannelRoute::FanEn,
-            ChannelRoute::ReleasedControlPin,
+            ChannelRoute::FanEn,
             ChannelRoute::ControlPin
         ]
     );
     assert!(plan.fan_en_chopped());
-    assert!(plan.chopped(1), "不占用 EN 也仍是 2/3 线斩波调速");
-    assert!(ChannelRoute::ReleasedControlPin.release_semantics());
+    assert!(plan.chopped(1), "B 口使用自己的 EN");
+    assert!(!ChannelRoute::FanEn.release_semantics());
 }
 
 #[test]
@@ -134,23 +137,27 @@ fn route_lookup_is_bounds_checked() {
 }
 
 #[test]
-fn shared_fan_en_takes_the_highest_requirement() {
-    // 两只 2/3 线：取最大值，0 = 断电。
-    assert_eq!(
-        fan_en_duty_percent([true, true], [25.0, 60.0], true),
-        60.0
-    );
-    assert_eq!(fan_en_duty_percent([true, true], [0.0, 0.0], false), 0.0);
-    // 一只 4 线且已上电：供电必须满档（斩波会把它的 12 V 一起切掉）。
-    assert_eq!(
-        fan_en_duty_percent([true, false], [30.0, 90.0], true),
-        100.0
-    );
-    // 4 线那路没上电时不抬高。
-    assert_eq!(fan_en_duty_percent([true, false], [30.0, 90.0], false), 30.0);
-    // 非有限值按断电处理；结果钳位到 0..=100。
-    assert_eq!(fan_en_duty_percent([true, true], [f32::NAN, 40.0], true), 40.0);
-    assert_eq!(fan_en_duty_percent([true, true], [f32::NAN, f32::NAN], true), 0.0);
-    assert_eq!(fan_en_duty_percent([true, true], [-5.0, 150.0], true), 100.0);
-    assert_eq!(fan_en_duty_percent([true, true], [-5.0, -1.0], true), 0.0);
+fn split_power_channels_follow_different_curves_and_stop_separately() {
+    use thermal_core::{Node, Faults, control::group_command};
+    let mut cfg = with_modes(OutputMode::TwoWire, OutputMode::TwoWire, OutputMode::FourWire);
+    let mut b = cfg.groups[0].clone();
+    cfg.groups[0].outputs = vec![OutputId::FanA];
+    cfg.groups[0].tach_output = None;
+    b.id = "fan_b_only".into();
+    b.outputs = vec![OutputId::FanB];
+    b.tach_output = None;
+    cfg.groups.push(b);
+    cfg.outputs[0].frequency_hz = 250;
+    cfg.outputs[1].frequency_hz = 400;
+    assert_eq!(ChannelPlan::for_config(&cfg).routes(),[ChannelRoute::FanEn,ChannelRoute::FanEn,ChannelRoute::ControlPin]);
+    for levels in [[30.,80.],[100.,0.],[0.,60.],[0.,0.]] {
+        for (i,duty) in levels.into_iter().enumerate() {
+            cfg.groups[i*2].curve = vec![Node::new(25.,0.),Node::new(40.,duty),Node::new(75.,100.)];
+        }
+        cfg.validate().unwrap();
+        let cmd=[OutputId::FanA,OutputId::FanB].map(|id| group_command(&cfg,cfg.group_of(id).unwrap(),Some(40.),Faults::default()));
+        assert_eq!(cmd.map(|v|v.duty_percent),levels);
+        assert_eq!(cmd.map(|v|v.power),levels.map(|v|v>0.));
+        println!("Rev M 2-wire: {levels:?} enabled={:?}",cmd.map(|v|v.power));
+    }
 }

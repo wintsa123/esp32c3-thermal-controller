@@ -1,6 +1,5 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 
 val updateUrl = providers.gradleProperty("updateManifestUrl").orElse("").get()
@@ -15,11 +14,11 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.thermocontrol.mobile"
+        applicationId = "com.thermocontrol.mobile.revm"
         minSdk = 26
         targetSdk = 35
         versionCode = 16
-        versionName = "1.1.15"
+        versionName = "1.1.15-revm"
         buildConfigField("String", "UPDATE_MANIFEST_URL", "\"$updateUrl\"")
         buildConfigField("String", "UPDATE_PUBLIC_KEY", "\"$updateKey\"")
         buildConfigField("int", "WEB_REVISION", webRevision.toString())
@@ -28,7 +27,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
     buildFeatures { buildConfig = true }
     sourceSets["main"].assets.srcDir("../../web")
 }

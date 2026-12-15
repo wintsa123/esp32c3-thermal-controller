@@ -107,7 +107,7 @@
           </section>
           <section class="panel" aria-labelledby="thermal-fans-title">
             <div class="panel-heading"><h2 id="thermal-fans-title">临时风扇控制</h2></div>
-            <p class="panel-copy">自检 10 秒，前 3 秒用于起转；满速最长 30 秒。设备计时，断连或故障时退出，不修改曲线，也不强制水泵满速。自检若开启共享 FAN_EN，另一风扇口也可能同时上电；单口满速若会影响另一只共电源风扇，设备会拒绝。</p>
+            <p class="panel-copy">自检 10 秒，前 3 秒用于起转；满速最长 30 秒。设备计时，断连或故障时退出，不修改曲线，也不强制水泵满速。Rev M 只让选中的风扇满速，另一口继续按曲线调速。</p>
             <div class="thermal-fan-grid thermal-gap">
               <article class="output-card thermal-fan">
                 <h3>风扇 A</h3><p class="panel-copy" id="thermal-fan-note-fan_a"></p>
@@ -141,10 +141,10 @@
           <section class="board-panel" aria-labelledby="pcb-title">
             <header class="board-heading">
               <div><p class="eyebrow">HARDWARE / 01</p><h2 id="pcb-title">温控主板</h2></div>
-              <span class="board-badge">Rev I 接口示意</span>
+              <span class="board-badge">Rev M 接口示意</span>
             </header>
             <div class="pcb-stage" id="pcb-stage" data-renderer="fallback">
-              <img class="pcb-fallback" src="pcb-fallback.svg" alt="" draggable="false">
+              <img class="pcb-fallback" src="pcb-fallback.svg" alt="Rev M 元件面，左侧为 12 V 输入" draggable="false">
               <canvas id="pcb-canvas" aria-hidden="true"></canvas>
               <button class="pcb-hotspot" data-port-target="ntc" data-pcb-port="ntc" type="button" aria-label="J4 温度探头设置"><span>J4</span></button>
               <button class="pcb-hotspot" data-port-target="fan_a" data-pcb-port="fan_a" type="button" aria-label="J3 风扇 A 设置"><span>J3</span></button>
@@ -194,7 +194,7 @@
         <header class="intro detail-heading">
           <p class="eyebrow">CONTROL / CURVES</p>
           <h1 id="curves-title">调速曲线</h1>
-          <p>同组接口共用曲线，PWM 频率需一致；两线/三线由固件对 EN 供电线斩波调速，同一路风扇电源上的输出只能同速。</p>
+          <p>Rev M 支持两线风扇独立调速。要让 A、B 转速不同，请分组设置曲线。同组接口需同频率。</p>
         </header>
         <!-- 曲线工具条：左侧本机方案标签（当前生效高亮、可删、末尾+新建），右侧导入。 -->
         <div class="curve-toolbar" id="curve-toolbar">
@@ -217,7 +217,7 @@
           <div class="panel-heading">
             <h2>输出分组</h2>
             <div class="panel-heading-tools">
-              <button class="hint-button" id="fan-en-info" type="button" aria-label="两线/三线共用供电与分组说明">?</button>
+              <button class="hint-button" id="fan-en-info" type="button" aria-label="两线/三线独立调速说明">?</button>
               <button class="button button-secondary button-small" id="add-group-button" type="button">添加分组</button>
             </div>
           </div>
@@ -374,7 +374,7 @@
         <header class="intro detail-heading">
           <p class="eyebrow">SETTINGS / FIRMWARE</p>
           <h1 id="ota-title">固件升级</h1>
-          <p>开启设备热点并自动连接，保持蓝牙连接上传固件。</p>
+          <p>仅限 Rev M 配套应用镜像。禁止使用旧版固件或串口全量镜像。</p>
         </header>
 
         <!-- 设备热点：开关、一键连接与凭据都放在固件升级页。 -->

@@ -1,36 +1,10 @@
-//! LEDC 三路 PWM：按开机时的 `mode` 分别驱动"第 4 脚控制脚"或"EN 斩波"。
-//!
-//! # 通道分配（开机决定，运行期不能改）
-//!
-//! | mode | 调速目标 | 挂到 | 占空比语义 |
-//! | --- | --- | --- | --- |
-//! | `four_wire` / `independent_pwm` | J*.4 控制脚 | GPIO4 / GPIO18 / GPIO19 | 接口**释放比例**（反相开漏） |
-//! | `two_wire` / `three_wire` | EN 脚 | 风扇 → GPIO6，泵 → GPIO5 | **导通占空比**（非反相） |
-//!
-//! 挂载计划由 [`ChannelPlan`]（`thermal_core::channel`）给出，`main` 在开机时按配置算好后
-//! 同时交给本模块（挂哪个脚）和 `Power`（哪路 EN 不再直接驱动）。改了 `mode` 必须重启，
-//! `app::Shared::apply_config` 会把 `ChannelPlan` 的变化也算进去。
-//!
-//! # 占空比语义
-//!
-//! - **反相开漏控制脚**：接口第 4 脚的 `dutyPercent` 是**释放时间比例**，而 MCU 侧 LEDC 输出的是
-//!   **GPIO 高电平比例**，两者相反：`ledc_high_percent = 100 - dutyPercent`。
-//!   `dutyPercent = 100` → LEDC 0% → GPIO 恒低 → 接口第 4 脚恒释放。
-//! - **EN 斩波**（非反相）：占空比就是**导通时间比例**，`ledc_high_percent = dutyPercent`。
-//!   0% = 恒低（断电），50% = 半速斩波，100% = 恒高（全速、无斩波）。
-//!
-//! # 共用 FAN_EN
-//!
-//! GPIO6 只有一根，所以至多一路通道挂在它上面（计划里取**第一个** 2/3 线风扇输出）。
-//! `FAN_EN` 的斩波占空比取两只风扇要求值的**最大值**，由 `app::tick` 用
-//! `thermal_core::channel::fan_en_duty_percent` 计算后写给该通道；同一组里不占用 EN 的
-//! 2/3 线风扇通道保留在原控制脚并**恒释放**（[`ChannelRoute::ReleasedControlPin`]），
-//! 不参与 GPIO6 的驱动。
-//!
+//! Rev M。泵和两路风扇各自使用一对 EN 与 PWM 引脚。
+//! 斩波直接控制电源。四线控制脚采用反相开漏，通道高电平时间与释放时间互补。
+
 //! # 频率与分辨率
 //!
 //! 频率来自配置。4 线是控制脚 PWM 载波频率（散热风扇按 Intel 规范 25 kHz）；
-//! 2/3 线是 **EN 斩波频率**（建议 100–1000 Hz，默认 25000 会被供电大电容平滑掉）。
+//! 2/3 线是 **EN 斩波频率**（风扇建议 100–1000 Hz，默认 250 Hz）。
 //! LEDC 的 `频率 = 源时钟 / (分频 × 2^分辨率)`，且 esp-hal 要求分频落在 `256..=0x3FFFF`。
 //! ESP32-C3 的 LEDC 是 version 2，分辨率最高 14 bit（ESP-IDF `soc_caps.h`:
 //! `SOC_LEDC_TIMER_BIT_WIDTH 14`）。本模块不去猜源时钟频率，而是**从最高分辨率向下试配**，
@@ -53,7 +27,7 @@
 //! [`Output::into_peripheral_output`] 冻结成 LEDC 的输出信号：冻结后 LEDC 只把波形接进
 //! 这个脚，不会改焊盘配置（`DriveMode::PushPull` 与 `OutputConfig::default()` 一致）。
 //! 由于 esp-hal 的 `Output` / `OutputSignal` 析构**不复位焊盘**，即使 LEDC 初始化中途失败，
-//! 两路 EN 也保持低电平（断电），不会浮空。
+//! 三路 EN 也保持低电平（断电），不会浮空。
 //!
 //! 若实测发现外部级需要 MCU 侧高阻释放，只需把 `DRIVE_MODE` 改成 `DriveMode::OpenDrain`。
 
@@ -77,13 +51,7 @@ pub const OUTPUT_COUNT: usize = thermal_core::channel::OUTPUT_COUNT;
 /// 控制脚通道的 GPIO 驱动方式，见模块注释。
 const DRIVE_MODE: DriveMode = DriveMode::PushPull;
 
-/// 4 线控制脚初始化后**释放**：LEDC 高电平 0% ⇔ 接口释放比例 100%。
-pub const RELEASED_PERCENT: f32 = 100.0;
-
-/// 初始化占空比：LEDC 高电平 0%。
-///
-/// 对控制脚（反相开漏）就是"释放"；对 EN 斩波（非反相）就是"恒低 = 断电"。
-/// 两种读法都指向同一个数值，也与 `Power` 移交给 LEDC 之前的低电平一致。
+/// PWM 输出初值，供电关闭，控制脚释放。
 const INITIAL_HIGH_PERCENT: u8 = 0;
 
 /// 可试配的最高分辨率位数。ESP32-C3 支持到 14 bit；更高的位数 `Duty::try_from` 会失败并被跳过。
@@ -100,12 +68,12 @@ pub enum PwmError {
     Channel,
 }
 
-/// 需要交给 LEDC 斩波的两路 EN。
+/// 需要交给 LEDC 斩波的三路 EN。
 ///
 /// 字段为 `None` = 该路 EN 仍由 `Power` 直接驱动（4 线/独立 PWM，或这路根本不需要斩波）。
 pub struct EnPins {
-    /// 共用的 `FAN_EN`（GPIO6）。
-    pub fan: Option<Output<'static>>,
+    pub fan_a: Option<Output<'static>>,
+    pub fan_b: Option<Output<'static>>,
     /// `PUMP_EN`（GPIO5）。
     pub pump: Option<Output<'static>>,
 }
@@ -160,16 +128,17 @@ impl Pwm {
 
         // EN 焊盘在 `Power::new` 里已经是"输出使能 + 低电平"；这里只把它冻结成 LEDC 输出信号。
         // （见模块注释：失败路径上焊盘仍保持低电平。）
-        let mut fan_en = en.fan.map(Output::into_peripheral_output);
+        let mut fan_a_en = en.fan_a.map(Output::into_peripheral_output);
+        let mut fan_b_en = en.fan_b.map(Output::into_peripheral_output);
         let mut pump_en = en.pump.map(Output::into_peripheral_output);
 
-        let mut channel0 = bind(&ledc, ChannelNumber::Channel0, plan.route(0), fan_a_pin, &mut fan_en);
+        let mut channel0 = bind(&ledc, ChannelNumber::Channel0, plan.route(0), fan_a_pin, &mut fan_a_en)?;
         configure_channel(&mut channel0, &timers[0])?;
 
-        let mut channel1 = bind(&ledc, ChannelNumber::Channel1, plan.route(1), fan_b_pin, &mut fan_en);
+        let mut channel1 = bind(&ledc, ChannelNumber::Channel1, plan.route(1), fan_b_pin, &mut fan_b_en)?;
         configure_channel(&mut channel1, &timers[1])?;
 
-        let mut channel2 = bind(&ledc, ChannelNumber::Channel2, plan.route(2), pump_pin, &mut pump_en);
+        let mut channel2 = bind(&ledc, ChannelNumber::Channel2, plan.route(2), pump_pin, &mut pump_en)?;
         configure_channel(&mut channel2, &timers[2])?;
 
         // Ledc 自身不含 Drop 逻辑，通道持的是寄存器块与定时器的静态引用，可以在此释放。
@@ -192,8 +161,6 @@ impl Pwm {
     /// - [`ChannelRoute::ControlPin`]：参数是**接口释放比例**（反相开漏，0..=100）；
     /// - [`ChannelRoute::FanEn`] / [`ChannelRoute::PumpEn`]：参数是 **EN 导通占空比**
     ///   （非反相，0..=100；0 = 恒低 = 断电，100 = 恒高 = 全速无斩波）；
-    /// - [`ChannelRoute::ReleasedControlPin`]：通道恒释放（该路调速由占用 EN 的通道承担），
-    ///   参数被忽略。
     ///
     /// 入参会被截断到 0..=100 并四舍五入；非有限值按各自的故障安全方向处理
     /// （控制脚 → 释放；EN → 断电）。索引越界返回 [`PwmError::BadIndex`]，不 panic。
@@ -203,8 +170,6 @@ impl Pwm {
         let high = match route {
             // 反相开漏控制脚：入参是接口释放比例。
             ChannelRoute::ControlPin => ledc_high_percent(percent),
-            // 不占用 EN 的 2/3 线风扇：恒释放。
-            ChannelRoute::ReleasedControlPin => ledc_high_percent(RELEASED_PERCENT),
             // EN 斩波：入参就是导通占空比。
             ChannelRoute::FanEn | ChannelRoute::PumpEn => clamp_percent(percent),
         };
@@ -225,23 +190,24 @@ static TIMERS: static_cell::StaticCell<[Timer<'static, LowSpeed>; OUTPUT_COUNT]>
 /// 把一路通道绑到它的引脚上。
 ///
 /// 只有 [`ChannelRoute::FanEn`] / [`ChannelRoute::PumpEn`] 才消耗移交来的 EN 信号；
-/// 计划与移交不一致（不应发生）时退回控制脚，绝不出现两路抢同一根 EN。
+/// 缺少斩波引脚时停止初始化，禁止将供电占空比送往信号脚。
 fn bind<P: PeripheralOutput<'static>>(
     ledc: &Ledc<'static>,
     number: ChannelNumber,
     route: Option<ChannelRoute>,
     control_pin: P,
     en: &mut Option<OutputSignal<'static>>,
-) -> Channel<'static, LowSpeed> {
+) -> Result<Channel<'static, LowSpeed>, PwmError> {
     if matches!(
         route,
         Some(ChannelRoute::FanEn) | Some(ChannelRoute::PumpEn)
     ) {
         if let Some(signal) = en.take() {
-            return ledc.channel::<LowSpeed>(number, signal);
+            return Ok(ledc.channel::<LowSpeed>(number, signal));
         }
+        return Err(PwmError::Channel);
     }
-    ledc.channel::<LowSpeed>(number, control_pin)
+    Ok(ledc.channel::<LowSpeed>(number, control_pin))
 }
 
 /// 用初值配置一路通道。

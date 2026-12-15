@@ -164,21 +164,22 @@ fn pump_is_never_forced_to_full_speed_by_sensor_faults() {
 }
 
 #[test]
-fn two_wire_group_only_chops_the_shared_en() {
+fn two_wire_group_chops_each_en() {
     let mut config = DeviceConfig::defaults();
     for output in &mut config.outputs {
         output.mode = OutputMode::TwoWire;
+        output.frequency_hz = 250;
     }
     assert!(config.validate().is_ok());
 
     let group = config.group("fan_group").expect("组存在");
     let stopped = group_command(&config, group, Some(25.0), no_faults());
-    // 2 线没有独立的第 4 脚 PWM 通道：调速只能由共用 EN 斩波承担。
+    // 2 线没有独立的第 4 脚 PWM 通道：调速只能由各自 EN 斩波承担。
     assert!(!stopped.pwm_active);
     assert_eq!(stopped.duty_percent, 0.0);
     assert!(!stopped.power);
 
-    // 曲线 40 °C → 40%，即共用 EN 的斩波占空比（0 = 断电，与 4 线同样是"断电"）。
+    // 曲线 40 °C → 40%，即各自 EN 的斩波占空比（0 = 断电，与 4 线同样是"断电"）。
     let running = group_command(&config, group, Some(40.0), no_faults());
     assert!(!running.pwm_active);
     assert_eq!(running.duty_percent, 40.0);
@@ -244,6 +245,19 @@ fn rpm_from_count_rules() {
     assert_eq!(rpm_from_count(1000, 2000, 2), Some(15_000));
     // 极端计数饱和而不 panic
     assert_eq!(rpm_from_count(u32::MAX, 1, 1), Some(u32::MAX));
+}
+
+#[test]
+fn abnormal_fan_tach_cannot_become_a_live_or_peak_reading() {
+    use thermal_core::{OutputId, control::measured_rpm};
+    for id in [OutputId::FanA, OutputId::FanB] {
+        assert_eq!(rpm_from_count(27_000, 1000, 2), Some(810_000));
+        assert_eq!(measured_rpm(id, 27_000, 1000, 2), None);
+        assert_eq!(measured_rpm(id, 0, 1000, 2), None);
+        assert_eq!(measured_rpm(id, 100, 1000, 2), Some(3000));
+        assert_eq!(measured_rpm(id, 3333, 1000, 2), Some(99_990));
+        assert_eq!(measured_rpm(id, 3334, 1000, 2), None);
+    }
 }
 
 #[test]

@@ -112,7 +112,7 @@ main.view-settling .view{transition:none!important;animation:none!important}
 .rpm-field>.detect-status[hidden]{display:none!important}
 .rpm-conversion{margin-top:10px}
 .panel-heading-tools{position:relative;display:flex;align-items:center;gap:8px;flex:none}
-/* 共用 FAN_EN 的分组约束提示：正常状态不内联占位，只有“未同组”错误显示。 */
+/* 独立供电提示 */
 .fan-en-hint{margin:0 0 12px}
 .fan-en-hint[hidden]{display:none!important}
 .fan-en-hint.fan-en-warn{padding:9px 12px;border:1px solid #73433e;border-radius:10px;background:#2a1918;color:#ffc0b6}
@@ -289,7 +289,7 @@ main.view-settling .view{transition:none!important}
 .board-heading .eyebrow{margin-bottom:5px;color:#a1babf;font-size:10px}
 .board-badge{flex:none;align-self:center;padding:5px 9px;border:1px solid #3c5960;border-radius:99px;background:#13262d;color:#acc9cf;font-size:10px;letter-spacing:.035em}
 .pcb-stage{width:100%;isolation:isolate;position:relative;user-select:none;-webkit-user-select:none;background:linear-gradient(#8bc2b70c 1px,transparent 1px),linear-gradient(90deg,#8bc2b70c 1px,transparent 1px);background-size:24px 24px}
-.pcb-stage::before{content:"";display:block;padding-top:66.6667%}
+.pcb-stage::before{content:"";display:block;padding-top:73.3333%}
 .pcb-stage[data-renderer="webgl"]{cursor:grab}
 .pcb-stage[data-renderer="webgl"]:active{cursor:grabbing}
 .pcb-stage #pcb-canvas,.pcb-fallback{position:absolute;inset:0;width:100%;height:100%;display:block}
@@ -300,10 +300,10 @@ main.view-settling .view{transition:none!important}
 .pcb-hotspot[data-pcb-port="ntc"] span{color:#ffe0a4;border-color:#e9be74;background:#332717;box-shadow:0 0 0 3px #f7bd572c,0 4px 11px #0009}
 .pcb-hotspot:hover span,.pcb-hotspot:focus-visible span,.pcb-hotspot:active span{background:#8de9bf;color:#0b2820}
 .pcb-hotspot[data-pcb-port="ntc"]:is(:hover,:focus-visible,:active) span{background:#ffd394;color:#35220b}
-.pcb-hotspot[data-pcb-port="fan_a"]{left:42.854%;top:62.439%}
-.pcb-hotspot[data-pcb-port="fan_b"]{left:64.346%;top:69.113%}
-.pcb-hotspot[data-pcb-port="pump"]{left:81.488%;top:55.497%}
-.pcb-hotspot[data-pcb-port="ntc"]{left:31.775%;top:28.013%}
+.pcb-hotspot[data-pcb-port="fan_a"]{left:52.5%;top:70%}
+.pcb-hotspot[data-pcb-port="fan_b"]{left:78%;top:60.5%}
+.pcb-hotspot[data-pcb-port="pump"]{left:82%;top:27%}
+.pcb-hotspot[data-pcb-port="ntc"]{left:21%;top:38%}
 .board-footer{position:absolute;inset:auto 0 0;min-height:54px;padding:5px 20px;color:#a7bfc5;font-size:11px;pointer-events:none}
 .board-footer>span{display:flex;align-items:center;gap:7px}
 .board-footer i{width:6px;height:6px;border-radius:50%;background:#86d6b3;box-shadow:0 0 10px #8de9bf5e}
@@ -422,4 +422,10 @@ main.view-settling .view{transition:none!important}
 @media(max-width:550px){
   .thermal-input{font-size:16px;min-height:44px}
   .thermal-fan-grid{grid-template-columns:1fr}
+}
+
+/* 浅色装配预览下仍能读清标题和操作提示。 */
+.pcb-stage[data-renderer="fallback"]::after{
+  position:absolute;inset:0;content:"";pointer-events:none;
+  background:linear-gradient(180deg,#0e202eef 0%,#0e202ecf 17%,transparent 33%,transparent 78%,#0e202edb 93%,#0e202e 100%);
 }

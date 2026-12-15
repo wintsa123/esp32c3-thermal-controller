@@ -86,7 +86,7 @@ pub struct Tach {
     /// 距上次出结果的累计时间。
     elapsed_ms: u32,
     /// 上次读取时的累计计数（用于差分）。
-    last: [u32; TACH_COUNT],
+    last: Option<[u32; TACH_COUNT]>,
     /// 本次窗口实际跨度（毫秒），用于 RPM 换算。
     last_window_ms: u32,
 }
@@ -111,13 +111,18 @@ impl Tach {
         Self {
             window_ms: DEFAULT_WINDOW_MS,
             elapsed_ms: 0,
-            last: [0; TACH_COUNT],
+            last: None,
             last_window_ms: DEFAULT_WINDOW_MS,
         }
     }
 
     /// 每 tick 调用。累计到达窗口长度时返回本窗口的三路计数，否则返回 `None`。
     pub fn tick(&mut self, tick_ms: u32) -> Option<[u32; TACH_COUNT]> {
+        // 初始化到第一次调度之间的计数没有对应的计时时间。
+        let Some(last) = self.last.as_mut() else {
+            self.last = Some(counts());
+            return None;
+        };
         self.elapsed_ms = self.elapsed_ms.saturating_add(tick_ms);
         if self.elapsed_ms < self.window_ms {
             return None;
@@ -130,8 +135,8 @@ impl Tach {
         let mut delta = [0u32; TACH_COUNT];
         for index in 0..TACH_COUNT {
             // 计数只增不减；wrapping 只是形式上的防御。
-            delta[index] = now[index].wrapping_sub(self.last[index]);
-            self.last[index] = now[index];
+            delta[index] = now[index].wrapping_sub(last[index]);
+            last[index] = now[index];
         }
         Some(delta)
     }

@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 const DEVICE_NAME_MAX_CHARS: usize = 24;
 /// 频率上限（Hz）。
 const MAX_FREQUENCY_HZ: u32 = 40_000;
+/// Rev M 风扇电源斩波的试制上限，避免把控制脚的 25 kHz 加到电机供电。
+const MAX_FAN_CHOP_HZ: u32 = 1_000;
 /// 每转脉冲数上限。
 const MAX_PPR: u8 = 16;
 /// 旧固件写入 Flash 的曲线和超温门限范围，不适用于新配置写入。
@@ -53,9 +55,9 @@ impl OutputId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputMode {
-    /// 两线负载：无控制脚，速度由共用 EN 斩波调节。
+    /// 两线负载：无控制脚，速度由各自 EN 斩波调节。
     TwoWire,
-    /// 三线风扇：FG 测速 + 共用 EN 斩波调速（不调制自己的供电档位）。
+    /// 三线风扇：FG 测速 + 独立 EN 斩波调速。
     ThreeWire,
     /// 四线负载：反相开漏 PWM + 电源。
     FourWire,
@@ -66,7 +68,7 @@ pub enum OutputMode {
 impl OutputMode {
     /// 是否为 2 线/3 线：没有第 4 脚控制脚，速度只能由 EN 斩波调节。
     ///
-    /// 也是"没有独立 PWM 调速通道"的判据（`fan_test` 的单口满速能力、`control` 的
+    /// 也是"没有独立 PWM 调速通道"的判据（`control` 的
     /// `pwm_active`）。
     pub const fn chopped(self) -> bool {
         matches!(self, Self::TwoWire | Self::ThreeWire)
@@ -243,7 +245,12 @@ impl DeviceConfig {
             }
         }
         for output in &self.outputs {
-            if output.frequency_hz == 0 || output.frequency_hz > MAX_FREQUENCY_HZ {
+            let max_hz = if output.id != OutputId::Pump && output.mode.chopped() {
+                MAX_FAN_CHOP_HZ
+            } else {
+                MAX_FREQUENCY_HZ
+            };
+            if output.frequency_hz == 0 || output.frequency_hz > max_hz {
                 return Err(ConfigError::Frequency);
             }
             if output.min_start_percent > 100 {
@@ -320,24 +327,6 @@ impl DeviceConfig {
                 .count();
             if count != 1 {
                 return Err(ConfigError::Groups);
-            }
-        }
-
-        // 共用 FAN_EN 的斩波约束（`crate::channel`）：两只风扇共用 GPIO6 与同一路受控
-        // 12 V，只能有**一个**斩波占空比。任一只风扇走 EN 斩波（two_wire/three_wire）时，
-        // 两只风扇必须同组（同曲线、同频率），否则硬件无法同时满足两个要求 → fail-closed。
-        // 泵有自己的 EN（GPIO5），不受此限。
-        if [OutputId::FanA, OutputId::FanB]
-            .iter()
-            .any(|id| self.output(*id).is_some_and(|output| output.mode.chopped()))
-        {
-            match (
-                self.group_of(OutputId::FanA),
-                self.group_of(OutputId::FanB),
-            ) {
-                (Some(fan_a), Some(fan_b)) if fan_a.id == fan_b.id => {}
-                // 上面的组校验已保证每个输出恰好属于一个组，这里只是 fail-closed 兜底。
-                _ => return Err(ConfigError::FanEnGroup),
             }
         }
 
@@ -447,9 +436,9 @@ pub enum ConfigError {
     Groups,
     /// `tachOutput` 不在组内。
     TachOutput,
-    /// 频率 0 或 > 40000，或组内频率不一致。
+    /// 频率超出该接线方式的范围，或组内频率不一致。
     Frequency,
-    /// 任一风扇为 `two_wire`/`three_wire`（EN 斩波）时，两只风扇不在同一个组。
+    /// 保留旧版固件的错误码，Rev M 支持按口斩波。
     FanEnGroup,
     /// 最小启动占空比 > 100。
     MinStart,

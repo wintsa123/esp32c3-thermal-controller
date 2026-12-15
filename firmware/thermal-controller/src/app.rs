@@ -10,7 +10,7 @@ use alloc::string::String;
 
 use thermal_core::{
     FIRMWARE_VERSION,
-    channel::{fan_en_duty_percent, ChannelPlan, ChannelRoute},
+    channel::ChannelPlan,
     config::{DeviceConfig, OutputId, OutputMode},
     control::{self, Faults, OutputCommand},
     fan_test::{self, TemporaryFan},
@@ -20,7 +20,7 @@ use thermal_core::{
     status::{OtaState, OutputStatus, StatusReport},
 };
 
-use crate::hw::{buzzer::Buzzer, ntc::Ntc, power::Power, pwm, pwm::Pwm, tach::Tach};
+use crate::hw::{buzzer::Buzzer, ntc::Ntc, power::Power, pwm::Pwm, tach::Tach};
 
 /// 三路输出的固定顺序与状态上报顺序一致：fan_a、fan_b、pump。
 pub const OUTPUT_ORDER: [OutputId; 3] = [OutputId::FanA, OutputId::FanB, OutputId::Pump];
@@ -189,15 +189,6 @@ impl Shared {
             && self.temperature_c.is_some_and(f32::is_finite)
     }
 
-    /// 根据最近温度重算自动 EN，用于临时控制的共享供电校验。
-    pub fn automatic_fan_power(&self) -> bool {
-        self.config.groups.iter().any(|group| {
-            group.outputs.iter().any(|id| *id != OutputId::Pump)
-                && control::group_command(&self.config, group, self.temperature_c, self.faults)
-                    .power
-        })
-    }
-
     /// 设备名（来自配置）。
     pub fn device_name(&self) -> &str {
         &self.config.device_name
@@ -343,18 +334,15 @@ pub fn tick(shared: &mut Shared, io: &mut Io<'_>, tick_ms: u32, now_ms: u64) {
             commands[index_of(id)] = command;
         }
     }
-    let automatic_fan_power = commands[0].power || commands[1].power;
-    let mut fan_power = automatic_fan_power;
-    let mut pump_power = commands[2].power;
     let hardware_ok = io.pwm.is_some() && !shared.hardware_fault;
     let automatic = hardware_ok && shared.temporary_allowed();
     let was_overridden = shared.temporary_applied;
     let temporary = shared.temporary_fan.target().and_then(|(mode, id)| {
         let allowed =
-            automatic && fan_test::can_override(&shared.config, mode, id, automatic_fan_power);
+            automatic && fan_test::can_override(&shared.config, mode, id);
         let tach_window = tach_counts.and_then(|counts| {
             let ppr = shared.config.output(id)?.ppr;
-            let rpm = measured_rpm(counts[index_of(id)], window_ms, ppr)?;
+            let rpm = control::measured_rpm(id, counts[index_of(id)], window_ms, ppr)?;
             Some((window_ms, rpm))
         });
         shared.temporary_fan.tick(now_ms, allowed, tach_window)
@@ -363,67 +351,19 @@ pub fn tick(shared: &mut Shared, io: &mut Io<'_>, tick_ms: u32, now_ms: u64) {
         commands[index_of(id)].duty_percent = 100.0;
         // 临时控制也是"风扇在工作"（记录以此判据开/关记录段）。
         commands[index_of(id)].power = true;
-        fan_power = true;
     }
     shared.temporary_applied = temporary.is_some();
 
-    // ---- 4. 写 PWM 与电源 EN ----
-    //
-    // 通道挂载在开机时按 `mode` 决定（`thermal_core::channel`，运行期不变）：
-    // - 4 线/独立 PWM：通道挂在第 4 脚控制脚，写**接口释放比例**（反相开漏）；
-    // - 2 线/3 线：通道挂在 EN 脚做**斩波**，写**导通占空比**（非反相，0 = 断电、100 = 恒高）。
-    // 曲线给出的占空比在 2/3 线模式下就是斩波占空比（`minStartPercent` 同样生效）。
-    //
-    // 共用 FAN_EN（GPIO6）：斩波占空比取两只风扇要求值的**最大值**（安全侧，不让任何一只
-    // 欠供电；4 线风扇只要上电就需要满档供电，因此混装时 EN 不会被斩波）；
-    // "是否上电"仍取两者的 OR（`automatic_fan_power` / `fan_power`）。
-    // 斩波中的 EN 由 LEDC 通道持有，`Power::set_fans` / `set_pump` 对它们是空操作。
-    if !hardware_ok {
-        fan_power = false;
-        pump_power = false;
-    }
-    let plan = io.pwm.as_ref().map(Pwm::plan);
-    let fan_en_duty = match plan {
-        Some(plan) => fan_en_duty_percent(
-            [plan.chopped(0), plan.chopped(1)],
-            [commands[0].duty_percent, commands[1].duty_percent],
-            fan_power,
-        ),
-        None => 0.0,
-    };
+    // Rev M 按通道写占空比。直控 EN 只跟随本口，已移交的 EN 不再写 GPIO。
     for (index, command) in commands.iter().enumerate() {
-        let percent = match plan.and_then(|plan| plan.route(index)) {
-            // 4 线/独立 PWM：接口释放比例。
-            Some(ChannelRoute::ControlPin) => command.duty_percent,
-            // 2/3 线但不占用 EN 的那只风扇：通道恒释放，调速由共用 EN 承担。
-            Some(ChannelRoute::ReleasedControlPin) => pwm::RELEASED_PERCENT,
-            // 共用 FAN_EN：导通占空比（最大值）。
-            Some(ChannelRoute::FanEn) => fan_en_duty,
-            // PUMP_EN：导通占空比；未请求上电即 0（断电）。
-            Some(ChannelRoute::PumpEn) => {
-                if pump_power {
-                    command.duty_percent
-                } else {
-                    0.0
-                }
-            }
-            // PWM 不可用：不写任何通道（负载由硬件故障路径保持断电）。
-            None => 0.0,
-        };
-        // 只要 PWM 存在就写（与既有行为一致：`hardware_fault` 只在 PWM 初始化失败时置位，
-        // 此时 `io.pwm` 已经是 `None`，根本走不到这里）。
+        let duty = if hardware_ok && command.power { command.duty_percent } else { 0.0 };
         if let Some(pwm) = io.pwm.as_mut() {
-            let _ = pwm.set_percent(index, percent);
+            let _ = pwm.set_percent(index, duty);
         }
-        // 上报的是该路的**命令值**：4 线 = 接口释放比例，2/3 线 = 斩波占空比（0 = 断电）。
-        shared.outputs[index].duty_percent = if hardware_ok {
-            command.duty_percent
-        } else {
-            0.0
-        };
+        shared.outputs[index].duty_percent = duty;
     }
-    io.power.set_fans(fan_power);
-    io.power.set_pump(pump_power);
+    io.power.set_fans([hardware_ok && commands[0].power, hardware_ok && commands[1].power]);
+    io.power.set_pump(hardware_ok && commands[2].power);
 
     // ---- 5. 正常转速仍按组选择；历史只接受全程处于常规温控的窗口 ----
     let normal = automatic && temporary.is_none();
@@ -484,22 +424,18 @@ pub fn tick(shared: &mut Shared, io: &mut Io<'_>, tick_ms: u32, now_ms: u64) {
     }
 }
 
-/// 某输出对应槽的 RPM。只有"组里指定的测速输出"且不是 `two_wire` 时才上报。
+/// 某输出对应槽的 RPM。只有"组里指定的测速输出"且有测速线 时才上报。
 fn rpm_for(config: &DeviceConfig, id: OutputId, count: u32, window_ms: u32) -> Option<u32> {
     let group = config.group_of(id)?;
     if group.tach_output != Some(id) {
         return None;
     }
     let output = config.output(id)?;
-    if output.mode == OutputMode::TwoWire {
-        // 两线负载没有 FG，RPM 不可用。
+    if matches!(output.mode, OutputMode::TwoWire | OutputMode::IndependentPwm) {
+        // 两线及独立 PWM 没有 FG，RPM 不可用。
         return None;
     }
-    measured_rpm(count, window_ms, output.ppr)
-}
-
-fn measured_rpm(count: u32, window_ms: u32, ppr: u8) -> Option<u32> {
-    control::rpm_from_count(count, window_ms, ppr).filter(|rpm| *rpm != 0)
+    control::measured_rpm(id, count, window_ms, output.ppr)
 }
 
 /// 配置里某输出的频率；缺项时用协议默认（风扇 25 kHz，水泵同风扇默认）。

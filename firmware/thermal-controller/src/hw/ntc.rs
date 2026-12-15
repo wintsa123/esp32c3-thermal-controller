@@ -10,7 +10,7 @@
 //! 再写进配置 `ntcSupplyMv`**，而不是运行时由固件测量：
 //!
 //! - ESP32-C3 只有一个可用 ADC（ADC1），且只暴露 GPIO0..GPIO4 五个模拟脚；
-//! - GPIO0/GPIO1 已作测速（fan_a / pump），GPIO2 未引出，GPIO4 已作 fan_a PWM；
+//! - GPIO0/GPIO1 已作测速（fan_a / pump），GPIO2 驱动蜂鸣器，GPIO4 已作 fan_a PWM；
 //! - 唯一剩下的 GPIO3 就是 NTC 输入本身（J4.2 同网）；
 //! - ESP32-C3 也没有可用的内部 VDD/电源轨 ADC 通道（ADC2 因数字控制器 errata 未导出）。
 //!

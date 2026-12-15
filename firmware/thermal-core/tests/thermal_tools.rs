@@ -139,34 +139,28 @@ fn fan_timeout_stop_and_protection_end_the_override_without_a_false_reading() {
 }
 
 #[test]
-fn three_wire_is_fan_fg_and_shared_en_chopping_not_individual_pwm() {
+fn three_wire_uses_individual_power_and_tach() {
     let mut config = DeviceConfig::defaults();
     config.outputs[1].mode = OutputMode::ThreeWire;
+    config.outputs[1].frequency_hz = 250;
+    config.outputs[0].frequency_hz = 250;
     assert!(config.validate().is_ok());
     assert!(FanMode::SelfTest.supports(OutputId::FanB, OutputMode::ThreeWire));
     assert!(FanMode::SelfTest.supports(OutputId::FanB, OutputMode::FourWire));
     assert!(!FanMode::SelfTest.supports(OutputId::FanB, OutputMode::TwoWire));
     assert!(!FanMode::SelfTest.supports(OutputId::FanB, OutputMode::IndependentPwm));
-    assert!(!FanMode::FullSpeed.supports(OutputId::FanB, OutputMode::ThreeWire));
+    assert!(FanMode::FullSpeed.supports(OutputId::FanB, OutputMode::ThreeWire));
     assert!(!FanMode::FullSpeed.supports(OutputId::Pump, OutputMode::FourWire));
     assert!(can_override(
         &config,
         FanMode::SelfTest,
-        OutputId::FanB,
-        false
-    ));
+        OutputId::FanB));
     assert!(can_override(
         &config,
         FanMode::FullSpeed,
-        OutputId::FanA,
-        true
-    ));
-    assert!(!can_override(
-        &config,
-        FanMode::FullSpeed,
-        OutputId::FanA,
-        false
-    ));
+        OutputId::FanA));
+    assert!(can_override(&config, FanMode::FullSpeed, OutputId::FanB));
+    assert!(FanMode::FullSpeed.supports(OutputId::FanA, OutputMode::TwoWire));
     config.outputs[0].mode = OutputMode::ThreeWire;
     let command = group_command(
         &config,
@@ -175,18 +169,17 @@ fn three_wire_is_fan_fg_and_shared_en_chopping_not_individual_pwm() {
         Faults::default(),
     );
     assert!(command.power);
-    // 3 线没有独立的第 4 脚 PWM 通道；曲线占空比就是共用 EN 的斩波占空比。
+    // 3 线没有独立的第 4 脚 PWM 通道；曲线占空比就是独立 EN 的斩波占空比。
     assert!(!command.pwm_active);
     assert!(command.duty_percent > 0.0);
 
-    // 通道挂载：两只风扇都是 3 线（同组），只有 fan_a 占用共用 FAN_EN（GPIO6），
-    // fan_b 的通道保留在原控制脚并恒释放。
+    // 两个供电通道各自映射一个 LEDC 输出。
     let plan = ChannelPlan::for_config(&config);
     assert_eq!(
         plan.routes(),
         [
             ChannelRoute::FanEn,
-            ChannelRoute::ReleasedControlPin,
+            ChannelRoute::FanEn,
             ChannelRoute::ControlPin
         ]
     );

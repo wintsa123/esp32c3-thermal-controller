@@ -3,7 +3,7 @@
 //! # 启动顺序（与 `firmware/INTERFACES.md` 第 3 节、Rev I 交接文档一致）
 //!
 //! 1. 时钟 + 堆（`esp_alloc`）；
-//! 2. **安全默认**：GPIO5（PUMP_EN）、GPIO6（FAN_EN）拉低，蜂鸣器关闭 —— 必须在任何 PWM
+//! 2. **安全默认**：GPIO5（PUMP_EN）、GPIO6/7（风扇 A/B）拉低，蜂鸣器关闭 —— 必须在任何 PWM
 //!    初始化之前；
 //! 3. UART0 控制台（115200 8N1，救援入口）；
 //! 4. flash + 持久化记录 → 读配置（无记录则用协议默认）；
@@ -92,13 +92,13 @@ esp_bootloader_esp_idf::esp_app_desc!();
 // 若 panic 发生在风扇/水泵运行中，停机意味着负载继续全速运转、温控循环停止、
 // 超温保护失效，且没有任何复位兜底。
 
-/// 三路负载的使能脚：`PUMP_EN = GPIO5`、`FAN_EN = GPIO6`（见 `Rev I 固件交接.md`）。
-const LOAD_EN_MASK: u32 = (1 << 5) | (1 << 6);
+/// Rev M 将泵、风扇 A、风扇 B 分别接到 GPIO5、GPIO6、GPIO7。
+const LOAD_EN_MASK: u32 = (1 << 5) | (1 << 6) | (1 << 7);
 
 /// GPIO 寄存器（裸地址访问：panic 时不能依赖任何 HAL 状态）。
 const GPIO_OUT_W1TC: *mut u32 = (0x6000_4000 + 0x0c) as *mut u32;
 const GPIO_ENABLE_W1TS: *mut u32 = (0x6000_4000 + 0x24) as *mut u32;
-/// `GPIO_FUNC0_OUT_SEL_CFG`：每脚 +4，GPIO5 → +0x14、GPIO6 → +0x18。
+/// `GPIO_FUNC0_OUT_SEL_CFG`：每脚 +4，GPIO5 → +0x14、GPIO6 → +0x18、GPIO7 → +0x1c。
 const GPIO_FUNC_OUT_SEL_CFG: *mut u32 = (0x6000_4000 + 0x554) as *mut u32;
 /// 把焊盘的输出信号选回 `GPIO_OUT_REG`（ESP32-C3 `SIG_GPIO_OUT_IDX` = 128）。
 ///
@@ -113,8 +113,8 @@ const UART0_STATUS: *const u32 = (0x6000_0000 + 0x1c) as *const u32;
 
 /// panic 处理：**先断电，再报错，最后复位**。
 ///
-/// 1. 用裸寄存器把 GPIO5/GPIO6 拉低并强制输出——三路负载立即断电，
-///    不依赖已经可能不一致的 HAL 状态；panic 若发生在初始化之前，这两脚本就是输入，
+/// 1. 用裸寄存器把 GPIO5/GPIO6/GPIO7 拉低并强制输出——三路负载立即断电，
+///    不依赖已经可能不一致的 HAL 状态；panic 若发生在初始化之前，这三脚本就是输入，
 ///    强制拉低同样安全。斩波中的 EN 由 LEDC 驱动，所以先把输出选择改回 GPIO
 ///    （`SIG_GPIO_OUT_IDX`），否则拉低 `GPIO_OUT` 不会改变 EN 电平。
 /// 2. 轮询 UART0 TX FIFO 把 panic 信息打出去（有界自旋，写不出去也不卡死）。
@@ -125,6 +125,7 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     unsafe {
         core::ptr::write_volatile(GPIO_FUNC_OUT_SEL_CFG.add(5), SIG_GPIO_OUT_IDX);
         core::ptr::write_volatile(GPIO_FUNC_OUT_SEL_CFG.add(6), SIG_GPIO_OUT_IDX);
+        core::ptr::write_volatile(GPIO_FUNC_OUT_SEL_CFG.add(7), SIG_GPIO_OUT_IDX);
         core::ptr::write_volatile(GPIO_OUT_W1TC, LOAD_EN_MASK);
         core::ptr::write_volatile(GPIO_ENABLE_W1TS, LOAD_EN_MASK);
     }
@@ -132,7 +133,7 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     let mut text = heapless::String::<192>::new();
     let _ = core::fmt::write(
         &mut text,
-        format_args!("PANIC: {info}\r\n负载已断电（GPIO5/6 拉低），即将复位\r\n"),
+        format_args!("PANIC: {info}\r\n负载已断电（GPIO5/6/7 拉低），即将复位\r\n"),
     );
     unsafe {
         for byte in text.as_bytes() {
@@ -296,8 +297,8 @@ impl<'d> App<'d> {
         }
 
         // ---- 1. 安全默认：先关电源与蜂鸣器，再动 PWM ----
-        let mut power = Power::new(peripherals.GPIO5, peripherals.GPIO6);
-        let mut buzzer = Buzzer::new(peripherals.GPIO7);
+        let mut power = Power::new(peripherals.GPIO5, peripherals.GPIO6, peripherals.GPIO7);
+        let mut buzzer = Buzzer::new(peripherals.GPIO2);
         power.all_off();
         buzzer.off();
 
@@ -312,13 +313,13 @@ impl<'d> App<'d> {
                 thermal_core::FIRMWARE_VERSION
             ),
         );
-        // 上电安全默认的证据：两路 EN 均为低（0）。
+        // 上电安全默认的证据：三路 EN 均为低（0）。
         log(
             &mut console,
             format_args!(
-                "safe: PUMP_EN={} FAN_EN={}\r\n",
+                "Rev M safe: PUMP_EN={} FA_EN={} FB_EN={}\r\n",
                 u8::from(power.pump_on()),
-                u8::from(power.fans_on())
+                u8::from(power.fan_on(0)), u8::from(power.fan_on(1))
             ),
         );
 
@@ -359,15 +360,12 @@ impl<'d> App<'d> {
             app::frequency_of(&config, OutputId::Pump),
         ];
         // 通道挂载按 `mode` 在开机时决定（`thermal_core::channel`）：2/3 线负载的 EN 交给 LEDC
-        // 斩波，其余 EN 仍由 `Power` 直接驱动。移交前 `Power::new` 已把两路 EN 驱动为低，
-        // 且 `into_peripheral_output` 冻结焊盘配置，因此即使 LEDC 初始化失败，两路 EN 仍是低电平。
+        // 斩波，其余 EN 仍由 `Power` 直接驱动。移交前 `Power::new` 已把三路 EN 驱动为低，
+        // 且 `into_peripheral_output` 冻结焊盘配置，因此即使 LEDC 初始化失败，三路 EN 仍是低电平。
         let plan = ChannelPlan::for_config(&config);
         let en = EnPins {
-            fan: if plan.fan_en_chopped() {
-                power.take_fan_en()
-            } else {
-                None
-            },
+            fan_a: if plan.chopped(0) { power.take_fan_en(0) } else { None },
+            fan_b: if plan.chopped(1) { power.take_fan_en(1) } else { None },
             pump: if plan.pump_en_chopped() {
                 power.take_pump_en()
             } else {
@@ -377,8 +375,9 @@ impl<'d> App<'d> {
         log(
             &mut console,
             format_args!(
-                "power: FAN_EN={} PUMP_EN={}（direct=GPIO 直接驱动，chopped=由 LEDC 斩波）\r\n",
-                if power.fans_direct() { "direct" } else { "chopped" },
+                "power: FA_EN={} FB_EN={} PUMP_EN={}（direct=GPIO 直接驱动，chopped=由 LEDC 斩波）\r\n",
+                if power.fan_direct(0) { "direct" } else { "chopped" },
+                if power.fan_direct(1) { "direct" } else { "chopped" },
                 if power.pump_direct() { "direct" } else { "chopped" },
             ),
         );

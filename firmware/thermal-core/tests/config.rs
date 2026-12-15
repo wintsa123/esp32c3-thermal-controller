@@ -248,14 +248,13 @@ fn rejects_inconsistent_group_frequency() {
 }
 
 #[test]
-fn rejects_chopped_fans_that_are_not_in_the_same_group() {
-    // 两只风扇共用 FAN_EN（GPIO6）与同一路 12 V，只能有一个斩波档位：
-    // 任一只风扇为 2/3 线时，两只风扇必须同组（同曲线、同频率）。
+fn accepts_independently_powered_fans() {
     let mut value = base();
     value["outputs"][0]["mode"] = json!("two_wire");
+    value["outputs"][0]["frequencyHz"] = json!(250);
     value["groups"][0]["outputs"] = json!(["fan_a"]);
     value["groups"][1]["outputs"] = json!(["pump", "fan_b"]);
-    assert_eq!(parse(&value), Err(ConfigError::FanEnGroup));
+    assert!(parse(&value).is_ok());
 
     // 同样分组但两只风扇都是 4 线：各自的第 4 脚独立，允许。
     let mut value = base();
@@ -270,14 +269,36 @@ fn rejects_chopped_fans_that_are_not_in_the_same_group() {
     value["groups"][1]["outputs"] = json!(["pump", "fan_b"]);
     assert!(parse(&value).is_ok());
 
-    // 同组的两只 2/3 线风扇合法；一只是 2/3 线、另一只 4 线也合法（共用供电仍可用）。
+    // 同组的两只 2/3 线风扇合法；一只是 2/3 线、另一只 4 线也合法。
     let mut value = base();
     value["outputs"][0]["mode"] = json!("three_wire");
     value["outputs"][1]["mode"] = json!("three_wire");
+    value["outputs"][0]["frequencyHz"] = json!(250);
+    value["outputs"][1]["frequencyHz"] = json!(250);
     assert!(parse(&value).is_ok());
     let mut value = base();
     value["outputs"][1]["mode"] = json!("three_wire");
+    value["outputs"][0]["frequencyHz"] = json!(250);
+    value["outputs"][1]["frequencyHz"] = json!(250);
     assert!(parse(&value).is_ok());
+}
+
+#[test]
+fn rejects_control_pin_frequencies_on_fan_supply() {
+    for i in 0..2 {
+        for mode in ["two_wire", "three_wire"] {
+            let mut value = base();
+            value["outputs"][i]["mode"] = json!(mode);
+            for hz in [250, 1000, 1001, 25000] {
+                for k in 0..2 { value["outputs"][k]["frequencyHz"] = json!(hz); }
+                if hz <= 1000 {
+                    assert!(parse(&value).is_ok());
+                } else {
+                    assert_eq!(parse(&value), Err(ConfigError::Frequency));
+                }
+            }
+        }
+    }
 }
 
 #[test]

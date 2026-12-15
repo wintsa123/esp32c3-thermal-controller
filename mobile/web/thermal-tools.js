@@ -481,7 +481,7 @@
 
   function canUseFan(mode, action) {
     return action === 'self_test' ? mode === 'three_wire' || mode === 'four_wire'
-      : action === 'full_speed' && (mode === 'four_wire' || mode === 'independent_pwm');
+      : action === 'full_speed' && ['two_wire', 'three_wire', 'four_wire', 'independent_pwm'].includes(mode);
   }
 
   function createUi({
@@ -581,8 +581,8 @@
         $(`thermal-test-${id}`).disabled = !fanReady || !configured || !canUseFan(mode, 'self_test');
         $(`thermal-full-${id}`).disabled = !fanReady || !configured || !canUseFan(mode, 'full_speed');
         setMessage(`thermal-fan-note-${id}`, !mode ? '等待读取已保存的接口接线设置。'
-          : !configured ? '请先在调速页确认并保存该接口的接线方式。' : mode === 'three_wire' ? '三线：EN 供电线斩波调速 + FG 测速；风扇 A/B 共用供电，自检可能使两口同时上电，不支持单口满速。'
-          : mode === 'two_wire' ? '两线：EN 供电线斩波调速，无 FG 测速；不支持测速自检或单口满速。'
+          : !configured ? '请先在调速页确认并保存该接口的接线方式。' : mode === 'three_wire' ? '三线：EN 供电线斩波调速 + FG 测速；该口可独立满速。'
+          : mode === 'two_wire' ? '两线：EN 供电线斩波调速，无 FG 测速；无测速自检，可单口满速。'
           : mode === 'four_wire' ? '四线：支持 FG 测速自检和单口 PWM 满速。'
           : mode === 'independent_pwm' ? '独立 PWM：支持单口满速，不支持 FG 自检。' : '该接线方式不支持临时控制。');
       }

@@ -43,9 +43,6 @@ pub const CHECKSUM_SEED: u8 = 0xEF;
 /// 镜像头长度。
 pub const IMAGE_HEADER_LEN: usize = 24;
 
-/// 真实镜像夹具（espflash 产物，139,728 字节、5 段、entry 0x42010072）。
-pub const REAL_IMAGE: &[u8] = include_bytes!("../data/esp_app_c3.bin");
-
 /// 真实镜像的已知常量。
 pub const REAL_IMAGE_LEN: usize = 139_728;
 /// 真实镜像的规范长度。

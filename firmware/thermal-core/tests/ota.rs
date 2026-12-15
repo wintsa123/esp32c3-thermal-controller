@@ -2,9 +2,11 @@
 
 mod common;
 
+const REAL_IMAGE: &[u8] = include_bytes!("data/esp_app_c3.bin");
+
 use common::{
     build_image, image_checksum, sample_checksum_offset, sample_hash_offset, sample_image,
-    IMAGE_MAGIC, REAL_IMAGE, REAL_IMAGE_ALIGNED, REAL_IMAGE_LEN, REAL_IMAGE_UNPADDED,
+    IMAGE_MAGIC, REAL_IMAGE_ALIGNED, REAL_IMAGE_LEN, REAL_IMAGE_UNPADDED,
 };
 use sha2::{Digest, Sha256};
 use thermal_core::ota::{

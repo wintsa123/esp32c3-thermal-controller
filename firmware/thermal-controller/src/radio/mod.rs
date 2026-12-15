@@ -273,7 +273,7 @@ impl ble::BleHandlers for BleBridge<'_, '_> {
         }
         let mut shared = self.shared.borrow_mut();
         if !shared.temporary_allowed()
-            || !fan_test::can_override(&shared.config, mode, output, shared.automatic_fan_power())
+            || !fan_test::can_override(&shared.config, mode, output)
         {
             return Err(());
         }
