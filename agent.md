@@ -2,12 +2,12 @@
 
 本文件记录每轮交办的改动范围、结论与验证结果，供下一位 agent 接续。最新记录写在最上面。
 
-## 2026-12-15 Rev M 双路风扇硬件适配（revm-hardware）
+## 2026-12-15 Rev M 双路风扇硬件适配（main）
 
 ### 范围
 
 - 基于用户仓库提交 `c8d041b592f79fb82744179f93606664e1a789a4` 应用 Rev M 适配补丁。
-- Rev M 使用独立 GPIO 映射，与旧板固件不兼容。代码放在 `revm-hardware` 分支，现有 `main` 发布清单和 `update/` 文件保持不变。
+- Rev M 使用独立 GPIO 映射，与旧板固件不兼容。先推送到 `revm-hardware`，再按用户要求快进合并到 `main`。当前 `main` 提交为 `eb7b4011aa7803e4ab516632cb8e1bf72c3a80ef`，`update/manifest.json` 和 `update/release.json` 未改，没有发布 Rev M OTA 包。
 
 ### 改动
 
